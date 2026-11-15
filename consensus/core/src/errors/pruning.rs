@@ -22,6 +22,9 @@ pub enum PruningImportError {
     #[error("the proof header {0} at level {1} has blue work inconsistent with its parents")]
     PruningProofInconsistentBlueWork(Hash, BlockLevel),
 
+    #[error("the proof header {0} has parent {1} with equal or greater blue work")]
+    PruningProofNonTopologicalParent(Hash, Hash),
+
     #[error("proof level {0} is missing the block at depth m in level {1}")]
     PruningProofMissingBlockAtDepthMFromNextLevel(BlockLevel, BlockLevel),
 

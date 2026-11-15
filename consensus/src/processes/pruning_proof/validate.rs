@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use crate::errors::{ProofWeakness, PruningImportError, PruningImportResult};
+use crate::errors::{ProofWeakness, PruningImportError, PruningImportResult, RuleError};
 use itertools::Itertools;
 use kaspa_consensus_core::{
     BlockLevel, BlueWorkType,
@@ -107,6 +107,13 @@ impl ProofContext {
 
         if proof[0].is_empty() {
             return Err(PruningImportError::PruningProofNotEnoughHeaders);
+        }
+
+        // ORIGIN is a virtual hash representing the root of the pruned DAG, it cannot physically appear as a parent in a block header.
+        for header in proof.iter().flatten() {
+            if header.parents_by_level.raw().iter().any(|(_, parents)| parents.contains(&ORIGIN)) {
+                return Err(RuleError::OriginParent.into());
+            }
         }
 
         let ghostdag_k = ppm.ghostdag_k;
