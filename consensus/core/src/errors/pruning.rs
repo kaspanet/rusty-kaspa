@@ -67,6 +67,9 @@ pub enum PruningImportError {
     #[error("the imported multiset hash was expected to be {0} and was actually {1}")]
     ImportedMultisetHashMismatch(Hash, Hash),
 
+    #[error("expected pruning point {expected}, got {actual}")]
+    UnexpectedPruningPoint { expected: Hash, actual: Hash },
+
     #[error("pruning import data lead to validation rule error")]
     PruningImportRuleError(#[from] RuleError),
 
