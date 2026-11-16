@@ -20,12 +20,13 @@ use kaspa_consensus::model::stores::virtual_state::SeqCommit;
 use kaspa_consensus::params::{DEVNET_PARAMS, ForkActivation, MAINNET_PARAMS, OverrideParams, SIMNET_PARAMS, TESTNET_PARAMS};
 use kaspa_consensus::pipeline::ProcessingCounters;
 use kaspa_consensus::pipeline::monitor::ConsensusMonitor;
+use kaspa_consensus::processes::difficulty::calc_work;
 use kaspa_consensus::processes::reachability::tests::{DagBlock, DagBuilder, StoreValidationExtensions};
 use kaspa_consensus::processes::window::{WindowManager, WindowType};
 use kaspa_consensus_core::api::args::TransactionValidationArgs;
 use kaspa_consensus_core::api::{BlockValidationFutures, ConsensusApi, SeqCommitLaneEntry, SmtExportMetadata};
 use kaspa_consensus_core::block::{Block, MutableBlock};
-use kaspa_consensus_core::blockhash::{self, new_unique};
+use kaspa_consensus_core::blockhash::{self, ORIGIN, new_unique};
 use kaspa_consensus_core::blockstatus::BlockStatus;
 use kaspa_consensus_core::coinbase::MinerData;
 use kaspa_consensus_core::constants::{BLOCK_VERSION, SOMPI_PER_KASPA, TRANSIENT_BYTE_TO_MASS_FACTOR};
@@ -37,9 +38,10 @@ use kaspa_consensus_core::header::Header;
 use kaspa_consensus_core::mass::BlockMassLimits;
 use kaspa_consensus_core::merkle::calc_hash_merkle_root;
 use kaspa_consensus_core::mining_rules::MiningRules;
+use kaspa_consensus_core::pruning::PruningProofMetadata;
 use kaspa_consensus_core::sign::sign;
 use kaspa_consensus_core::subnets::{SUBNETWORK_ID_NATIVE, SubnetworkId};
-use kaspa_consensus_core::trusted::TrustedBlock;
+use kaspa_consensus_core::trusted::{ExternalGhostdagData, TrustedBlock};
 use kaspa_consensus_core::tx::{
     MutableTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
 };
@@ -2783,6 +2785,124 @@ async fn indirect_parents_test() {
     }
 
     consensus.shutdown(wait_handles);
+}
+
+/// A PoW-valid pruning-point header with a forged blue score must be rejected
+/// without panicking during proof validation or application.
+#[test]
+fn pruning_proof_with_overflowing_blue_score_is_rejected() {
+    let config = ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().build();
+    let consensus = TestConsensus::new(&config);
+    let genesis = consensus.headers_store().get_header(config.params.genesis.hash).unwrap();
+
+    let mut pruning_point = (*genesis).clone();
+    pruning_point.parents_by_level = vec![vec![genesis.hash]].try_into().unwrap();
+    pruning_point.bits = 0x207f_ffff;
+    pruning_point.blue_work = calc_work(pruning_point.bits);
+    pruning_point.blue_score = u64::MAX;
+
+    pruning_point.finalize();
+    let pruning_point = Arc::new(pruning_point);
+
+    let mut proof = vec![vec![genesis.clone()]; config.params.max_block_level as usize + 1];
+    proof[0].push(pruning_point.clone());
+
+    assert!(matches!(
+        consensus.validate_pruning_proof(&proof, &PruningProofMetadata::new(pruning_point.blue_work)),
+        Err(PruningImportError::BlueScoreTooLarge(hash, score, limit))
+            if hash == pruning_point.hash && score == u64::MAX && limit == u64::MAX / 2
+    ));
+}
+
+#[test]
+fn pruning_proof_header_at_daa_score_limit_is_rejected() {
+    let config = Config::new(MAINNET_PARAMS);
+    let consensus = TestConsensus::new(&config);
+    let genesis = consensus.headers_store().get_header(config.params.genesis.hash).unwrap();
+    let mut header = (*genesis).clone();
+    header.daa_score = u64::MAX / 2;
+    header.finalize();
+    let header = Arc::new(header);
+    let proof = vec![vec![header.clone()]; config.params.max_block_level as usize + 1];
+
+    assert!(matches!(
+        consensus.validate_pruning_proof(&proof, &PruningProofMetadata::new(0.into())),
+        Err(PruningImportError::DaaScoreTooLarge(hash, score, limit))
+            if hash == header.hash && score == limit && limit == u64::MAX / 2
+    ));
+}
+
+fn trusted_block(header: Arc<Header>, blue_score: u64) -> TrustedBlock {
+    TrustedBlock::new(
+        Block::from_header_arc(header),
+        ExternalGhostdagData {
+            blue_score,
+            blue_work: 0.into(),
+            selected_parent: ORIGIN,
+            mergeset_blues: vec![],
+            mergeset_reds: vec![],
+            blues_anticone_sizes: Default::default(),
+        },
+    )
+}
+
+#[test]
+fn apply_pruning_proof_rejects_large_scores_in_trusted_set() {
+    let config = Config::new(MAINNET_PARAMS);
+    let consensus = TestConsensus::new(&config.to_builder().skip_adding_genesis().build());
+    let genesis = Arc::new(Header::from(&config.params.genesis));
+    let proof = vec![vec![genesis.clone()]; config.params.max_block_level as usize + 1];
+    let limit = u64::MAX / 2;
+
+    let mut large_blue = (*genesis).clone();
+    large_blue.blue_score = limit;
+    large_blue.finalize();
+    let large_blue = Arc::new(large_blue);
+    assert!(matches!(
+        consensus.apply_pruning_proof(proof.clone(), &[trusted_block(large_blue.clone(), 0)], &[]),
+        Err(PruningImportError::BlueScoreTooLarge(hash, score, _)) if hash == large_blue.hash && score == limit
+    ));
+
+    let mut large_daa = (*genesis).clone();
+    large_daa.daa_score = limit;
+    large_daa.finalize();
+    let large_daa = Arc::new(large_daa);
+    assert!(matches!(
+        consensus.apply_pruning_proof(proof.clone(), &[trusted_block(large_daa.clone(), 0)], &[]),
+        Err(PruningImportError::DaaScoreTooLarge(hash, score, _)) if hash == large_daa.hash && score == limit
+    ));
+
+    assert!(matches!(
+        consensus.apply_pruning_proof(proof, &[trusted_block(genesis.clone(), limit)], &[]),
+        Err(PruningImportError::BlueScoreTooLarge(hash, score, _)) if hash == genesis.hash && score == limit
+    ));
+}
+
+#[test]
+fn apply_pruning_proof_rejects_large_scores_in_chain_segment() {
+    let config = Config::new(MAINNET_PARAMS);
+    let consensus = TestConsensus::new(&config.to_builder().skip_adding_genesis().build());
+    let genesis = Arc::new(Header::from(&config.params.genesis));
+    let proof = vec![vec![genesis.clone()]; config.params.max_block_level as usize + 1];
+    let limit = u64::MAX / 2;
+
+    let mut large_blue = (*genesis).clone();
+    large_blue.blue_score = limit;
+    large_blue.finalize();
+    let large_blue = Arc::new(large_blue);
+    assert!(matches!(
+        consensus.apply_pruning_proof(proof.clone(), &[], &[large_blue.clone()]),
+        Err(PruningImportError::BlueScoreTooLarge(hash, score, _)) if hash == large_blue.hash && score == limit
+    ));
+
+    let mut large_daa = (*genesis).clone();
+    large_daa.daa_score = limit;
+    large_daa.finalize();
+    let large_daa = Arc::new(large_daa);
+    assert!(matches!(
+        consensus.apply_pruning_proof(proof, &[], &[large_daa.clone()]),
+        Err(PruningImportError::DaaScoreTooLarge(hash, score, _)) if hash == large_daa.hash && score == limit
+    ));
 }
 
 #[tokio::test]

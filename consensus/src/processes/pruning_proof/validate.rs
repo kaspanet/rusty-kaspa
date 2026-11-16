@@ -39,7 +39,7 @@ use crate::{
     },
 };
 
-use super::PruningProofManager;
+use super::{PruningProofManager, validate_header_scores};
 
 struct ProofContext {
     _headers_store: Arc<DbHeadersStore>,
@@ -334,6 +334,10 @@ impl PruningProofManager {
         proof: &PruningPointProof,
         proof_metadata: &PruningProofMetadata,
     ) -> PruningImportResult<()> {
+        for header in proof.iter().flatten() {
+            validate_header_scores(header)?;
+        }
+
         // Initialize the stores for the incoming pruning proof (the challenger)
         let challenger =
             ProofContext::from_proof(self, proof, true)?.continue_value().ok_or(PruningImportError::PruningValidationInterrupted)?;

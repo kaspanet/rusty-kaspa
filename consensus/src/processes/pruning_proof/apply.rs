@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-use super::PruningProofManager;
+use super::{IMPORT_SCORE_LIMIT, PruningProofManager, validate_header_scores};
 
 impl PruningProofManager {
     pub fn apply_proof(
@@ -54,6 +54,20 @@ impl PruningProofManager {
         header_only_chain_segment: &[Arc<Header>],
     ) -> PruningImportResult<()> {
         // Following validation of a pruning proof, various consensus storages must be updated
+
+        for trusted_block in trusted_set {
+            validate_header_scores(&trusted_block.block.header)?;
+            if trusted_block.ghostdag.blue_score >= IMPORT_SCORE_LIMIT {
+                return Err(PruningImportError::BlueScoreTooLarge(
+                    trusted_block.block.hash(),
+                    trusted_block.ghostdag.blue_score,
+                    IMPORT_SCORE_LIMIT,
+                ));
+            }
+        }
+        for header in header_only_chain_segment {
+            validate_header_scores(header)?;
+        }
 
         // trusted headers and the chain segment are supplied separately from the validated proof, so they need origin validation here
         for header in trusted_set.iter().map(|tb| &tb.block.header).chain(header_only_chain_segment.iter()) {

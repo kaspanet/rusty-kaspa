@@ -19,6 +19,12 @@ pub enum PruningImportError {
     #[error("the proof header {0} has no parents and isn't genesis")]
     NonGenesisParentlessHeader(Hash),
 
+    #[error("block {0} has blue score {1} at or above the import limit {2}")]
+    BlueScoreTooLarge(Hash, u64, u64),
+
+    #[error("block {0} has DAA score {1} at or above the import limit {2}")]
+    DaaScoreTooLarge(Hash, u64, u64),
+
     #[error("the proof header {0} at level {1} has blue work inconsistent with its parents")]
     PruningProofInconsistentBlueWork(Hash, BlockLevel),
 
