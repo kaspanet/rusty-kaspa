@@ -337,9 +337,14 @@ impl<
 
             let mut any_qualified = false;
             for g in groups.iter_mut() {
-                let Some(selected_representative) =
-                    self.select_parent_from_k_colouring(conflict_genesis, g.subgroup.as_ref(), all_tips, k, &conflict_zone_manager)
-                else {
+                let Some(selected_representative) = self.select_parent_from_k_colouring(
+                    conflict_genesis,
+                    g.nca,
+                    g.subgroup.as_ref(),
+                    all_tips,
+                    k,
+                    &conflict_zone_manager,
+                ) else {
                     continue;
                 };
                 g.k = k;
@@ -384,14 +389,17 @@ impl<
     fn select_parent_from_k_colouring(
         &self,
         conflict_genesis: Hash,
+        nca: Hash,
         subgroup: &[Hash],
         all_tips: &[Hash],
         k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
-        // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
-        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied());
-        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, k_to_check, Some(subgroup_virtual_sp));
+        // selected an anchor in this subgroup => Conditioned upon virtual agreeing with this subgroup.
+        // tips_only: the virtual SP must be a tip so it bounds the later anchor search to a
+        // non-empty region (a tip agrees with itself; an internal side-branch anchor would not).
+        let subgroup_virtual_anchor = conflict_zone_manager.find_selected_anchor(subgroup, k_to_check, None, Some(nca), true);
+        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, k_to_check, subgroup_virtual_anchor);
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
@@ -433,8 +441,8 @@ impl<
 
         if cascade_result.accepted {
             Some(SortableBlock {
-                hash: subgroup_virtual_sp,
-                blue_work: self.headers_store.get_header(subgroup_virtual_sp).unwrap().blue_work,
+                hash: subgroup_virtual_anchor,
+                blue_work: self.headers_store.get_header(subgroup_virtual_anchor).unwrap().blue_work,
             })
         } else {
             None

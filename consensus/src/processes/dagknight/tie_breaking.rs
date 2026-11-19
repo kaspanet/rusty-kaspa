@@ -127,7 +127,9 @@ impl<
 
         zone.fill_zone_data(all_tips);
 
-        let virtual_cd = zone.k_colouring(all_tips, k, None);
+        // Free search: no NCA is passed, so the anchor is freely selected from all parents.
+        let anchor = zone.find_selected_anchor(all_tips, k, None, None, false);
+        let virtual_cd: ColoringData = zone.diamond_coloring(all_tips, k, anchor);
         (zone, virtual_cd)
     }
 
@@ -354,10 +356,10 @@ mod tests {
         assert_eq!(
             zone.get_data(dag.hash_x).unwrap().selected_anchor,
             dag.hash_c,
-            "X's free-selected parent must be C (bw=3 > Y's bw=2)"
+            "X's free-selected anchor must be C (bw=3 > Y's bw=2)"
         );
-        assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_anchor, dag.hash_b, "C's free-selected parent must be B");
-        assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_anchor, dag.hash_a, "B's parent is genesis A");
+        assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_anchor, dag.hash_b, "C's free-selected anchor must be B");
+        assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_anchor, dag.hash_a, "B's anchor is genesis A");
 
         // All 4 discovered blocks are blue within k=0 (D is dead-end, not discovered)
         let blues: Vec<Hash> = ChainColoringIterator::new(&virtual_cd, dag.hash_a, &zone, &*dag.tie_breaker.headers_store).collect();
