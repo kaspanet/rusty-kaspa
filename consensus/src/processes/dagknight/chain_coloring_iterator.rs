@@ -29,17 +29,17 @@ pub struct ChainColoringIterator<'a, R: ColoringReader, H: HeaderStoreReader> {
 }
 
 impl<'a, R: ColoringReader, H: HeaderStoreReader> ChainColoringIterator<'a, R, H> {
-    /// Iterates the blue set of `coloring` future-to-past. `coloring.selected_parent`
-    /// must start a selected-parent chain that reaches `root`.
+    /// Iterates the blue set of `coloring` future-to-past. `coloring.selected_anchor`
+    /// must start a selected-anchor chain that reaches `root`.
     pub fn new(coloring: &ColoringData, root: Hash, coloring_reader: &'a R, headers_store: &'a H) -> Self {
         let mut it = Self {
             root,
-            chain: coloring.selected_parent,
-            heap: BinaryHeap::with_capacity(coloring.mergeset_blues.len() + 1),
+            chain: coloring.selected_anchor,
+            heap: BinaryHeap::with_capacity(coloring.blues.len() + 1),
             coloring_reader,
             headers_store,
         };
-        for &blue in coloring.mergeset_blues.iter() {
+        for &blue in coloring.blues.iter() {
             it.heap.push(it.sortable_block(blue));
         }
         it
@@ -59,8 +59,8 @@ impl<'a, R: ColoringReader, H: HeaderStoreReader> Iterator for ChainColoringIter
         let block = record.hash;
         if block == self.chain && block != self.root {
             let data = self.coloring_reader.get_coloring_data(block);
-            self.chain = data.selected_parent;
-            for &blue in data.mergeset_blues.iter() {
+            self.chain = data.selected_anchor;
+            for &blue in data.blues.iter() {
                 let blue = self.sortable_block(blue);
                 debug_assert!(blue < record, "mergeset blues sort below their record");
                 self.heap.push(blue);

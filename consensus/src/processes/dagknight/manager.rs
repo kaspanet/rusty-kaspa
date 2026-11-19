@@ -189,7 +189,7 @@ impl<
     pub fn get_selected_parent(&self, pov_hash: Hash) -> Result<Hash, StoreError> {
         let key = self.get_key(pov_hash);
 
-        Ok(self.coloring_store.get_data(key)?.selected_parent)
+        Ok(self.coloring_store.get_data(key)?.selected_anchor)
     }
 
     pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
@@ -212,10 +212,10 @@ impl<
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
-            return ColoringData::new_with_selected_parent(selected_parent, 1); // k is only a capacity hint here
+            return ColoringData::new_with_selected_anchor(selected_parent, 1); // k is only a capacity hint here
         }
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = ColoringData::new_with_selected_parent(selected_parent, k);
+        let mut new_block_data = ColoringData::new_with_selected_anchor(selected_parent, k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
@@ -230,10 +230,10 @@ impl<
             }
         }
 
-        let blue_score = self.get_blue_score(selected_parent).unwrap() + new_block_data.mergeset_blues.len() as u64;
+        let blue_score = self.get_blue_score(selected_parent).unwrap() + new_block_data.blues.len() as u64;
 
         let added_blue_work: BlueWorkType =
-            new_block_data.mergeset_blues.iter().cloned().map(|hash| calc_work(self.headers_store.get_bits(hash).unwrap())).sum();
+            new_block_data.blues.iter().cloned().map(|hash| calc_work(self.headers_store.get_bits(hash).unwrap())).sum();
         let blue_work: BlueWorkType = self.get_blue_work(selected_parent).unwrap() + added_blue_work;
 
         new_block_data.finalize_coloring_data(blue_score, blue_work);
@@ -267,7 +267,7 @@ impl<
         }
 
         // Iterate over blue peers and check for k-cluster violations
-        for &peer in chain_block.data.mergeset_blues.iter() {
+        for &peer in chain_block.data.blues.iter() {
             // Skip blocks that are in the past of blue_candidate (since they are not in its anticone)
             if self.reachability_service.is_dag_ancestor_of(peer, blue_candidate) {
                 continue;
@@ -307,7 +307,7 @@ impl<
     /// Expects `block` to be in the blue set of `context`
     fn blue_anticone_size(&self, block: Hash, context: &ColoringData) -> KType {
         let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
-        let mut current_selected_parent = context.selected_parent;
+        let mut current_selected_parent = context.selected_anchor;
         loop {
             if let Some(size) = current_blues_anticone_sizes.get(&block) {
                 return *size;
@@ -323,9 +323,9 @@ impl<
     }
 
     fn check_blue_candidate(&self, new_block_data: &ColoringData, blue_candidate: Hash, k: KType) -> ColoringOutput {
-        // The maximum length of new_block_data.mergeset_blues can be K+1 because
+        // The maximum length of new_block_data.blues can be K+1 because
         // it contains the selected parent.
-        if new_block_data.mergeset_blues.len() as KType == k + 1 {
+        if new_block_data.blues.len() as KType == k + 1 {
             return ColoringOutput::Red;
         }
 
@@ -354,8 +354,8 @@ impl<
             }
 
             chain_block = ChainBlock {
-                hash: Some(chain_block.data.selected_parent),
-                data: ChainBlockData::Arc(self.get_data(chain_block.data.selected_parent).unwrap()),
+                hash: Some(chain_block.data.selected_anchor),
+                data: ChainBlockData::Arc(self.get_data(chain_block.data.selected_anchor).unwrap()),
             }
         }
     }
@@ -801,7 +801,7 @@ mod tests {
             (hash_y, hash_z),
             (hash_x, hash_y),
         ] {
-            let cd = ColoringData::new_with_selected_parent(selected_parent, 0);
+            let cd = ColoringData::new_with_selected_anchor(selected_parent, 0);
             manager_committed.insert(hash, Arc::new(cd.clone())).unwrap();
             manager_free.insert(hash, Arc::new(cd)).unwrap();
         }

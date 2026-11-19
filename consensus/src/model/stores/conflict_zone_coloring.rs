@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 pub struct ColoringData {
     pub blue_score: u64,
     pub blue_work: BlueWorkType,
-    pub selected_parent: Hash,
-    pub mergeset_blues: BlockHashes,
-    pub mergeset_reds: BlockHashes,
+    pub selected_anchor: Hash,
+    /// All blue blocks: the core (anchor + diamond packet).
+    pub blues: BlockHashes,
+    pub reds: BlockHashes,
     pub blues_anticone_sizes: HashKTypeMap,
 }
 
@@ -29,33 +30,33 @@ impl ColoringData {
     pub fn new(
         blue_score: u64,
         blue_work: BlueWorkType,
-        selected_parent: Hash,
-        mergeset_blues: BlockHashes,
-        mergeset_reds: BlockHashes,
+        selected_anchor: Hash,
+        blues: BlockHashes,
+        reds: BlockHashes,
         blues_anticone_sizes: HashKTypeMap,
     ) -> Self {
-        Self { blue_score, blue_work, selected_parent, mergeset_blues, mergeset_reds, blues_anticone_sizes }
+        Self { blue_score, blue_work, selected_anchor, blues, reds, blues_anticone_sizes }
     }
 
-    pub fn new_with_selected_parent(selected_parent: Hash, k: KType) -> Self {
-        let mut mergeset_blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
+    pub fn new_with_selected_anchor(selected_anchor: Hash, k: KType) -> Self {
+        let mut blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
         let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
-        mergeset_blues.push(selected_parent);
-        blues_anticone_sizes.insert(selected_parent, 0);
+        blues.push(selected_anchor);
+        blues_anticone_sizes.insert(selected_anchor, 0);
 
         Self {
             blue_score: Default::default(),
             blue_work: Default::default(),
-            selected_parent,
-            mergeset_blues: BlockHashes::new(mergeset_blues),
-            mergeset_reds: Default::default(),
+            selected_anchor,
+            blues: BlockHashes::new(blues),
+            reds: Default::default(),
             blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
         }
     }
 
     pub fn add_blue(&mut self, block: Hash, blue_anticone_size: KType, block_blues_anticone_sizes: &BlockHashMap<KType>) {
-        // Add the new blue block to mergeset blues
-        BlockHashes::make_mut(&mut self.mergeset_blues).push(block);
+        // Add the new blue block to blues
+        BlockHashes::make_mut(&mut self.blues).push(block);
 
         // Get a mut ref to internal anticone size map
         let blues_anticone_sizes = HashKTypeMap::make_mut(&mut self.blues_anticone_sizes);
@@ -70,8 +71,8 @@ impl ColoringData {
     }
 
     pub fn add_red(&mut self, block: Hash) {
-        // Add the new red block to mergeset reds
-        BlockHashes::make_mut(&mut self.mergeset_reds).push(block);
+        // Add the new red block to reds
+        BlockHashes::make_mut(&mut self.reds).push(block);
     }
 
     pub fn finalize_coloring_data(&mut self, blue_score: u64, blue_work: BlueWorkType) {
@@ -83,7 +84,7 @@ impl ColoringData {
 impl MemSizeEstimator for ColoringData {
     fn estimate_mem_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>();
-        bytes += (self.mergeset_blues.len() + self.mergeset_reds.len()) * size_of::<Hash>();
+        bytes += (self.blues.len() + self.reds.len()) * size_of::<Hash>();
         bytes += self.blues_anticone_sizes.len() * size_of::<(Hash, KType)>();
         bytes
     }
@@ -177,7 +178,7 @@ impl MemoryConflictZoneColoringStore {
 
 impl ConflictZoneColoringStoreReader for MemoryConflictZoneColoringStore {
     fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.selected_parent)
+        Ok(self.get_data(key)?.selected_anchor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -246,7 +247,7 @@ impl DbConflictZoneColoringStore {
 
 impl ConflictZoneColoringStoreReader for DbConflictZoneColoringStore {
     fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.selected_parent)
+        Ok(self.get_data(key)?.selected_anchor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -389,17 +390,17 @@ mod tests {
         let cd1 = ColoringData {
             blue_score: 10,
             blue_work: Default::default(),
-            selected_parent: Hash::from_u64_word(1),
-            mergeset_blues: Default::default(),
-            mergeset_reds: Default::default(),
+            selected_anchor: Hash::from_u64_word(1),
+            blues: Default::default(),
+            reds: Default::default(),
             blues_anticone_sizes: Default::default(),
         };
         let cd2 = ColoringData {
             blue_score: 20,
             blue_work: Default::default(),
-            selected_parent: Hash::from_u64_word(2),
-            mergeset_blues: Default::default(),
-            mergeset_reds: Default::default(),
+            selected_anchor: Hash::from_u64_word(2),
+            blues: Default::default(),
+            reds: Default::default(),
             blues_anticone_sizes: Default::default(),
         };
 

@@ -350,14 +350,14 @@ mod tests {
         let (zone, virtual_cd) = dag.tie_breaker.free_coloring(dag.hash_a, &all_tips, 2);
 
         // Verify the exact free search chain: X → C → B → A
-        assert_eq!(virtual_cd.selected_parent, dag.hash_x, "virtual selected parent must be X (max blue_work)");
+        assert_eq!(virtual_cd.selected_anchor, dag.hash_x, "virtual selected anchor must be X (max blue_work)");
         assert_eq!(
-            zone.get_data(dag.hash_x).unwrap().selected_parent,
+            zone.get_data(dag.hash_x).unwrap().selected_anchor,
             dag.hash_c,
             "X's free-selected parent must be C (bw=3 > Y's bw=2)"
         );
-        assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_parent, dag.hash_b, "C's free-selected parent must be B");
-        assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_parent, dag.hash_a, "B's parent is genesis A");
+        assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_anchor, dag.hash_b, "C's free-selected parent must be B");
+        assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_anchor, dag.hash_a, "B's parent is genesis A");
 
         // All 6 discovered blocks are blue within k=2 (D is dead-end, not discovered)
         let blues: Vec<Hash> = ChainColoringIterator::new(&virtual_cd, dag.hash_a, &zone, &*dag.tie_breaker.headers_store).collect();
