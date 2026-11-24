@@ -7,6 +7,7 @@ use crate::{
         block_window_cache::BlockWindowCacheStore,
         daa::DbDaaStore,
         dagknight::DbDagknightStore,
+        dagknight_rank::DbRankStore,
         depth::DbDepthStore,
         ghostdag::{CompactGhostdagData, DbGhostdagStore},
         headers::{CompactHeaderData, DbHeadersStore},
@@ -55,6 +56,7 @@ pub struct ConsensusStorage {
     pub virtual_stores: Arc<RwLock<VirtualStores>>,
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
     pub dagknight_store: Arc<DbDagknightStore>,
+    pub dagknight_rank_store: Arc<DbRankStore>,
     pub umc_persistence_store: Arc<DbUmcCascadeStore>,
 
     // Append-only stores
@@ -271,6 +273,7 @@ impl ConsensusStorage {
         // TODO[DK]: Small cache policy for dagknight data; this can be tuned via perf params later
         let dagknight_builder = PolicyBuilder::new().bytes_budget(scaled(5_000_000)).tracked_bytes();
         let dagknight_store = Arc::new(DbDagknightStore::new(db.clone(), dagknight_builder.build()));
+        let dagknight_rank_store = Arc::new(DbRankStore::new(db.clone(), CachePolicy::Count(1024)));
         let umc_persistence_store = Arc::new(DbUmcCascadeStore::new(db.clone(), CachePolicy::Count(256)));
 
         Arc::new(Self {
@@ -302,6 +305,7 @@ impl ConsensusStorage {
             smt_metadata_store,
             lkg_virtual_state,
             dagknight_store,
+            dagknight_rank_store,
             umc_persistence_store,
         })
     }

@@ -16,6 +16,7 @@ use crate::{
         stores::{
             children::ChildrenStore,
             dagknight::{DagknightStore, DagknightStoreReader},
+            dagknight_rank::RankStore,
             ghostdag::GhostdagData,
             headers::HeaderStoreReader,
             reachability::{MemoryReachabilityStore, ReachabilityStore, ReachabilityStoreReader},
@@ -95,9 +96,11 @@ pub struct DagknightExecutor<
     D: RelationsStoreReader + Clone,
     E: UmcCascadeStoreReader + Clone + 'static,
     R: ReachabilityStoreReader + Clone,
+    P: RankStore + 'static,
 > {
     pub genesis_hash: Hash,
     pub dagknight_store: Arc<C>,
+    pub rank_store: Arc<P>,
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub umc_persistence_store: Arc<E>,
@@ -117,9 +120,18 @@ impl<
     D: RelationsStoreReader + Clone,
     E: UmcCascadeStore + Clone,
     R: ReachabilityStoreReader + Clone,
-> DagknightExecutor<C, O, D, E, R>
+    P: RankStore + 'static,
+> DagknightExecutor<C, O, D, E, R, P>
 {
     pub fn dagknight(&self, parents: &[Hash]) -> DagknightData {
+        self.resolve_conflicts(parents, None)
+    }
+
+    pub fn dagknight_for_block(&self, block: Hash, parents: &[Hash]) -> DagknightData {
+        self.resolve_conflicts(parents, Some(block))
+    }
+
+    fn resolve_conflicts(&self, parents: &[Hash], block: Option<Hash>) -> DagknightData {
         /*
             input: a set of block parents
             output: the selected parent + incremental metadata
@@ -174,7 +186,7 @@ impl<
             }
 
             // Pick a "winner" among these subgroups
-            let (winning_conflict_genesis, winning_subgroup) = {
+            let (winning_conflict_genesis, winning_subgroup, winning_rank) = {
                 let best_groups = self.rank(conflict_genesis, &agreement_grouping, &curr_subgroup);
 
                 #[allow(clippy::style)]
@@ -182,12 +194,17 @@ impl<
                     self.tie_breaking(conflict_genesis, &curr_subgroup, &best_groups)
                 } else {
                     let single_winner = best_groups.into_iter().next().expect("best_groups should be non-empty after filtering");
-                    (single_winner.conflict_genesis, single_winner.subgroup)
+                    (single_winner.conflict_genesis, single_winner.subgroup, single_winner.k)
                 };
 
                 // This will always be Some since curr_subgroup.len() > 1 and thus there is at least one subgroup
                 final_winner
             };
+
+            debug!("Dagknight conflict {}: winning rank {}", conflict_genesis, winning_rank);
+            if let Some(block) = block {
+                self.rank_store.insert_rank(block, conflict_genesis, winning_rank).unwrap();
+            }
 
             // Add the non-winners to the ordered parents
             agreement_grouping.iter().for_each(|(&conflict_genesis, subgroup)| {
@@ -269,7 +286,7 @@ impl<
     }
 
     /// Tie-breaking rule in case of multiple winning subgroups with the same rank value.
-    fn tie_breaking(&self, conflict_genesis: Hash, all_tips: &[Hash], subgroups: &[GroupMetadata]) -> (Hash, Arc<Vec<Hash>>) {
+    fn tie_breaking(&self, conflict_genesis: Hash, all_tips: &[Hash], subgroups: &[GroupMetadata]) -> (Hash, Arc<Vec<Hash>>, KType) {
         debug!("Winning groups had rank k = {}", subgroups[0].k);
         let mutual_k = subgroups[0].k;
 
@@ -284,7 +301,10 @@ impl<
         let winning_conflict_genesis = subgroups[winning_index].conflict_genesis;
         let winning_subgroup = subgroups[winning_index].subgroup.clone();
 
-        (winning_conflict_genesis, winning_subgroup)
+        // TODO: Tiebreaking will compare nearby ranks, so retain the winner's actual rank.
+        let winning_k = subgroups[winning_index].k;
+
+        (winning_conflict_genesis, winning_subgroup, winning_k)
     }
 
     /// Follows the Calculate-Rank algorithm in the DK paper
@@ -749,6 +769,7 @@ mod tests {
         let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map));
 
         let dk_executor = DagknightExecutor {
+            rank_store: Arc::new(crate::model::stores::dagknight_rank::MemoryRankStore::default()),
             genesis_hash,
             dagknight_store: dagknight_store.clone(),
             headers_store: headers_store.clone(),
@@ -954,6 +975,7 @@ mod tests {
         let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map));
 
         let dk_executor = DagknightExecutor {
+            rank_store: Arc::new(crate::model::stores::dagknight_rank::MemoryRankStore::default()),
             genesis_hash,
             dagknight_store: dagknight_store.clone(),
             headers_store: headers_store.clone(),
@@ -1035,6 +1057,7 @@ mod tests {
         let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map));
 
         let dk_executor = DagknightExecutor {
+            rank_store: Arc::new(crate::model::stores::dagknight_rank::MemoryRankStore::default()),
             genesis_hash,
             dagknight_store: dagknight_store.clone(),
             headers_store: headers_store.clone(),
@@ -1152,6 +1175,7 @@ mod tests {
         let dk_map = RefCell::new(HashMap::new());
         let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map));
         let dk_executor = DagknightExecutor {
+            rank_store: Arc::new(crate::model::stores::dagknight_rank::MemoryRankStore::default()),
             genesis_hash,
             dagknight_store,
             headers_store,
@@ -1203,6 +1227,7 @@ mod tests {
         let dk_map = RefCell::new(HashMap::new());
         let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map));
         let dk_executor = DagknightExecutor {
+            rank_store: Arc::new(crate::model::stores::dagknight_rank::MemoryRankStore::default()),
             genesis_hash,
             dagknight_store,
             headers_store,

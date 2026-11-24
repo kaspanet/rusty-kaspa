@@ -94,6 +94,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
     let headers_store = Arc::new(MemoryHeaderStore::new());
 
     let dk_executor = DagknightExecutor {
+        rank_store: Arc::new(kaspa_consensus::model::stores::dagknight_rank::MemoryRankStore::default()),
         genesis_hash: ORIGIN,
         dagknight_store: dagknight_store.clone(),
         headers_store: headers_store.clone(),

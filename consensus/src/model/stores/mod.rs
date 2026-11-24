@@ -4,6 +4,7 @@ pub mod block_window_cache;
 pub mod children;
 pub mod daa;
 pub mod dagknight;
+pub mod dagknight_rank;
 pub mod depth;
 pub mod ghostdag;
 pub mod headers;
