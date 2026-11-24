@@ -99,7 +99,7 @@ impl MemoryDagknightStore {
 
 impl DagknightStoreReader for MemoryDagknightStore {
     fn get_selected_parent(&self, dk_key: DagknightKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(dk_key)?.selected_parent)
+        Ok(self.get_data(dk_key)?.coloring_progenitor)
     }
 
     fn get_data(&self, key: DagknightKey) -> Result<Arc<GhostdagData>, StoreError> {
@@ -161,7 +161,7 @@ impl DbDagknightStore {
 
 impl DagknightStoreReader for DbDagknightStore {
     fn get_selected_parent(&self, dk_key: DagknightKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(dk_key)?.selected_parent)
+        Ok(self.get_data(dk_key)?.coloring_progenitor)
     }
 
     fn get_data(&self, dk_key: DagknightKey) -> Result<Arc<GhostdagData>, StoreError> {

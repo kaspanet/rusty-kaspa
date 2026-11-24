@@ -694,7 +694,7 @@ impl PruningProcessor {
     }
 
     fn get_sink(&self) -> Hash {
-        self.lkg_virtual_state.load().coloring_ghostdag_data.selected_parent
+        self.lkg_virtual_state.load().coloring_ghostdag_data.coloring_progenitor
     }
 
     fn past_pruning_points(&self) -> BlockHashSet {

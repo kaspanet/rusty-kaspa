@@ -162,7 +162,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     pub fn get_selected_parent(&self, pov_hash: Hash) -> Result<Hash, StoreError> {
         let key = self.get_key(pov_hash);
 
-        Ok(self.dagknight_store.get_data(key)?.selected_parent)
+        Ok(self.dagknight_store.get_data(key)?.coloring_progenitor)
     }
 
     pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
@@ -185,10 +185,10 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
-            return GhostdagData::new_with_selected_parent(selected_parent, 1); // k is only a capacity hint here
+            return GhostdagData::new_with_coloring_progenitor(selected_parent, 1); // k is only a capacity hint here
         }
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = GhostdagData::new_with_selected_parent(selected_parent, k);
+        let mut new_block_data = GhostdagData::new_with_coloring_progenitor(selected_parent, k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
@@ -280,7 +280,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     /// Expects `block` to be in the blue set of `context`
     fn blue_anticone_size(&self, block: Hash, context: &GhostdagData) -> KType {
         let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
-        let mut current_selected_parent = context.selected_parent;
+        let mut current_selected_parent = context.coloring_progenitor;
         loop {
             if let Some(size) = current_blues_anticone_sizes.get(&block) {
                 return *size;
@@ -327,8 +327,8 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             }
 
             chain_block = ChainBlock {
-                hash: Some(chain_block.data.selected_parent),
-                data: self.get_data(chain_block.data.selected_parent).unwrap().into(),
+                hash: Some(chain_block.data.coloring_progenitor),
+                data: self.get_data(chain_block.data.coloring_progenitor).unwrap().into(),
             }
         }
     }
@@ -816,7 +816,7 @@ mod tests {
             (hash_y, hash_z),
             (hash_x, hash_y),
         ] {
-            let gd = GhostdagData::new_with_selected_parent(selected_parent, 0);
+            let gd = GhostdagData::new_with_coloring_progenitor(selected_parent, 0);
             manager_committed.insert(hash, Arc::new(gd.clone())).unwrap();
             manager_free.insert(hash, Arc::new(gd)).unwrap();
         }

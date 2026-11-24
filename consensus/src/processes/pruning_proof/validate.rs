@@ -71,7 +71,7 @@ impl ProofLevelContext<'_> {
             if defender.ghostdag_store.has(current).unwrap() {
                 break Some(current);
             } else {
-                current = challenger_gd_of_current.selected_parent;
+                current = challenger_gd_of_current.coloring_progenitor;
                 if current.is_origin() {
                     break None;
                 }
@@ -239,7 +239,7 @@ impl ProofContext {
                 reachability::add_block(
                     level_reachability.deref_mut(),
                     header.hash,
-                    ghostdag_data.selected_parent,
+                    ghostdag_data.coloring_progenitor,
                     &mut reachability_mergeset,
                 )
                 .unwrap();

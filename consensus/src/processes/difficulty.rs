@@ -25,7 +25,7 @@ trait DifficultyManagerExtension {
     #[inline]
     #[must_use]
     fn internal_calc_daa_score(&self, coloring_ghostdag_data: &GhostdagData, mergeset_non_daa: &BlockHashSet) -> u64 {
-        let sp_daa_score = self.headers_store().get_daa_score(coloring_ghostdag_data.selected_parent).unwrap();
+        let sp_daa_score = self.headers_store().get_daa_score(coloring_ghostdag_data.coloring_progenitor).unwrap();
         sp_daa_score + (coloring_ghostdag_data.mergeset_size() - mergeset_non_daa.len()) as u64
     }
 
@@ -170,7 +170,7 @@ impl<T: HeaderStoreReader, U: GhostdagStoreReader> SampledDifficultyManager<T, U
 
         // Until there are enough blocks for a valid calculation the difficulty should remain constant.
         if difficulty_blocks.len() < self.min_difficulty_window_size {
-            let selected_parent = coloring_ghostdag_data.selected_parent;
+            let selected_parent = coloring_ghostdag_data.coloring_progenitor;
             if selected_parent == self.genesis_hash {
                 return self.genesis_bits;
             }

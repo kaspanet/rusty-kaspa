@@ -124,7 +124,7 @@ impl<
         }
 
         // Walk the chain: each link adds itself (chain block) and its mergeset blues
-        let mut curr_sp = virtual_gd.selected_parent;
+        let mut curr_sp = virtual_gd.coloring_progenitor;
         while curr_sp != conflict_genesis {
             chain_blocks.push(curr_sp);
             blue_set.insert(curr_sp);
@@ -132,7 +132,7 @@ impl<
             for &blue_block in gd.mergeset_blues.iter() {
                 blue_set.insert(blue_block);
             }
-            curr_sp = gd.selected_parent;
+            curr_sp = gd.coloring_progenitor;
         }
         blue_set.insert(conflict_genesis);
         chain_blocks.push(conflict_genesis);
@@ -175,7 +175,7 @@ impl<
 
         // Walk the chain from virtual's selected parent back to conflict_genesis
         let mut chain_blocks: Vec<Hash> = Vec::new();
-        let mut curr_sp = virtual_gd.selected_parent;
+        let mut curr_sp = virtual_gd.coloring_progenitor;
         while curr_sp != conflict_genesis {
             chain_blocks.push(curr_sp);
             curr_sp = conflict_zone_manager.get_selected_parent(curr_sp).unwrap();

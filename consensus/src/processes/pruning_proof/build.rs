@@ -596,7 +596,7 @@ impl PruningProofManager {
             reachability::add_block(
                 level_reachability.deref_mut(),
                 current,
-                ghostdag_data.selected_parent,
+                ghostdag_data.coloring_progenitor,
                 &mut reachability_mergeset,
             )
             .unwrap();

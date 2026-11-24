@@ -150,7 +150,7 @@ impl PruningProofManager {
                     GhostdagData {
                         blue_score: header.blue_score,
                         blue_work: header.blue_work,
-                        selected_parent: calculated_coloring_gd.selected_parent,
+                        coloring_progenitor: calculated_coloring_gd.coloring_progenitor,
                         mergeset_blues: calculated_coloring_gd.mergeset_blues,
                         mergeset_reds: calculated_coloring_gd.mergeset_reds,
                         blues_anticone_sizes: calculated_coloring_gd.blues_anticone_sizes,
@@ -158,7 +158,7 @@ impl PruningProofManager {
                     GhostdagData {
                         blue_score: header.blue_score,
                         blue_work: header.blue_work,
-                        selected_parent: calculated_topology_gd.selected_parent,
+                        coloring_progenitor: calculated_topology_gd.coloring_progenitor,
                         mergeset_blues: calculated_topology_gd.mergeset_blues,
                         mergeset_reds: calculated_topology_gd.mergeset_reds,
                         blues_anticone_sizes: calculated_topology_gd.blues_anticone_sizes,

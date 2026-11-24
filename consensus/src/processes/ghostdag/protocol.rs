@@ -163,7 +163,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
-            return GhostdagData::new_with_selected_parent(selected_parent, 1); // k is only a capacity hint here
+            return GhostdagData::new_with_coloring_progenitor(selected_parent, 1); // k is only a capacity hint here
         }
 
         self.incremental_coloring(parents, selected_parent)
@@ -172,7 +172,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
     pub fn incremental_coloring(&self, parents: &[Hash], selected_parent: Hash) -> GhostdagData {
         let k = self.k;
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = GhostdagData::new_with_selected_parent(selected_parent, k);
+        let mut new_block_data = GhostdagData::new_with_coloring_progenitor(selected_parent, k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
@@ -266,7 +266,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
     /// Expects `block` to be in the blue set of `context`
     fn blue_anticone_size(&self, block: Hash, context: &GhostdagData) -> KType {
         let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
-        let mut current_selected_parent = context.selected_parent;
+        let mut current_selected_parent = context.coloring_progenitor;
         loop {
             if let Some(size) = current_blues_anticone_sizes.get(&block) {
                 return *size;
@@ -313,8 +313,8 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             }
 
             chain_block = ChainBlock {
-                hash: Some(chain_block.data.selected_parent),
-                data: self.ghostdag_store.get_data(chain_block.data.selected_parent).unwrap().into(),
+                hash: Some(chain_block.data.coloring_progenitor),
+                data: self.ghostdag_store.get_data(chain_block.data.coloring_progenitor).unwrap().into(),
             }
         }
     }

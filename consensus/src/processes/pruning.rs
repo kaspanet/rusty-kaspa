@@ -111,18 +111,18 @@ impl<
         let pruning_depth = self.pruning_depth;
         let finality_depth = self.finality_depth;
 
-        let selected_parent_blue_score = self.headers_store.get_blue_score(ghostdag_data.selected_parent).unwrap();
+        let selected_parent_blue_score = self.headers_store.get_blue_score(ghostdag_data.coloring_progenitor).unwrap();
 
-        let pruning_sample = if ghostdag_data.selected_parent == self.genesis_hash {
+        let pruning_sample = if ghostdag_data.coloring_progenitor == self.genesis_hash {
             self.genesis_hash
         } else {
             let selected_parent_pruning_sample =
-                self.pruning_samples_store.pruning_sample_from_pov(ghostdag_data.selected_parent).unwrap();
+                self.pruning_samples_store.pruning_sample_from_pov(ghostdag_data.coloring_progenitor).unwrap();
             let selected_parent_pruning_sample_blue_score = self.headers_store.get_blue_score(selected_parent_pruning_sample).unwrap();
 
             if self.is_pruning_sample(selected_parent_blue_score, selected_parent_pruning_sample_blue_score, finality_depth) {
                 // The selected parent is the most recent sample
-                ghostdag_data.selected_parent
+                ghostdag_data.coloring_progenitor
             } else {
                 // ...otherwise take the sample from its pov
                 selected_parent_pruning_sample
@@ -130,7 +130,7 @@ impl<
         };
 
         let is_self_pruning_sample = self.is_pruning_sample(ghostdag_data.blue_score, selected_parent_blue_score, finality_depth);
-        let selected_parent_pruning_point = self.headers_store.get_header(ghostdag_data.selected_parent).unwrap().pruning_point;
+        let selected_parent_pruning_point = self.headers_store.get_header(ghostdag_data.coloring_progenitor).unwrap().pruning_point;
         let mut steps = 1;
         let mut current = pruning_sample;
         let pruning_point = loop {
@@ -167,7 +167,7 @@ impl<
     }
 
     pub fn next_pruning_points(&self, sink_ghostdag: CompactGhostdagData, current_pruning_point: Hash) -> Vec<Hash> {
-        if sink_ghostdag.selected_parent.is_origin() {
+        if sink_ghostdag.coloring_progenitor.is_origin() {
             // This only happens when sink is genesis
             return vec![];
         }

@@ -151,12 +151,12 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
         if window_size == 0 {
             return Ok(Arc::new(BlockWindowHeap::new()));
         }
-        if coloring_ghostdag_data.selected_parent == self.genesis_hash {
+        if coloring_ghostdag_data.coloring_progenitor == self.genesis_hash {
             // Special case: Genesis does not enter the DAA window due to having a fixed timestamp
             mergeset_non_daa_inserter(self.genesis_hash);
             return Ok(Arc::new(BlockWindowHeap::new()));
         }
-        if coloring_ghostdag_data.selected_parent.is_origin() {
+        if coloring_ghostdag_data.coloring_progenitor.is_origin() {
             return Err(RuleError::InsufficientDaaWindowSize(0));
         }
 
@@ -166,7 +166,7 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
             WindowType::VaryingWindow(_) => None,
         };
 
-        let selected_parent_blue_work = self.topology_ghostdag_store.get_blue_work(coloring_ghostdag_data.selected_parent).unwrap();
+        let selected_parent_blue_work = self.topology_ghostdag_store.get_blue_work(coloring_ghostdag_data.coloring_progenitor).unwrap();
 
         // Try to initialize the window from the cache directly
         if let Some(res) = self.try_init_from_cache(
@@ -190,14 +190,14 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
             Some(&mut mergeset_non_daa_inserter),
         );
 
-        let mut current_coloring_ghostdag = self.coloring_ghostdag_store.get_data(coloring_ghostdag_data.selected_parent).unwrap();
+        let mut current_coloring_ghostdag = self.coloring_ghostdag_store.get_data(coloring_ghostdag_data.coloring_progenitor).unwrap();
 
         // Note: no need to check for cache here, as we already tried to initialize from the passed ghostdag's selected parent cache in `self.try_init_from_cache`
 
         // Walk down the chain until we cross the window boundaries.
         loop {
             // check if we may exit early.
-            if current_coloring_ghostdag.selected_parent.is_origin() {
+            if current_coloring_ghostdag.coloring_progenitor.is_origin() {
                 // Reaching origin means there's no more data, so we expect the window to already be full, otherwise we err.
                 // This error can happen only during an IBD from pruning proof when processing the first headers in the pruning point's
                 // future, and means that the syncer did not provide sufficient trusted information for proper validation
@@ -206,17 +206,17 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
                 } else {
                     return Err(RuleError::InsufficientDaaWindowSize(window_heap.binary_heap.len()));
                 }
-            } else if current_coloring_ghostdag.selected_parent == self.genesis_hash {
+            } else if current_coloring_ghostdag.coloring_progenitor == self.genesis_hash {
                 break;
             }
 
             // Needed for blue_work
-            let parent_topology_ghostdag = self.topology_ghostdag_store.get_data(current_coloring_ghostdag.selected_parent).unwrap();
+            let parent_topology_ghostdag = self.topology_ghostdag_store.get_data(current_coloring_ghostdag.coloring_progenitor).unwrap();
             // Needed for selected parent
-            let parent_coloring_ghostdag = self.coloring_ghostdag_store.get_data(current_coloring_ghostdag.selected_parent).unwrap();
+            let parent_coloring_ghostdag = self.coloring_ghostdag_store.get_data(current_coloring_ghostdag.coloring_progenitor).unwrap();
 
             // No need to further iterate since past of selected parent has only lower blue work
-            if !window_heap.can_push(current_coloring_ghostdag.selected_parent, parent_topology_ghostdag.blue_work) {
+            if !window_heap.can_push(current_coloring_ghostdag.coloring_progenitor, parent_topology_ghostdag.blue_work) {
                 break;
             }
 
@@ -230,7 +230,7 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
             );
 
             // see if we can inherit and merge with the selected parent cache
-            if self.try_merge_with_selected_parent_cache(&mut window_heap, &cache, &current_coloring_ghostdag.selected_parent) {
+            if self.try_merge_with_selected_parent_cache(&mut window_heap, &cache, &current_coloring_ghostdag.coloring_progenitor) {
                 // if successful, we may break out of the loop, with the window already filled.
                 break;
             };
@@ -283,7 +283,7 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
         selected_parent_blue_work: BlueWorkType,
         mergeset_non_daa_inserter: Option<impl FnMut(Hash)>,
     ) -> Option<Arc<BlockWindowHeap>> {
-        cache.get(&ghostdag_data.selected_parent).map(|selected_parent_window| {
+        cache.get(&ghostdag_data.coloring_progenitor).map(|selected_parent_window| {
             let mut heap = Lazy::new(|| BoundedSizeBlockHeap::from_binary_heap(window_size, (*selected_parent_window).clone()));
             // We pass a Lazy heap as an optimization to avoid cloning the selected parent heap in cases where the mergeset contains no samples
             self.push_mergeset(&mut heap, sample_rate, ghostdag_data, selected_parent_blue_work, mergeset_non_daa_inserter);
@@ -311,8 +311,8 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
         coloring_ghostdag_data: &'a GhostdagData,
         selected_parent_blue_work: BlueWorkType,
     ) -> impl Iterator<Item = SampledBlock> + 'a {
-        let selected_parent_block = SortableBlock::new(coloring_ghostdag_data.selected_parent, selected_parent_blue_work);
-        let selected_parent_daa_score = self.headers_store.get_daa_score(coloring_ghostdag_data.selected_parent).unwrap();
+        let selected_parent_block = SortableBlock::new(coloring_ghostdag_data.coloring_progenitor, selected_parent_blue_work);
+        let selected_parent_daa_score = self.headers_store.get_daa_score(coloring_ghostdag_data.coloring_progenitor).unwrap();
         let blue_score_threshold = self.difficulty_manager.lowest_daa_blue_score(coloring_ghostdag_data);
         let mut index: u64 = 0;
 
@@ -365,7 +365,7 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
 
     fn calc_past_median_time(&self, coloring_ghostdag_data: &GhostdagData) -> Result<(u64, Arc<BlockWindowHeap>), RuleError> {
         let window = self.block_window(coloring_ghostdag_data, WindowType::MedianTimeWindow)?;
-        let past_median_time = self.past_median_time_manager.calc_past_median_time(&window, coloring_ghostdag_data.selected_parent)?;
+        let past_median_time = self.past_median_time_manager.calc_past_median_time(&window, coloring_ghostdag_data.coloring_progenitor)?;
         Ok((past_median_time, window))
     }
 
@@ -413,7 +413,7 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
         // The full consecutive window covering all sampled window blocks and the full mergesets containing them
         let mut cover = BlockHashSet::with_capacity(capacity_estimate);
         while !unvisited.is_empty() {
-            assert!(!coloring_ghostdag_data.selected_parent.is_origin(), "unvisited still not empty");
+            assert!(!coloring_ghostdag_data.coloring_progenitor.is_origin(), "unvisited still not empty");
             // TODO (relaxed): a possible optimization here is to iterate in the same order as
             // sampled_mergeset_iterator (descending_mergeset) and to break once all samples from
             // this mergeset are reached.
@@ -434,7 +434,7 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
             if unvisited.is_empty() {
                 break;
             }
-            coloring_ghostdag_data = self.coloring_ghostdag_store.get_data(coloring_ghostdag_data.selected_parent).unwrap();
+            coloring_ghostdag_data = self.coloring_ghostdag_store.get_data(coloring_ghostdag_data.coloring_progenitor).unwrap();
         }
         cover.remove(&ORIGIN); // remove origin just in case it was inserted as a selected parent of some block/s
         cover.into_iter().collect()

@@ -316,7 +316,7 @@ impl VirtualStateProcessor {
             .filter(|&h| self.reachability_service.is_dag_ancestor_of(finality_point, h))
             .collect_vec();
         drop(prune_guard);
-        let prev_sink = prev_state.coloring_ghostdag_data.selected_parent;
+        let prev_sink = prev_state.coloring_ghostdag_data.coloring_progenitor;
         let mut accumulated_diff = prev_state.utxo_diff.clone().to_reversed();
 
         // The regime of this virtual resolution is determined by the previous virtual state's DAA score,
@@ -352,7 +352,7 @@ impl VirtualStateProcessor {
             self.pick_virtual_parents(new_sink, virtual_parent_candidates, pruning_point)
         };
 
-        assert_eq!(virtual_coloring_ghostdag_data.selected_parent, new_sink);
+        assert_eq!(virtual_coloring_ghostdag_data.coloring_progenitor, new_sink);
 
         let sink_multiset = self.utxo_multisets_store.get(new_sink).unwrap();
         let chain_path = self.dag_traversal_manager.calculate_chain_path(prev_sink, new_sink, None);
@@ -824,7 +824,7 @@ impl VirtualStateProcessor {
     /// the returned block is genesis; [`Self::inactivity_shortcut`] reads the
     /// returned header's accepted-ID merkle root.
     pub(super) fn compute_inactivity_shortcut_block(&self, ghostdag_data: &GhostdagData) -> Hash {
-        let selected_parent = ghostdag_data.selected_parent;
+        let selected_parent = ghostdag_data.coloring_progenitor;
 
         if ghostdag_data.blue_score < self.finality_depth + 1 {
             return self.genesis.hash;
@@ -1532,7 +1532,7 @@ impl VirtualStateProcessor {
         let virtual_daa_score = virtual_state.daa_score;
         let virtual_past_median_time = virtual_state.past_median_time;
 
-        let sp = virtual_state.coloring_ghostdag_data.selected_parent;
+        let sp = virtual_state.coloring_ghostdag_data.coloring_progenitor;
         // Run within the thread pool since par_iter might be internally applied to inputs
         self.thread_pool.install(|| {
             self.validate_mempool_transaction_impl(
@@ -1556,7 +1556,7 @@ impl VirtualStateProcessor {
         let virtual_utxo_view = &virtual_read.utxo_set;
         let virtual_daa_score = virtual_state.daa_score;
         let virtual_past_median_time = virtual_state.past_median_time;
-        let virtual_sp = virtual_state.coloring_ghostdag_data.selected_parent;
+        let virtual_sp = virtual_state.coloring_ghostdag_data.coloring_progenitor;
         self.thread_pool.install(|| {
             mutable_txs
                 .par_iter_mut()
@@ -1636,7 +1636,7 @@ impl VirtualStateProcessor {
             virtual_state.daa_score,
             virtual_state.daa_score,
             TxValidationFlags::Full,
-            virtual_state.coloring_ghostdag_data.selected_parent,
+            virtual_state.coloring_ghostdag_data.coloring_progenitor,
         )?;
         Ok(calculated_fee)
     }
@@ -1755,9 +1755,9 @@ impl VirtualStateProcessor {
             .unwrap();
         txs.insert(0, coinbase.tx);
         let version = self.block_version;
-        assert_eq!(virtual_state.coloring_ghostdag_data.selected_parent, virtual_state.parents[0]);
+        assert_eq!(virtual_state.coloring_ghostdag_data.coloring_progenitor, virtual_state.parents[0]);
         let parents_by_level = self.parents_manager.calc_block_parents(pruning_point, &virtual_state.parents);
-        assert_eq!(virtual_state.coloring_ghostdag_data.selected_parent, parents_by_level.get(0).unwrap()[0]);
+        assert_eq!(virtual_state.coloring_ghostdag_data.coloring_progenitor, parents_by_level.get(0).unwrap()[0]);
         let hash_merkle_root = calc_hash_merkle_root(txs.iter());
 
         let utxo_commitment = virtual_state.multiset.clone().finalize();
@@ -1781,7 +1781,7 @@ impl VirtualStateProcessor {
             virtual_state.coloring_ghostdag_data.blue_score,
             header_pruning_point,
         );
-        let selected_parent_hash = virtual_state.coloring_ghostdag_data.selected_parent;
+        let selected_parent_hash = virtual_state.coloring_ghostdag_data.coloring_progenitor;
         let selected_parent_timestamp = self.headers_store.get_timestamp(selected_parent_hash).unwrap();
         let selected_parent_daa_score = self.headers_store.get_daa_score(selected_parent_hash).unwrap();
         Ok(BlockTemplate::new(

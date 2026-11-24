@@ -51,7 +51,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         let mut reds = Vec::new();
 
         let mut curr_gd = Arc::new(virtual_gd.clone());
-        while curr_gd.selected_parent != conflict_genesis {
+        while curr_gd.coloring_progenitor != conflict_genesis {
             for &blue_block in curr_gd.mergeset_blues.iter() {
                 let blue_work = calc_work(self.headers_store.get_bits(blue_block).unwrap());
                 let header_work = self.headers_store.get_header(blue_block).unwrap().blue_work;
@@ -64,7 +64,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
                     reds.push((red_block, red_work, header_work));
                 }
             }
-            curr_gd = coloring_reader.get_coloring_data(curr_gd.selected_parent);
+            curr_gd = coloring_reader.get_coloring_data(curr_gd.coloring_progenitor);
         }
 
         let cg_block_work = calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
