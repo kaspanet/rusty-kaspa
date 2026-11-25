@@ -1756,7 +1756,7 @@ mod mockery {
             let tx = RpcTransaction {
                 version: 0,
                 inputs: vec![input.clone()],
-                outputs: vec![mock()],
+                outputs: vec![RpcTransactionOutput { covenant: None, ..mock() }],
                 lock_time: 0,
                 subnetwork_id: mock(),
                 gas: 0,
