@@ -1324,7 +1324,7 @@ impl ConsensusApi for Consensus {
         self.validate_block_exists(low, true)?;
         self.validate_block_exists(high, true)?;
 
-        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks)))
+        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks))?)
     }
 
     fn get_header(&self, hash: Hash) -> ConsensusResult<Arc<Header>> {
@@ -1817,6 +1817,10 @@ mod tests {
         // Callers requiring GHOSTDAG / level-0 relations (`check_gd = true`) reject `b1` without panicking.
         assert!(matches!(consensus.get_hashes_between(b1, b3, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
         assert!(matches!(consensus.get_hashes_between(b2, b1, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(
+            consensus.get_hashes_between(genesis, b3, max_blocks),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::MissingData(h))) if h == b1
+        ));
         assert!(matches!(consensus.get_antipast_from_pov(genesis, b1, Some(10)), Err(ConsensusError::MissingData(h)) if h == b1));
         assert!(matches!(consensus.estimate_network_hashes_per_second(Some(b1), 10), Err(ConsensusError::MissingData(h)) if h == b1));
 
