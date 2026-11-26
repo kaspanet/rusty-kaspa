@@ -7,7 +7,7 @@ use kaspa_database::{
 };
 use kaspa_hashes::Hash;
 
-use crate::model::stores::ghostdag::GhostdagData;
+use crate::model::stores::ghostdag::{ColoringKind, GhostdagData};
 use kaspa_database::prelude::{BatchDbWriter, CachePolicy, CachedDbAccess, DB};
 use rocksdb::WriteBatch;
 
@@ -26,15 +26,15 @@ pub struct DagknightKey {
     pub pov_hash: Hash,
     pub root_hash: Hash,
     pub k: KType,
-    pub free_search: bool,
-    // Precomputed bytes in order: root_hash || k(u16 BE) || pov_hash || free_search
+    pub kind: ColoringKind,
+    // Precomputed bytes in order: root_hash || k(u16 BE) || pov_hash || coloring kind.
     bytes: [u8; kaspa_hashes::HASH_SIZE * 2 + 3],
 }
 
 impl DagknightKey {
-    pub fn new(root_hash: Hash, pov_hash: Hash, k: KType, free_search: bool) -> Self {
+    pub fn new(root_hash: Hash, pov_hash: Hash, k: KType, kind: ColoringKind) -> Self {
         // Layout must match DB-level expectations where `k` is encoded as a u16
-        // (two bytes). Allocate enough space: root_hash + k(2) + pov_hash + free_search(1).
+        // (two bytes), followed by the block hash and a byte for its coloring kind.
         let mut bytes = [0u8; kaspa_hashes::HASH_SIZE * 2 + 3];
         let hash_size = kaspa_hashes::HASH_SIZE;
         bytes[..hash_size].copy_from_slice(root_hash.as_ref());
@@ -46,9 +46,9 @@ impl DagknightKey {
         bytes[hash_size + 1] = k_be[1];
 
         bytes[(hash_size + 2)..(hash_size + 2 + hash_size)].copy_from_slice(pov_hash.as_ref());
-        bytes[(2 * hash_size) + 2] = if free_search { 1 } else { 0 };
+        bytes[(2 * hash_size) + 2] = u8::from(kind == ColoringKind::Free);
 
-        Self { pov_hash, root_hash, k, free_search, bytes }
+        Self { pov_hash, root_hash, k, kind, bytes }
     }
 }
 
@@ -72,16 +72,13 @@ impl std::hash::Hash for DagknightKey {
         self.root_hash.hash(state);
         self.k.hash(state);
         self.pov_hash.hash(state);
-        self.free_search.hash(state);
+        self.kind.hash(state);
     }
 }
 
 impl PartialEq for DagknightKey {
     fn eq(&self, other: &Self) -> bool {
-        self.pov_hash == other.pov_hash
-            && self.k == other.k
-            && self.root_hash == other.root_hash
-            && self.free_search == other.free_search
+        self.pov_hash == other.pov_hash && self.k == other.k && self.root_hash == other.root_hash && self.kind == other.kind
     }
 }
 
@@ -239,20 +236,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_dagknight_key_encodes_free_search_flag() {
+    fn test_dagknight_key_encodes_coloring_kind() {
         use kaspa_hashes::Hash;
 
         let root: Hash = 0xAA_u64.into();
         let pov: Hash = 0xBB_u64.into();
         let k: KType = 5;
 
-        let key_committed = DagknightKey::new(root, pov, k, false);
-        let key_free = DagknightKey::new(root, pov, k, true);
+        let key_committed = DagknightKey::new(root, pov, k, ColoringKind::Committed);
+        let key_free = DagknightKey::new(root, pov, k, ColoringKind::Free);
 
-        // Keys with different free_search values must be distinct
+        // Keys with different coloring kinds must be distinct
         assert_ne!(key_committed.as_ref(), key_free.as_ref());
 
-        // Verify the free_search flag is encoded as the last byte
+        // Verify the coloring kind is encoded as the last byte
         assert_eq!(key_committed.as_ref().last().unwrap(), &0u8);
         assert_eq!(key_free.as_ref().last().unwrap(), &1u8);
     }
@@ -267,8 +264,8 @@ mod tests {
         let k1: KType = 0x0001;
         let k2: KType = 0x0101; // 2nd byte is the same as above
 
-        let key1 = DagknightKey::new(root, pov, k1, false);
-        let key2 = DagknightKey::new(root, pov, k2, false);
+        let key1 = DagknightKey::new(root, pov, k1, ColoringKind::Committed);
+        let key2 = DagknightKey::new(root, pov, k2, ColoringKind::Committed);
 
         // The DB key bytes must differ when k differs. This captures the previous
         // bug where `k` was encoded incorrectly and keys collided across k values.
@@ -324,8 +321,8 @@ mod tests {
             Default::default(),
         );
 
-        let key1 = DagknightKey::new(root, pov, k1, false);
-        let key2 = DagknightKey::new(root, pov, k2, false);
+        let key1 = DagknightKey::new(root, pov, k1, ColoringKind::Committed);
+        let key2 = DagknightKey::new(root, pov, k2, ColoringKind::Committed);
 
         // Insert both into the DB-backed store
         store.insert(key1.clone(), Arc::new(gd1)).expect("insert k1");

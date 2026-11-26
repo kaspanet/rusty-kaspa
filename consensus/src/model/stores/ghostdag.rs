@@ -19,7 +19,7 @@ use std::{cell::RefCell, sync::Arc};
 /// Re-export for convenience
 pub use kaspa_consensus_core::{HashKTypeMap, KType};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColoringKind {
     #[default]
     Committed,
@@ -99,7 +99,15 @@ impl GhostdagData {
         mergeset_reds: BlockHashes,
         blues_anticone_sizes: HashKTypeMap,
     ) -> Self {
-        Self { blue_score, blue_work, coloring_progenitor, progenitor_kind: ColoringKind::Committed, mergeset_blues, mergeset_reds, blues_anticone_sizes }
+        Self {
+            blue_score,
+            blue_work,
+            coloring_progenitor,
+            progenitor_kind: ColoringKind::Committed,
+            mergeset_blues,
+            mergeset_reds,
+            blues_anticone_sizes,
+        }
     }
 
     pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, k: KType) -> Self {

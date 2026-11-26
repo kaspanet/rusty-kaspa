@@ -19,7 +19,7 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             dagknight::{DagknightKey, DagknightStore, DagknightStoreReader},
-            ghostdag::GhostdagData,
+            ghostdag::{ColoringKind, GhostdagData},
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,
@@ -144,7 +144,8 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     }
 
     fn get_key(&self, pov_hash: Hash) -> DagknightKey {
-        DagknightKey::new(self.root, pov_hash, self.k, self.free_search)
+        let kind = if self.free_search { ColoringKind::Free } else { ColoringKind::Committed };
+        DagknightKey::new(self.root, pov_hash, self.k, kind)
     }
 
     pub fn get_blue_score(&self, pov_hash: Hash) -> Result<u64, StoreError> {
