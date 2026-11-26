@@ -19,11 +19,20 @@ use std::{cell::RefCell, sync::Arc};
 /// Re-export for convenience
 pub use kaspa_consensus_core::{HashKTypeMap, KType};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColoringKind {
+    #[default]
+    Committed,
+    Free,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct GhostdagData {
     pub blue_score: u64,
     pub blue_work: BlueWorkType,
     pub coloring_progenitor: Hash,
+    // TODO: Migrate previously serialized coloring records to include this field.
+    pub progenitor_kind: ColoringKind,
     pub mergeset_blues: BlockHashes,
     pub mergeset_reds: BlockHashes,
     pub blues_anticone_sizes: HashKTypeMap,
@@ -60,6 +69,7 @@ impl From<ExternalGhostdagData> for GhostdagData {
             blue_score: value.blue_score,
             blue_work: value.blue_work,
             coloring_progenitor: value.selected_parent,
+            progenitor_kind: ColoringKind::Committed,
             mergeset_blues: Arc::new(value.mergeset_blues),
             mergeset_reds: Arc::new(value.mergeset_reds),
             blues_anticone_sizes: Arc::new(value.blues_anticone_sizes),
@@ -89,7 +99,7 @@ impl GhostdagData {
         mergeset_reds: BlockHashes,
         blues_anticone_sizes: HashKTypeMap,
     ) -> Self {
-        Self { blue_score, blue_work, coloring_progenitor, mergeset_blues, mergeset_reds, blues_anticone_sizes }
+        Self { blue_score, blue_work, coloring_progenitor, progenitor_kind: ColoringKind::Committed, mergeset_blues, mergeset_reds, blues_anticone_sizes }
     }
 
     pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, k: KType) -> Self {
@@ -102,6 +112,7 @@ impl GhostdagData {
             blue_score: Default::default(),
             blue_work: Default::default(),
             coloring_progenitor,
+            progenitor_kind: ColoringKind::Committed,
             mergeset_blues: BlockHashes::new(mergeset_blues),
             mergeset_reds: Default::default(),
             blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
@@ -543,6 +554,7 @@ mod tests {
                 blue_score: Default::default(),
                 blue_work: w.into(),
                 coloring_progenitor: Default::default(),
+                progenitor_kind: ColoringKind::Committed,
                 mergeset_blues: Default::default(),
                 mergeset_reds: Default::default(),
                 blues_anticone_sizes: Default::default(),
