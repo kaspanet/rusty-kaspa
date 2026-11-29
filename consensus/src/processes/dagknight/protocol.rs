@@ -351,9 +351,8 @@ impl<
             any_qualified
         };
 
-        let Some(result) = RankSearcher::search(|k| if evaluate_at(&mut groups, k) { Some(()) } else { None }) else {
-            return (0, vec![]);
-        };
+        let result = RankSearcher::search(|k| if evaluate_at(&mut groups, k) { Some(()) } else { None })
+            .expect("the k-search must always find a qualifying rank");
 
         // The k-search leaves `groups` holding exactly the rank-m survivors; the
         // m+1-only sides were dropped, so re-seed from the original grouping and
