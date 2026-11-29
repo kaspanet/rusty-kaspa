@@ -471,7 +471,7 @@ impl<
         let (last_known_tips, visited_subdag) = self.find_last_known_tips(tips);
 
         TopologyIterator::new(&last_known_tips, tips, &*self.headers_store, &self.relations_store, &self.reachability_service)
-            .skip(|&c: &Hash| {
+            .skip_traversal(|&c: &Hash| {
                 if self.free_search {
                     !self.reachability_service.try_is_dag_ancestor_of(self.root, c).unwrap_or(false)
                 } else {

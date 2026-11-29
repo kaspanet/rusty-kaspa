@@ -10,8 +10,8 @@ use crate::model::{
 };
 use crate::processes::ghostdag::ordering::SortableBlock;
 
-/// Optional skip predicate applied at child-expansion time. `None` skips nothing.
-type SkipPredicate<'a> = Option<Box<dyn Fn(&Hash) -> bool + 'a>>;
+/// Optional skip function to determine if traversing a block should be skipped. `None` skips nothing.
+type SkipTraversalFn<'a> = Option<Box<dyn Fn(&Hash) -> bool + 'a>>;
 
 /// Ascending (past-to-future) traversal: seeds `from`, keeps blocks in `to`'s past, expands children.
 pub struct ForwardTraversal;
@@ -34,7 +34,7 @@ pub trait DirectionSealed<'a>: sealed::Sealed {
         heap: &mut Self::Heap,
         relations: &L,
         headers: &H,
-        skip: &SkipPredicate<'a>,
+        skip_traversal: &SkipTraversalFn<'a>,
     );
 }
 
@@ -68,12 +68,12 @@ impl<'a> DirectionSealed<'a> for ForwardTraversal {
         heap: &mut Self::Heap,
         relations: &L,
         headers: &H,
-        skip: &SkipPredicate<'a>,
+        skip_traversal: &SkipTraversalFn<'a>,
     ) {
         for &c in relations.get_children(curr).unwrap().read().iter() {
-            // Zone gate: skip children the predicate rejects, pruning their branch.
-            if let Some(skip) = skip
-                && skip(&c)
+            // Zone gate: skip children the fn rejects, pruning their branch.
+            if let Some(skip_traversal) = skip_traversal
+                && skip_traversal(&c)
             {
                 continue;
             }
@@ -109,12 +109,12 @@ impl<'a> DirectionSealed<'a> for BackwardTraversal {
         heap: &mut Self::Heap,
         relations: &L,
         headers: &H,
-        skip: &SkipPredicate<'a>,
+        skip_traversal: &SkipTraversalFn<'a>,
     ) {
         for &p in relations.get_parents(curr).unwrap().iter() {
-            // Zone gate: skip parents the predicate rejects, pruning their branch.
-            if let Some(skip) = skip
-                && skip(&p)
+            // Zone gate: skip parents the fn rejects, pruning their branch.
+            if let Some(skip_traversal) = skip_traversal
+                && skip_traversal(&p)
             {
                 continue;
             }
@@ -137,7 +137,7 @@ impl<'a> DirectionSealed<'a> for BackwardTraversal {
 /// [`Self::new`] asserts. The end blocks are yielded; filter them out for an open interval.
 ///
 /// The heap is backed by [`SortableBlock`], so blocks come out in topological order and a branch
-/// is pruned once it leaves the region. Use [`Self::skip`] to prune branches at expansion time,
+/// is pruned once it leaves the region. Use [`Self::skip_traversal`] to prune branches at expansion time,
 /// e.g. to keep a committed-search traversal within the chain descendants of the root.
 pub struct TopologyIterator<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService, D: DirectionSealed<'a>> {
     heap: D::Heap,
@@ -151,8 +151,8 @@ pub struct TopologyIterator<'a, H: HeaderStoreReader, L: RelationsStoreReader, R
     headers_store: &'a H,
     relations_store: &'a L,
     reachability_service: &'a R,
-    /// Optional skip predicate applied at expansion time in both directions. `None` skips nothing.
-    skip: SkipPredicate<'a>,
+    /// Optional skip function applied at expansion time in both directions. `None` skips nothing.
+    skip_traversal: SkipTraversalFn<'a>,
 }
 
 impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService> TopologyIterator<'a, H, L, R, ForwardTraversal> {
@@ -166,11 +166,11 @@ impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService> 
         );
         let mut pending_blocks = BlockHashSet::default();
         let heap = ForwardTraversal::seed(from, to, &mut pending_blocks, headers_store);
-        TopologyIterator { heap, pending_blocks, from, to, headers_store, relations_store, reachability_service, skip: None }
+        TopologyIterator { heap, pending_blocks, from, to, headers_store, relations_store, reachability_service, skip_traversal: None }
     }
 
     /// Returns an iterator over the same region in the opposite (reverse topological) order.
-    /// Consumes `self`. The skip predicate (if any) is carried over.
+    /// Consumes `self`. The skip function (if any) is carried over.
     pub fn reverse(self) -> TopologyIterator<'a, H, L, R, BackwardTraversal> {
         let mut pending_blocks = BlockHashSet::default();
         let heap = BackwardTraversal::seed(self.from, self.to, &mut pending_blocks, self.headers_store);
@@ -182,15 +182,15 @@ impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService> 
             headers_store: self.headers_store,
             relations_store: self.relations_store,
             reachability_service: self.reachability_service,
-            skip: self.skip,
+            skip_traversal: self.skip_traversal,
         }
     }
 
-    /// Adds a skip predicate applied at expansion time in both directions. A neighbor for
-    /// which the predicate returns `true` is not pushed onto the heap, so it is never yielded and
+    /// Adds a skip function applied at expansion time in both directions. A neighbor for
+    /// which the function returns `true` is not pushed onto the heap, so it is never yielded and
     /// its branch is never visited. The default (`None`) skips nothing. Consumes `self`.
-    pub fn skip<F: Fn(&Hash) -> bool + 'a>(mut self, f: F) -> Self {
-        self.skip = Some(Box::new(f));
+    pub fn skip_traversal<F: Fn(&Hash) -> bool + 'a>(mut self, f: F) -> Self {
+        self.skip_traversal = Some(Box::new(f));
         self
     }
 }
@@ -210,7 +210,7 @@ impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService, 
                 // This block is not within the inclusive region between `from` and `to` so skip it
                 continue;
             }
-            D::expand(curr, &mut self.pending_blocks, &mut self.heap, self.relations_store, self.headers_store, &self.skip);
+            D::expand(curr, &mut self.pending_blocks, &mut self.heap, self.relations_store, self.headers_store, &self.skip_traversal);
             return Some(curr);
         }
     }
