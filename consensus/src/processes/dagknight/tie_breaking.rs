@@ -17,7 +17,7 @@ use crate::{
         },
     },
     processes::{
-        dagknight::{GroupMetadata, manager::ConflictZoneManager, reference_iterator::ReferenceIterator},
+        dagknight::{GroupMetadata, chain_coloring_iterator::ChainColoringIterator, manager::ConflictZoneManager},
         reachability::relations::FutureIntersectRelations,
     },
 };
@@ -212,7 +212,7 @@ impl<
         let window = witness_window(ell);
         let subgroup_ncas: Vec<Hash> = subgroups.iter().map(|group| group.nca).collect();
         let starts = self.suffix_witness_starts(
-            ReferenceIterator::new(&virtual_cd, *conflict_genesis, &zone, &*self.headers_store).take(horizon),
+            ChainColoringIterator::new(&virtual_cd, *conflict_genesis, &zone, &*self.headers_store).take(horizon),
             horizon,
             *conflict_genesis,
             &subgroup_ncas,
@@ -360,7 +360,7 @@ mod tests {
         assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_parent, dag.hash_a, "B's parent is genesis A");
 
         // All 6 discovered blocks are blue within k=2 (D is dead-end, not discovered)
-        let blues: Vec<Hash> = ReferenceIterator::new(&virtual_cd, dag.hash_a, &zone, &*dag.tie_breaker.headers_store).collect();
+        let blues: Vec<Hash> = ChainColoringIterator::new(&virtual_cd, dag.hash_a, &zone, &*dag.tie_breaker.headers_store).collect();
         assert_eq!(
             blues,
             vec![dag.hash_x, dag.hash_c, dag.hash_y, dag.hash_z, dag.hash_b, dag.hash_a],
@@ -526,7 +526,7 @@ mod tests {
 
         // The reference F at width g(m), ordered and anchored like the production path
         let (zone, virtual_cd) = tie_breaker.free_coloring(genesis, &all_tips, g);
-        let ordered: Vec<Hash> = ReferenceIterator::new(&virtual_cd, genesis, &zone, &*tie_breaker.headers_store).collect();
+        let ordered: Vec<Hash> = ChainColoringIterator::new(&virtual_cd, genesis, &zone, &*tie_breaker.headers_store).collect();
         let anchors = |block: Hash| tie_breaker.reachability_service.try_get_next_chain_ancestor(block, genesis).unwrap();
 
         println!("m = {m} | g(m) = {g} | ell = {ell} | window (ell+2) = {}", ell + 2);

@@ -20,7 +20,7 @@ use crate::{
 /// popped chain block. The stream's length equals the colouring's `blue_score`: each
 /// chain record's score is its parent's score plus its mergeset-blues count, which
 /// counts exactly the blocks streamed.
-pub struct ReferenceIterator<'a, R: ColoringReader, H: HeaderStoreReader> {
+pub struct ChainColoringIterator<'a, R: ColoringReader, H: HeaderStoreReader> {
     root: Hash,
     chain: Hash,
     heap: BinaryHeap<SortableBlock>,
@@ -28,7 +28,7 @@ pub struct ReferenceIterator<'a, R: ColoringReader, H: HeaderStoreReader> {
     headers_store: &'a H,
 }
 
-impl<'a, R: ColoringReader, H: HeaderStoreReader> ReferenceIterator<'a, R, H> {
+impl<'a, R: ColoringReader, H: HeaderStoreReader> ChainColoringIterator<'a, R, H> {
     /// Iterates the blue set of `coloring` future-to-past. `coloring.selected_parent`
     /// must start a selected-parent chain that reaches `root`.
     pub fn new(coloring: &ColoringData, root: Hash, coloring_reader: &'a R, headers_store: &'a H) -> Self {
@@ -51,7 +51,7 @@ impl<'a, R: ColoringReader, H: HeaderStoreReader> ReferenceIterator<'a, R, H> {
     }
 }
 
-impl<'a, R: ColoringReader, H: HeaderStoreReader> Iterator for ReferenceIterator<'a, R, H> {
+impl<'a, R: ColoringReader, H: HeaderStoreReader> Iterator for ChainColoringIterator<'a, R, H> {
     type Item = Hash;
 
     fn next(&mut self) -> Option<Hash> {
