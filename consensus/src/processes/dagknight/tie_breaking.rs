@@ -131,26 +131,30 @@ impl<
         (zone, virtual_cd)
     }
 
-    /// Returns the earliest start of each side's suffix-witness chain along the descending-ordered reference prefix of length `n`, one start per subgroup NCA in `subgroup_ncas` (ascending 0-based positions, or `n` for a side with no witness), in a single pass shared by all sides. A block is a witness when its block NCA is one of `subgroup_ncas` and it chains to the endpoint through witnesses of its own side. The scan stops once every side's last witness is over ell+1 positions behind (a causal chain cannot cross a wider gap), so blocks past the stop are never queried.
+    /// Earliest start of each side's suffix-witness chain along the descending reference prefix of length `horizon`, one per subgroup NCA in
+    /// ascending 0-based positions (or `horizon` for a side with no witness), in a single pass shared by all sides. A block witnesses when its
+    /// chain NCA is one of `subgroup_ncas` and it chains to the endpoint through same-side witnesses; the scan stops once every side's last
+    /// witness is over ell+1 positions behind.
     fn suffix_witness_starts(
         &self,
         mut descending_f: impl Iterator<Item = Hash>,
-        n: usize,
+        horizon: usize,
         conflict_genesis: Hash,
         subgroup_ncas: &[Hash],
         ell: KType,
     ) -> Vec<usize> {
         let window = witness_window(ell);
         let mut recent: VecDeque<(Hash, Option<Hash>)> = VecDeque::with_capacity(window);
-        // Per-side start: n while unwitnessed, n-1-i once position i witnesses
-        let mut starts = vec![n; subgroup_ncas.len()];
+        // Per-side start: horizon while unwitnessed, horizon-1-position once
+        // the position witnesses
+        let mut starts = vec![horizon; subgroup_ncas.len()];
         let mut scanned = 0usize;
-        let mut i = 0;
-        // Keep scanning while some side can resume from position i: its deepest
-        // witness sits within the liveness window (an unwitnessed side, start n,
-        // stays resumable only through the initial window)
+        let mut position = 0;
+        // Keep scanning while some side can resume from this position: its
+        // deepest witness sits within the liveness window (an unwitnessed side,
+        // start horizon, stays resumable only through the initial window)
         while let Some(block) = descending_f.next()
-            && starts.iter().any(|&start| start + i < n + window)
+            && starts.iter().any(|&start| start + position < horizon + window)
         {
             scanned += 1;
             let block_nca = self.reachability_service.try_get_next_chain_ancestor(block, conflict_genesis).unwrap();
@@ -158,18 +162,18 @@ impl<
             // ones must chain to the endpoint through same-side witnesses
             let mut witness_nca = None;
             if let Some(side) = subgroup_ncas.iter().position(|&nca| block_nca == Some(nca))
-                && (i < window || self.chains_to_endpoint(block, subgroup_ncas[side], &recent))
+                && (position < window || self.chains_to_endpoint(block, subgroup_ncas[side], &recent))
             {
                 witness_nca = block_nca;
-                starts[side] = n - 1 - i;
+                starts[side] = horizon - 1 - position;
             }
             if recent.len() == window {
                 recent.pop_back();
             }
             recent.push_front((block, witness_nca));
-            i += 1;
+            position += 1;
         }
-        debug!("dk::tiebreak: scanned {} of {} reference positions across {} sides", scanned, n, subgroup_ncas.len());
+        debug!("dk::tiebreak: scanned {} of {} reference positions across {} sides", scanned, horizon, subgroup_ncas.len());
         starts
     }
 }
