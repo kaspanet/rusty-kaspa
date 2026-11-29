@@ -9,6 +9,7 @@ use kaspa_math::Uint192;
 use num_traits::Zero;
 
 use crate::model::services::reachability::{MTReachabilityService, ReachabilityService};
+use crate::model::stores::ghostdag::ColoringKind;
 use crate::model::stores::headers::HeaderStoreReader;
 use crate::model::stores::reachability::ReachabilityStoreReader;
 use crate::processes::dagknight::umc_cascade_persistence::{
@@ -460,7 +461,7 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
             mergeset_stack.push(Mergeset { merging_chain_block, mergeset_blues: blues, mergeset_reds: reds });
 
             merging_chain_block = Some(curr_gd.coloring_progenitor);
-            curr_gd = coloring_reader.get_coloring_data(curr_gd.coloring_progenitor);
+            curr_gd = coloring_reader.get_coloring_data(curr_gd.coloring_progenitor, ColoringKind::Committed);
 
             // Check if a checkpoint exists for the next chain block.
             // If found, break — run_cascade will reload from that state and skip
@@ -480,7 +481,7 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
             // Estimate effort saved: virtual_blue_score - checkpoint_block.blue_score
             // This represents the blue blocks we didn't need to visit.
             let checkpoint_block = merging_chain_block.unwrap();
-            let checkpoint_gd = coloring_reader.get_coloring_data(checkpoint_block);
+            let checkpoint_gd = coloring_reader.get_coloring_data(checkpoint_block, ColoringKind::Committed);
             checkpoint_gd.blue_score
         } else {
             0

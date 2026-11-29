@@ -585,8 +585,9 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
 impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: RelationsStoreReader, R: ReachabilityStoreReader + Clone>
     ColoringReader for ConflictZoneManager<C, O, D, R>
 {
-    fn get_coloring_data(&self, hash: Hash) -> Arc<GhostdagData> {
-        self.get_data(hash).expect("zone coloring data missing for a chain block that was filled")
+    fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<GhostdagData> {
+        let key = DagknightKey::new(self.root, hash, self.k, kind);
+        self.dagknight_store.get_data(key).expect("zone coloring data missing for a chain block that was filled")
     }
 }
 

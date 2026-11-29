@@ -7,7 +7,7 @@ use num_traits::Zero;
 use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
-        stores::{headers::HeaderStoreReader, reachability::ReachabilityStoreReader},
+        stores::{ghostdag::ColoringKind, headers::HeaderStoreReader, reachability::ReachabilityStoreReader},
     },
     processes::{
         dagknight::{
@@ -64,7 +64,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
                     reds.push((red_block, red_work, header_work));
                 }
             }
-            curr_gd = coloring_reader.get_coloring_data(curr_gd.coloring_progenitor);
+            curr_gd = coloring_reader.get_coloring_data(curr_gd.coloring_progenitor, ColoringKind::Committed);
         }
 
         let cg_block_work = calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
