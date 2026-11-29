@@ -21,14 +21,14 @@ use crate::model::stores::ghostdag::ColoringKind;
 /// Key for UMC cascade checkpoint persistence.
 ///
 /// The block hash and coloring kind identify the node in the coloring chain.
-/// Layout: conflict_genesis(32) || k(u16 BE) || next_chain_ancestor(32) || current_chain_block(32) || coloring_kind(1).
+/// Layout: conflict_genesis(32) || k(u16 BE) || next_chain_ancestor(32) || checkpoint_block(32) || coloring_kind(1).
 /// The last byte is 0 for committed coloring and 1 for free coloring.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct UmcCascadeKey {
     pub conflict_genesis: Hash,
     pub k: KType,
     pub next_chain_ancestor: Hash,
-    pub current_chain_block: Hash,
+    pub checkpoint_block: Hash,
     /// Precomputed bytes
     bytes: [u8; 99],
 }
@@ -38,19 +38,19 @@ impl UmcCascadeKey {
         conflict_genesis: Hash,
         k: KType,
         next_chain_ancestor: Hash,
-        current_chain_block: Hash,
+        checkpoint_block: Hash,
         coloring_kind: ColoringKind,
     ) -> Self {
         let mut bytes = [0u8; 99];
         bytes[..32].copy_from_slice(conflict_genesis.as_ref());
         bytes[32..34].copy_from_slice(&k.to_be_bytes());
         bytes[34..66].copy_from_slice(next_chain_ancestor.as_ref());
-        bytes[66..98].copy_from_slice(current_chain_block.as_ref());
+        bytes[66..98].copy_from_slice(checkpoint_block.as_ref());
         bytes[98] = match coloring_kind {
             ColoringKind::Committed => 0,
             ColoringKind::Free => 1,
         };
-        Self { conflict_genesis, k, next_chain_ancestor, current_chain_block, bytes }
+        Self { conflict_genesis, k, next_chain_ancestor, checkpoint_block, bytes }
     }
 }
 
@@ -70,7 +70,7 @@ impl AsRef<[u8]> for UmcCascadeKey {
 #[derive(Debug, Clone)]
 pub struct Mergeset {
     /// The chain block whose stored gd produced this mergeset (None for the virtual mergeset).
-    pub merging_chain_block: Option<Hash>,
+    pub source_chain_block: Option<Hash>,
     /// Blue blocks in this mergeset, assumed to be in topological order
     pub mergeset_blues: Vec<(Hash, BlueWorkType)>,
     /// Red blocks in this mergeset (may include grays - caller must filter), also assumed to be in topological order
