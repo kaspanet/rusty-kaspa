@@ -69,8 +69,8 @@ impl AsRef<[u8]> for UmcCascadeKey {
 /// A mergeset from one level of the virtual GD chain.
 #[derive(Debug, Clone)]
 pub struct Mergeset {
-    /// The chain block whose stored gd produced this mergeset (None for the virtual mergeset).
-    pub source_chain_block: Option<Hash>,
+    /// The block and coloring kind that produced this mergeset (None for the virtual mergeset).
+    pub coloring_source: Option<(Hash, ColoringKind)>,
     /// Blue blocks in this mergeset, assumed to be in topological order
     pub mergeset_blues: Vec<(Hash, BlueWorkType)>,
     /// Red blocks in this mergeset (may include grays - caller must filter), also assumed to be in topological order
