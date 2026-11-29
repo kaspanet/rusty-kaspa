@@ -269,7 +269,7 @@ impl CascadeMaintainer {
         cascade_store: Arc<dyn UmcCascadeStore>,
     ) -> Result<(), StoreError> {
         let persisted_state = self.to_persisted_state(voting_blocks);
-        let key = UmcCascadeKey::new(conflict_genesis, k, next_chain_ancestor, chain_block);
+        let key = UmcCascadeKey::new(conflict_genesis, k, next_chain_ancestor, chain_block, ColoringKind::Committed);
         cascade_store.insert_checkpoint(key, persisted_state)
     }
 }
@@ -467,7 +467,7 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
             // If found, break — run_cascade will reload from that state and skip
             // already-computed mergesets.
             if let Some(cb) = merging_chain_block {
-                let state_key = UmcCascadeKey::new(conflict_genesis, k, next_chain_ancestor_of_subgroup, cb);
+                let state_key = UmcCascadeKey::new(conflict_genesis, k, next_chain_ancestor_of_subgroup, cb, ColoringKind::Committed);
                 if let Ok(Some(existing_state)) = self.umc_persistence_store.get_checkpoint(state_key) {
                     checkpoint_state = Some(existing_state);
                     break;
@@ -562,7 +562,7 @@ mod checkpoint_tests {
         assert_eq!(result1.estimated_effort_saved, 0);
 
         // Second run — same zone, but the caller loads the checkpoint saved by the first run
-        let checkpoint_key = UmcCascadeKey::new(cg.hash, k, nca, Hash::from_u64_word(4));
+        let checkpoint_key = UmcCascadeKey::new(cg.hash, k, nca, Hash::from_u64_word(4), ColoringKind::Committed);
         let checkpoint_state = store.get_checkpoint(checkpoint_key).unwrap();
         assert!(checkpoint_state.is_some(), "checkpoint should have been saved");
 
@@ -617,7 +617,7 @@ mod checkpoint_tests {
         let result1 = run_cascade(stack.clone(), cg, k, nca, &reachability, store.clone(), None, 0, 0);
 
         // Reload from checkpoint
-        let checkpoint_key = UmcCascadeKey::new(cg.hash, k, nca, Hash::from_u64_word(3));
+        let checkpoint_key = UmcCascadeKey::new(cg.hash, k, nca, Hash::from_u64_word(3), ColoringKind::Committed);
         let checkpoint_state = store.get_checkpoint(checkpoint_key).unwrap();
         assert!(checkpoint_state.is_some());
 
@@ -677,8 +677,8 @@ mod checkpoint_tests {
         let _result2 = run_cascade(stack_2, cg, k, nca_2, &reachability, store.clone(), None, 0, 0);
 
         // Verify both checkpoints exist with different keys
-        let key_1 = UmcCascadeKey::new(cg.hash, k, nca_1, Hash::from_u64_word(2));
-        let key_2 = UmcCascadeKey::new(cg.hash, k, nca_2, Hash::from_u64_word(3));
+        let key_1 = UmcCascadeKey::new(cg.hash, k, nca_1, Hash::from_u64_word(2), ColoringKind::Committed);
+        let key_2 = UmcCascadeKey::new(cg.hash, k, nca_2, Hash::from_u64_word(3), ColoringKind::Committed);
 
         assert!(store.get_checkpoint(key_1).unwrap().is_some(), "checkpoint for NCA1 should exist");
         assert!(store.get_checkpoint(key_2).unwrap().is_some(), "checkpoint for NCA2 should exist");
