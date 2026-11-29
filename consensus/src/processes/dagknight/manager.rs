@@ -204,13 +204,12 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             }
         }
 
-        let blue_score = self.get_blue_score(selected_parent).unwrap() + new_block_data.mergeset_blues.len() as u64;
+        let progenitor = self.get_data(selected_parent).unwrap();
+        let blue_score = progenitor.blue_score + new_block_data.mergeset_blues.len() as u64;
 
         let added_blue_work: BlueWorkType =
             new_block_data.mergeset_blues.iter().cloned().map(|hash| calc_work(self.headers_store.get_bits(hash).unwrap())).sum();
-        let blue_work: BlueWorkType = self.get_blue_work(selected_parent).unwrap() + added_blue_work;
-
-        new_block_data.finalize_score_and_work(blue_score, blue_work);
+        new_block_data.finalize_score_and_work(blue_score, progenitor.blue_work + added_blue_work);
 
         new_block_data
     }
@@ -291,8 +290,9 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             //     panic!("block {block} is not in blue set of the given context");
             // }
 
-            current_blues_anticone_sizes = self.get_blues_anticone_sizes(current_selected_parent).unwrap();
-            current_selected_parent = self.get_selected_parent(current_selected_parent).unwrap();
+            let coloring = self.get_data(current_selected_parent).unwrap();
+            current_blues_anticone_sizes = coloring.blues_anticone_sizes.clone();
+            current_selected_parent = coloring.coloring_progenitor;
         }
     }
 
