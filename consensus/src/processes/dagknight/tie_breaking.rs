@@ -143,18 +143,20 @@ impl<
         subgroup_ncas: &[Hash],
         ell: KType,
     ) -> Vec<usize> {
+        assert!(!subgroup_ncas.is_empty(), "witness scan requires at least one subgroup");
         let window = witness_window(ell);
         let mut recent: VecDeque<(Hash, Option<Hash>)> = VecDeque::with_capacity(window);
         // Per-side start: horizon while unwitnessed, horizon-1-position once
         // the position witnesses
         let mut starts = vec![horizon; subgroup_ncas.len()];
+        // Scan deadline: the initial window admits each side's first witness;
+        // every witness extends it, since a later block can witness only by
+        // chaining to one within the window
+        let mut stop_at = window;
         let mut scanned = 0usize;
         let mut position = 0;
-        // Keep scanning while some side can resume from this position: its
-        // deepest witness sits within the liveness window (an unwitnessed side,
-        // start horizon, stays resumable only through the initial window)
         while let Some(block) = descending_f.next()
-            && starts.iter().any(|&start| start + position < horizon + window)
+            && position < stop_at
         {
             scanned += 1;
             let block_nca = self.reachability_service.try_get_next_chain_ancestor(block, conflict_genesis).unwrap();
@@ -166,6 +168,7 @@ impl<
             {
                 witness_nca = block_nca;
                 starts[side] = horizon - 1 - position;
+                stop_at = position + window + 1;
             }
             if recent.len() == window {
                 recent.pop_back();
