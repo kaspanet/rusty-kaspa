@@ -28,7 +28,7 @@ pub struct TieBreakContext<'a> {
     pub conflict_genesis: Hash,
     /// All tips of the DAG (parents of the virtual block).
     pub all_tips: &'a [Hash],
-    /// The tied subgroups — each subgroup is a slice of tip hashes that agree on a common chain ancestor above the conflict genesis.
+    /// The tied subgroups: each subgroup is a slice of tip hashes that agree on a common chain ancestor above the conflict genesis.
     pub subgroups: &'a [GroupMetadata],
     /// The minimum rank among the compared subgroups; sides may qualify one rank above it.
     pub k: KType,

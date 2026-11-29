@@ -45,6 +45,7 @@ impl<'a, R: ColoringReader, H: HeaderStoreReader> ReferenceIterator<'a, R, H> {
         it
     }
 
+    /// Returns the block's [`SortableBlock`] key, ordering blocks by blue work and then hash.
     fn sortable_block(&self, block: Hash) -> SortableBlock {
         SortableBlock::new(block, self.headers_store.get_header(block).unwrap().blue_work)
     }

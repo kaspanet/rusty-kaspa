@@ -1,9 +1,12 @@
 use kaspa_consensus_core::KType;
 use kaspa_core::debug;
 
+/// Outcome of a rank search: the minimum qualifying rank together with the value its evaluation produced.
 #[derive(Clone)]
 pub struct RankResult<T> {
+    /// The minimum probed `k` at which the evaluation succeeded.
     pub rank: KType,
+    /// The value returned by the successful evaluation at `rank`.
     pub value: T,
 }
 

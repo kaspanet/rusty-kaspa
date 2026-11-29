@@ -268,7 +268,9 @@ impl<
     }
 
     /// Common-reference tiebreaking over the compared sides, spanning ranks m and m+1;
-    /// m is the minimum qualifying rank driving the reference width
+    /// m is the minimum qualifying rank driving the reference width.
+    ///
+    /// Returns the winning side's NCA and subgroup.
     fn tie_breaking(
         &self,
         conflict_genesis: Hash,
