@@ -322,17 +322,37 @@ impl<
         let mut group_map = Cell::new(agreeing_subgroups.clone());
         let best_groups_cell = Cell::new(vec![]);
         let evaluate = |k: KType| -> Option<()> {
+            let relations_store = self.relations_store.read();
+            let relations =
+                FutureIntersectRelations::new(relations_store.clone(), self.reachability_service.clone(), conflict_genesis);
+            let zone = ConflictZoneManager::new(
+                k,
+                conflict_genesis,
+                self.dagknight_store.clone(),
+                self.headers_store.clone(),
+                relations,
+                self.reachability_service.clone(),
+            );
+            zone.fill_zone_data(all_tips);
+
             let (filtered_groups_kv, best_groups): (HashMap<_, _>, Vec<GroupMetadata>) = group_map
                 .get_mut()
                 .iter()
                 .filter_map(|(curr_conflict_genesis, subgroup)| {
                     // `subgroup` is an `&Arc<Vec<Hash>>` here; pass a `&[Hash]` to the colouring function
-                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, k).map(|selected_parent| {
-                        (
-                            (*curr_conflict_genesis, subgroup.clone()),
-                            GroupMetadata { conflict_genesis: *curr_conflict_genesis, subgroup: subgroup.clone(), k, selected_parent },
-                        )
-                    })
+                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, k, &zone).map(
+                        |selected_parent| {
+                            (
+                                (*curr_conflict_genesis, subgroup.clone()),
+                                GroupMetadata {
+                                    conflict_genesis: *curr_conflict_genesis,
+                                    subgroup: subgroup.clone(),
+                                    k,
+                                    selected_parent,
+                                },
+                            )
+                        },
+                    )
                 })
                 .unzip();
 
@@ -359,27 +379,14 @@ impl<
         subgroup: &[Hash],
         all_tips: &[Hash],
         k_to_check: KType,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
-        let reachability_service = self.reachability_service.clone();
-        let relations_store = self.relations_store.read();
-        let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), conflict_genesis);
-        let conflict_zone_manager = ConflictZoneManager::new(
-            k_to_check,
-            conflict_genesis,
-            self.dagknight_store.clone(),
-            self.headers_store.clone(),
-            relations_service,
-            reachability_service.clone(),
-        );
-
-        conflict_zone_manager.fill_zone_data(all_tips);
-
         // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
         let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied(), ColoringKind::Committed);
         let virtual_gd = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Committed, Some(subgroup_virtual_sp));
 
         let cascade_result =
-            self.umc_cascade_voting(conflict_genesis, subgroup, virtual_gd.clone(), k_to_check, &conflict_zone_manager);
+            self.umc_cascade_voting(conflict_genesis, subgroup, virtual_gd.clone(), k_to_check, conflict_zone_manager);
 
         #[cfg(feature = "baseline-debugging")]
         {
@@ -387,7 +394,7 @@ impl<
             // These use different acceptance criteria and are not expected to always agree.
             // The baseline is Algorithm 6 from the paper; the cascade is the optimized implementation.
             let baseline_result =
-                self.baseline_umc_cascade_voting(conflict_genesis, subgroup, virtual_gd.clone(), k_to_check, &conflict_zone_manager);
+                self.baseline_umc_cascade_voting(conflict_genesis, subgroup, virtual_gd.clone(), k_to_check, conflict_zone_manager);
 
             if baseline_result.virtual_score != cascade_result.virtual_score {
                 if baseline_result.accepted != cascade_result.accepted {
