@@ -175,10 +175,8 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         Ok(self.dagknight_store.get_data(key)?.blues_anticone_sizes.clone())
     }
 
-    pub fn get_data(&self, pov_hash: Hash) -> Result<Arc<GhostdagData>, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        self.dagknight_store.get_data(key)
+    pub fn get_data(&self, block: Hash, kind: ColoringKind) -> Result<Arc<GhostdagData>, StoreError> {
+        self.dagknight_store.get_data(DagknightKey::new(self.root, block, self.k, kind))
     }
 
     pub fn k_colouring(&self, parents: &[Hash], k: KType, custom_selected_parent: Option<Hash>) -> GhostdagData {
@@ -207,7 +205,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             }
         }
 
-        let progenitor = self.get_data(selected_parent).unwrap();
+        let progenitor = self.get_data(selected_parent, self.coloring_kind()).unwrap();
         let blue_score = progenitor.blue_score + new_block_data.mergeset_blues.len() as u64;
 
         let added_blue_work: BlueWorkType =
@@ -293,7 +291,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             //     panic!("block {block} is not in blue set of the given context");
             // }
 
-            let coloring = self.get_data(current_selected_parent).unwrap();
+            let coloring = self.get_data(current_selected_parent, self.coloring_kind()).unwrap();
             current_blues_anticone_sizes = coloring.blues_anticone_sizes.clone();
             current_selected_parent = coloring.coloring_progenitor;
         }
@@ -332,7 +330,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
 
             chain_block = ChainBlock {
                 hash: Some(chain_block.data.coloring_progenitor),
-                data: self.get_data(chain_block.data.coloring_progenitor).unwrap().into(),
+                data: self.get_data(chain_block.data.coloring_progenitor, self.coloring_kind()).unwrap().into(),
             }
         }
     }
@@ -589,8 +587,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     ColoringReader for ConflictZoneManager<C, O, D, R>
 {
     fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<GhostdagData> {
-        let key = DagknightKey::new(self.root, hash, self.k, kind);
-        self.dagknight_store.get_data(key).expect("zone coloring data missing for a chain block that was filled")
+        self.get_data(hash, kind).expect("zone coloring data missing for a chain block that was filled")
     }
 }
 

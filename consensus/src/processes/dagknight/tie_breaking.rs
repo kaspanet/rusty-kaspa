@@ -9,7 +9,7 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             dagknight::{DagknightStore, DagknightStoreReader},
-            ghostdag::GhostdagData,
+            ghostdag::{ColoringKind, GhostdagData},
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,
@@ -128,7 +128,7 @@ impl<
         while curr_sp != conflict_genesis {
             chain_blocks.push(curr_sp);
             blue_set.insert(curr_sp);
-            let gd = conflict_zone_manager.get_data(curr_sp).unwrap();
+            let gd = conflict_zone_manager.get_data(curr_sp, ColoringKind::Free).unwrap();
             for &blue_block in gd.mergeset_blues.iter() {
                 blue_set.insert(blue_block);
             }
