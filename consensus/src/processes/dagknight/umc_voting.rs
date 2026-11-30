@@ -115,6 +115,7 @@ pub mod test_fixtures {
             blue_score,
             Default::default(),
             sp,
+            ColoringKind::Committed,
             BlockHashes::new(blues),
             BlockHashes::new(reds),
             HashKTypeMap::new(BlockHashMap::new()),

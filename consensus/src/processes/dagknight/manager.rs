@@ -339,22 +339,20 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     }
 
     pub fn init_root(&self) {
-        let kind = self.coloring_kind();
-        if !self.has_coloring(self.root, kind) {
-            self.insert_coloring(
-                self.root,
+        for kind in [ColoringKind::Free, ColoringKind::Committed] {
+            if self.has_coloring(self.root, kind) {
+                continue;
+            }
+            let data = GhostdagData::new(
+                0,
+                Default::default(),
+                blockhash::ORIGIN,
                 kind,
-                Arc::new(GhostdagData::new(
-                    0,
-                    Default::default(),
-                    blockhash::ORIGIN,
-                    BlockHashes::new(Vec::new()),
-                    BlockHashes::new(Vec::new()),
-                    HashKTypeMap::new(BlockHashMap::new()),
-                )),
-            )
-            .idempotent()
-            .unwrap();
+                BlockHashes::new(Vec::new()),
+                BlockHashes::new(Vec::new()),
+                HashKTypeMap::new(BlockHashMap::new()),
+            );
+            self.insert_coloring(self.root, kind, Arc::new(data)).idempotent().unwrap();
         }
     }
 
