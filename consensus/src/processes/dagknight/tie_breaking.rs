@@ -111,7 +111,7 @@ impl<
 
         // Run k-colouring with free search — no custom selected parent is passed,
         // so the manager freely selects from all parents.
-        let virtual_gd: GhostdagData = conflict_zone_manager.k_colouring(all_tips, k, None);
+        let virtual_gd: GhostdagData = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Free, None);
 
         // Collect the full blue set by traversing the chain from virtual back to conflict_genesis.
         // Each chain block contributes itself AND its mergeset blues.
@@ -170,8 +170,8 @@ impl<
         conflict_zone_manager.fill_zone_data(all_tips, Some(subgroup_nca));
 
         // Condition virtual on the group: force selected parent from group_tips
-        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(group_tips.iter().copied());
-        let virtual_gd: GhostdagData = conflict_zone_manager.k_colouring(all_tips, k_prime, Some(subgroup_virtual_sp));
+        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(group_tips.iter().copied(), ColoringKind::Committed);
+        let virtual_gd: GhostdagData = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Committed, Some(subgroup_virtual_sp));
 
         // Walk the coloring progenitor chain back to the conflict genesis.
         let mut chain_blocks: Vec<Hash> = Vec::new();
