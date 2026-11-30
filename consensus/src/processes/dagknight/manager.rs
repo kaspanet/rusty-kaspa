@@ -67,7 +67,6 @@ pub struct ConflictZoneManager<
 > {
     k: KType,
     root: Hash,
-    free_search: bool,
     dagknight_store: Arc<C>,
     headers_store: Arc<O>,
     relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
@@ -85,19 +84,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
     ) -> Self {
-        Self { k, root, free_search: false, dagknight_store, headers_store, reachability_service, relations_store }
-    }
-
-    pub fn with_free_search(
-        k: KType,
-        root: Hash,
-        dagknight_store: Arc<C>,
-        headers_store: Arc<O>,
-        relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
-        reachability_service: MTReachabilityService<R>,
-        free_search: bool,
-    ) -> Self {
-        Self { k, root, free_search, dagknight_store, headers_store, reachability_service, relations_store }
+        Self { k, root, dagknight_store, headers_store, reachability_service, relations_store }
     }
 
     fn has_coloring(&self, block: Hash, kind: ColoringKind) -> bool {
@@ -108,28 +95,8 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         self.dagknight_store.insert(self.key(block, kind), data)
     }
 
-    fn coloring_kind(&self) -> ColoringKind {
-        if self.free_search { ColoringKind::Free } else { ColoringKind::Committed }
-    }
-
     fn key(&self, block: Hash, kind: ColoringKind) -> DagknightKey {
         DagknightKey::new(self.root, block, self.k, kind)
-    }
-
-    pub fn get_blue_score(&self, pov_hash: Hash) -> Result<u64, StoreError> {
-        Ok(self.get_data(pov_hash, self.coloring_kind())?.blue_score)
-    }
-
-    pub fn get_blue_work(&self, pov_hash: Hash) -> Result<BlueWorkType, StoreError> {
-        Ok(self.get_data(pov_hash, self.coloring_kind())?.blue_work)
-    }
-
-    pub fn get_selected_parent(&self, pov_hash: Hash) -> Result<Hash, StoreError> {
-        Ok(self.get_data(pov_hash, self.coloring_kind())?.coloring_progenitor)
-    }
-
-    pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
-        Ok(self.get_data(pov_hash, self.coloring_kind())?.blues_anticone_sizes.clone())
     }
 
     pub fn get_data(&self, block: Hash, kind: ColoringKind) -> Result<Arc<GhostdagData>, StoreError> {
@@ -312,10 +279,6 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
 
     pub fn unordered_mergeset_without_selected_parent(&self, selected_parent: Hash, parents: &[Hash]) -> BlockHashSet {
         unordered_mergeset_without_selected_parent(&self.relations_store, &self.reachability_service, selected_parent, parents)
-    }
-
-    pub fn is_free_search(&self) -> bool {
-        self.free_search
     }
 
     pub fn find_selected_parent(&self, parents: impl IntoIterator<Item = Hash>, kind: ColoringKind) -> Hash {
