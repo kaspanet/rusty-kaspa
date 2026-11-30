@@ -9,16 +9,20 @@
 use std::collections::HashMap;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{StoreError, StoreResult};
+use kaspa_database::prelude::{DbKey, StoreError, StoreResult};
+use kaspa_database::registry::DatabaseStorePrefixes;
 
 use super::records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata, VersionedNode, collect_scores};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
-/// One immutable published version: metadata plus the frozen buffer contents.
+/// One immutable published version: metadata plus the frozen buffer contents,
+/// keyed by the version id the caller chose.
 ///
 /// The records map lives in the open builder until publication and never
 /// enters a store before then, so storage-level eviction cannot observe or
-/// drop a partial state.
+/// drop a partial state. The version id comes from the caller — the coloring
+/// registration the anchor resolves to, or a fresh allocation — and every
+/// record and child reference inside already carries it.
 #[derive(Clone, Debug)]
 pub struct PublishedVersion<T, S> {
     /// Version id under which every contained record is keyed.
@@ -27,15 +31,31 @@ pub struct PublishedVersion<T, S> {
     pub metadata: VersionMetadata,
     /// Frozen working-buffer records keyed by tree coordinate, at most one per coordinate.
     pub records: HashMap<NodeCoord, NodeRecord<T, S>>,
-    /// Key that resolves to this version once it is published; `None` for an unregistered state.
-    pub anchor: Option<ConflictZoneColoringKey>,
 }
 
 /// Read-only storage contract for published UMC tree records; satisfied by the
 /// memory, database and combined (facade) levels.
 pub trait UmcTreeStoreReader<T: Clone, S: Score> {
-    /// Version registered for `anchor`; `None` when no published state claims it.
+    /// Version registered for `anchor`; `None` when no conflict inserted it. A
+    /// registered version may have no published state yet.
     fn resolve_anchor(&self, anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>>;
+
+    /// Id an anchored publish into partition `k` publishes at: the id
+    /// registered for `anchor`. A missing registration is `KeyNotFound` (the
+    /// conflict was never inserted), an id that already names a published state
+    /// of this `k` is `KeyAlreadyExists`, and an anchor of another k panics.
+    /// Reads only, and fails fast — before any building — so pass the returned
+    /// id to the builder's `begin` as the id it publishes at.
+    fn resolve_publish_id(&self, k: KType, anchor: &ConflictZoneColoringKey) -> StoreResult<u64> {
+        assert!(anchor.k == k, "anchor {anchor} names k {}, but the state publishes into k {k}", anchor.k);
+        let version = self.resolve_anchor(anchor)?.ok_or_else(|| {
+            StoreError::KeyNotFound(DbKey::new(DatabaseStorePrefixes::DagKnightConflictZoneVersions.as_ref(), anchor.as_ref()))
+        })?;
+        if self.metadata(k, version)?.is_some() {
+            return Err(StoreError::KeyAlreadyExists(anchor.to_string()));
+        }
+        Ok(version)
+    }
 
     /// Exact record at `(k, node.h, node.j, node.version)`; `None` if absent.
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>>;
@@ -51,7 +71,7 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
 
     /// Root minimum of a published state; `None` only for a published state with
     /// no leaves. An unknown version is a `DataInconsistency` error, never a
-    /// vacuous "no minimum" answer (the UMC qualification test reads this).
+    /// vacuous "no minimum" answer.
     fn minimum_score(&self, k: KType, version: u64) -> StoreResult<Option<S>> {
         let Some(metadata) = self.metadata(k, version)? else {
             return Err(StoreError::DataInconsistency(format!("unknown umc version {version} (k {k})")));
@@ -87,27 +107,27 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     }
 }
 
-/// Write-side contract: version allocation and atomic publication.
+/// Write-side contract: test-only registration/allocation and atomic publication.
 pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
-    /// Reserve the next version id. Durable reservation commits with `publish`:
-    /// the counter advance rides inside the publish batch, so the durable counter
-    /// never lags a committed version id.
-    fn allocate_version(&mut self) -> StoreResult<u64>;
+    /// Register `key` and return the version id reserved for it: durable once
+    /// this returns, and the id a later publish under `key` publishes at. A key
+    /// that is already registered returns its id without reserving another.
+    /// Test scaffolding: production registers when the coloring store inserts
+    /// the conflict, never through the tree store.
+    #[cfg(test)]
+    fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64>;
 
-    /// Whether `anchor` may be registered by a publish into partition `k`: it
-    /// names `k` and no published state claims it yet. A registered key is
-    /// `KeyAlreadyExists`; an anchor of another k panics.
-    fn validate_anchor(&self, k: KType, anchor: &ConflictZoneColoringKey) -> StoreResult<()> {
-        assert!(anchor.k == k, "anchor {anchor} names k {}, but the state publishes into k {k}", anchor.k);
-        if self.resolve_anchor(anchor)?.is_some() {
-            return Err(StoreError::KeyAlreadyExists(anchor.to_string()));
-        }
-        Ok(())
-    }
+    /// Reserve the next id off the store's id space. Test scaffolding for
+    /// unanchored states: production publishes at ids the coloring
+    /// registration resolved.
+    #[cfg(test)]
+    fn allocate(&self) -> StoreResult<u64>;
 
-    /// Freeze one immutable version into partition `k`: node records + metadata
-    /// + the anchor entry (+ counter advance) committed as one batch.
-    ///
-    /// A rejected anchor leaves the store untouched.
-    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<()>;
+    /// Freeze one immutable version into partition `k` and return the version
+    /// id it published at: node records and metadata, keyed by the state's
+    /// `version`, committed as one batch. The id comes from the caller — the
+    /// anchor's registration or an allocation — and an id that already names a
+    /// published state of this `k` is `KeyAlreadyExists`, nothing written; that
+    /// edge guard is the one-publish-per-id enforcement.
+    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64>;
 }

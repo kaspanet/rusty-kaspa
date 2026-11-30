@@ -11,7 +11,7 @@ use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashExtensions, BlockHashes},
 };
-use kaspa_database::prelude::{StoreError, StoreResultUnitExt};
+use kaspa_database::prelude::{StoreError, StoreErrorPredicates};
 use kaspa_hashes::Hash;
 
 use crate::{
@@ -164,10 +164,23 @@ impl<
         self.coloring_store.has(key).unwrap()
     }
 
+    /// Commit one block's coloring, allocating the conflict's version id at
+    /// this evaluation point. A duplicate — a re-visit or a racer that slipped
+    /// between the has-check and the store's edge — keeps the existing entry
+    /// and its id, and the loser's reserved id burns; a new key reserves the
+    /// next id and registers it with the data in one batch.
     pub fn insert(&self, pov_hash: Hash, coloring: Arc<ColoringData>) -> Result<(), StoreError> {
         let key = self.get_key(pov_hash);
 
-        self.coloring_store.insert(key, coloring)
+        if self.coloring_store.has(key.clone())? {
+            return Ok(());
+        }
+        let version = self.coloring_store.allocate_version()?;
+        match self.coloring_store.insert(key, coloring, version) {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_already_exists() => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     fn get_key(&self, pov_hash: Hash) -> ConflictZoneColoringKey {
@@ -414,7 +427,6 @@ impl<
                     HashKTypeMap::new(BlockHashMap::new()),
                 )),
             )
-            .idempotent()
             .unwrap();
         }
     }
@@ -508,7 +520,7 @@ impl<
 
                 let current_gd = self.k_colouring(parents, self.k, Some(selected_parent));
 
-                self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
+                self.insert(current_hash, Arc::new(current_gd)).unwrap();
             });
 
         // Opportunistically cleanup unused locks after zone fill
@@ -805,6 +817,11 @@ mod tests {
             manager_committed.insert(hash, Arc::new(cd.clone())).unwrap();
             manager_free.insert(hash, Arc::new(cd)).unwrap();
         }
+
+        // A re-visit through the wrapper keeps its id and burns none.
+        let probe = coloring_store.allocate_version().unwrap();
+        manager_committed.insert(hash_b, Arc::new(ColoringData::new_with_selected_parent(hash_a, 0))).unwrap();
+        assert_eq!(coloring_store.allocate_version().unwrap(), probe + 1, "a re-visit burns no id");
 
         // Tips are F and W (no records yet)
         let tips = vec![hash_f, hash_w];
@@ -1216,5 +1233,65 @@ mod tests {
         zone_tips: &[Hash],
     ) -> (Vec<Hash>, Vec<Hash>) {
         (czm.find_last_known_tips(lkt_tips).0, czm.find_last_known_tips(zone_tips).0)
+    }
+
+    /// Store stub that loses a race at the store edge: `has` answers false (so
+    /// the wrapper allocates) while `insert` rejects with `KeyAlreadyExists`,
+    /// the state a concurrent writer of the same key would leave behind.
+    struct RacingColoringStore;
+
+    impl ConflictZoneColoringStoreReader for RacingColoringStore {
+        fn get_selected_parent(&self, _key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
+            unimplemented!()
+        }
+
+        fn get_data(&self, _key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
+            unimplemented!()
+        }
+
+        fn has(&self, _key: ConflictZoneColoringKey) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+    }
+
+    impl ConflictZoneColoringStore for RacingColoringStore {
+        fn allocate_version(&self) -> Result<u64, StoreError> {
+            Ok(7)
+        }
+
+        fn insert(&self, _key: ConflictZoneColoringKey, _data: Arc<ColoringData>, _version: u64) -> Result<(), StoreError> {
+            Err(StoreError::KeyAlreadyExists("raced".to_string()))
+        }
+
+        fn delete(&self, _key: ConflictZoneColoringKey) -> Result<(), StoreError> {
+            unimplemented!()
+        }
+
+        fn delete_rooted_range(&self, _batch: &mut rocksdb::WriteBatch, _hash: Hash) -> Result<u32, StoreError> {
+            unimplemented!()
+        }
+    }
+
+    /// A duplicate that slips between the wrapper's has-check and the store's
+    /// edge is a success, not an error: the racer's entry and its id stand,
+    /// the loser's reserved id burns, and the caller keeps filling.
+    #[test]
+    fn test_racy_duplicate_insert_maps_to_ok() {
+        let hash_a: Hash = 1_u64.into();
+        let reachability = MemoryReachabilityStore::new();
+        let relations = MemoryRelationsStore::new();
+        let reachability_service = MTReachabilityService::new(Arc::new(parking_lot::RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), hash_a);
+        let manager = ConflictZoneManager::new(
+            0,
+            hash_a,
+            Arc::new(RacingColoringStore),
+            Arc::new(MemoryHeaderStore::new()),
+            relations_service,
+            reachability_service,
+        );
+
+        let data = Arc::new(ColoringData::new_with_selected_parent(hash_a, 0));
+        manager.insert(2_u64.into(), data).expect("a racy duplicate keeps the winner's entry and reports success");
     }
 }

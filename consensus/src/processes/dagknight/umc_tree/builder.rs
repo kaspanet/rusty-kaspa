@@ -16,13 +16,25 @@ use super::api::{PublishedVersion, UmcTreeStore};
 #[cfg(test)]
 use super::records::{LeafScore, collect_scores};
 use super::records::{NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata, bounds, child_of, min_opt};
-use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+
+/// What a new builder extends and the id it publishes at: `extends` names the
+/// published state to continue (`None` starts from scratch) and `publishes_at`
+/// is the version id the caller resolved from the coloring registration or
+/// reserved from the version map.
+pub struct OpenTree {
+    /// Published state to continue, or `None` for an initial state.
+    pub extends: Option<u64>,
+    /// Version id the builder's records publish at, trusted as given.
+    pub publishes_at: u64,
+}
 
 /// One mutable working tree over any `UmcTreeStore`: copies records on first
 /// edit, buffers them, and publishes them as one immutable version.
 ///
 /// Reads through published records go to the store lazily; nothing is loaded at
-/// `begin`. Publishing consumes the builder.
+/// `begin`. Publishing consumes the builder. The version id is the one passed
+/// at `begin`, so every record and reference the builder buffers already
+/// carries the real published id.
 pub struct TreeBuilder<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> {
     /// Store the builder reads published records from and publishes into.
     store: &'a mut St,
@@ -63,28 +75,32 @@ pub struct Arrival<T, S> {
 }
 
 impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
-    /// Allocate a version and open a builder over `store`: from scratch, or
-    /// extending the published `anchor_version` state.
+    /// Open a builder over `store` in partition `k`: from scratch, or
+    /// extending the published state named by `open.extends`, publishing at
+    /// `open.publishes_at`. The id is the caller's — the coloring registration
+    /// the anchor resolves to, or an allocation — and is trusted as given.
     ///
-    /// Panics when `anchor_version` names no published state of partition `k`
+    /// Panics when `open.extends` names no published state of partition `k`
     /// (the builder expects anchor metadata to exist) or when the backing store
     /// read fails.
-    pub(crate) fn begin(store: &'a mut St, k: KType, anchor_version: Option<u64>) -> Self {
-        let metadata = anchor_version
+    pub(crate) fn begin(store: &'a mut St, k: KType, open: OpenTree) -> Self {
+        let metadata = open
+            .extends
             .map(|version| store.metadata(k, version).expect("anchor metadata read failed").expect("unknown anchor version"));
-        let version = store.allocate_version().expect("version allocation failed");
         let (root_height, blue_count, root) = match &metadata {
             None => (0, 0, None),
             Some(m) => (m.root_height, m.blue_count, m.root_version.map(|v| NodeRef { version: v, h: m.root_height, j: 0 })),
         };
-        TreeBuilder { store, k, version, anchor_version, buffer: HashMap::new(), root, root_height, blue_count }
-    }
-
-    /// Version id under which this builder's records will be published.
-    /// Test scaffolding: production receives the version id from the publish call.
-    #[cfg(test)]
-    pub fn version(&self) -> u64 {
-        self.version
+        TreeBuilder {
+            store,
+            k,
+            version: open.publishes_at,
+            anchor_version: open.extends,
+            buffer: HashMap::new(),
+            root,
+            root_height,
+            blue_count,
+        }
     }
 
     /// Number of leaves appended so far, inherited ones included.
@@ -92,6 +108,13 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
     #[cfg(test)]
     pub fn blue_count(&self) -> u64 {
         self.blue_count
+    }
+
+    /// Version id under which this builder's records will be published.
+    /// Test scaffolding: callers chose the id before opening the builder.
+    #[cfg(test)]
+    pub fn version(&self) -> u64 {
+        self.version
     }
 
     /// Root minimum of the working tree; `None` when it has no leaves.
@@ -213,37 +236,23 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
         self.minimum_score().is_none_or(|m| m >= -deficit)
     }
 
-    /// Publish buffered records as this builder's version, close it, and return
-    /// the version id. The published state is registered under no anchor. Fails
-    /// when the backing store write fails, in which case no new state is exposed.
-    /// Test scaffolding: production callers register through `publish_as`.
-    #[cfg(test)]
-    pub fn publish(self) -> StoreResult<u64> {
-        self.publish_with(None)
-    }
-
-    /// Publish buffered records as this builder's version, register the
-    /// published state under `anchor`, close the builder, and return the
-    /// version id. Fails like `publish`, and with `KeyAlreadyExists` when
-    /// `anchor` already names a published state; no new state is exposed
-    /// either way; panics when `anchor` names another `k`.
-    pub fn publish_as(self, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
-        self.publish_with(Some(anchor))
-    }
-
-    /// Shared publish tail: validates nothing and hands the state and its anchor
-    /// to the store's one publish call, which rejects an already-registered key
-    /// before it writes anything.
-    fn publish_with(mut self, anchor: Option<ConflictZoneColoringKey>) -> StoreResult<u64> {
+    /// Publish buffered records, close the builder, and return the version id
+    /// the store published at. The state is registered under no anchor: it
+    /// publishes at a fresh id off the store's shared counter. Fails when the
+    /// backing store write fails, in which case no new state is exposed.
+    /// Publish buffered records, close the builder, and return the version id —
+    /// the id passed at `begin`. Fails when the backing store write fails, or
+    /// with `KeyAlreadyExists` when that id already names a published state of
+    /// this `k` (the store's edge guard); no new state is exposed either way.
+    pub fn publish(mut self) -> StoreResult<u64> {
         let metadata = VersionMetadata {
             anchor_version: self.anchor_version,
             root_version: self.root.map(|r| r.version),
             root_height: self.root_height,
             blue_count: self.blue_count,
         };
-        let publish = PublishedVersion { version: self.version, metadata, records: std::mem::take(&mut self.buffer), anchor };
-        self.store.publish(self.k, publish)?;
-        Ok(self.version)
+        let publish = PublishedVersion { version: self.version, metadata, records: std::mem::take(&mut self.buffer) };
+        self.store.publish(self.k, publish)
     }
 
     /// Record at `r`, owned: buffered ones clone out, published ones come from
@@ -607,11 +616,22 @@ mod tests {
     use super::super::stores::{Capacities, UmcTreeStores};
     use super::super::test_support::{AnchorInput, anchor_key};
     use crate::processes::dagknight::umc_voting::SignedWork;
+    use kaspa_database::prelude::StoreError;
 
     type Store = MemoryUmcTreeStore<u64, i64>;
 
     fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
         pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
+    }
+
+    /// Open a builder at a freshly allocated unanchored id.
+    fn begin_fresh<'a, St: UmcTreeStore<u64, i64>>(
+        store: &'a mut St,
+        k: KType,
+        extends: Option<u64>,
+    ) -> TreeBuilder<'a, u64, i64, St> {
+        let publishes_at = store.allocate().unwrap();
+        TreeBuilder::begin(store, k, OpenTree { extends, publishes_at })
     }
 
     /// Query sentinel: never a leaf value, so only the closure decides ancestry.
@@ -627,7 +647,7 @@ mod tests {
 
     /// Builder over a working tree of `n` leaves with values `0..n`.
     fn tree_with_leaves<'a>(store: &'a mut Store, k: KType, n: u64) -> TreeBuilder<'a, u64, i64, Store> {
-        let mut b = store.begin(k, None);
+        let mut b = begin_fresh(store, k, None);
         for v in 0..n {
             b.append_leaf(v);
         }
@@ -638,7 +658,7 @@ mod tests {
     #[test]
     fn lazy_root_addition_leaves_leaf_records_untouched() {
         let mut store = Store::new();
-        let mut b = store.begin(0, None);
+        let mut b = begin_fresh(&mut store, 0, None);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -663,7 +683,7 @@ mod tests {
     #[test]
     fn grow_root_migration_applies_pendings() {
         let mut store = Store::new();
-        let mut b = store.begin(0, None);
+        let mut b = begin_fresh(&mut store, 0, None);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -686,7 +706,7 @@ mod tests {
     #[test]
     fn correct_holes_matches_spec_example() {
         let mut store = Store::new();
-        let mut b = store.begin(0, None);
+        let mut b = begin_fresh(&mut store, 0, None);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -706,18 +726,19 @@ mod tests {
     fn publish_and_anchor_inheritance() {
         let mut store = Store::new();
         let v0 = {
-            let mut b = store.begin(0, None);
+            let mut b = begin_fresh(&mut store, 0, None);
             b.append_leaf(10);
             b.append_leaf(11);
             b.range_add(0, 2, 5);
-            assert_eq!(b.version(), 0);
-            b.publish().unwrap()
+            let v0 = b.publish().unwrap();
+            assert_eq!(v0, 0, "the first plain publish takes the first id");
+            v0
         };
         assert_eq!(store.scores(0, v0).unwrap(), leaf_scores(&[(10, 5), (11, 5)]));
         assert_eq!(store.metadata(0, v0).unwrap().map(|m| m.blue_count), Some(2));
 
         let v1 = {
-            let mut b = store.begin(0, Some(v0));
+            let mut b = begin_fresh(&mut store, 0, Some(v0));
             b.append_leaf(12);
             assert_eq!(b.blue_count(), 3);
             b.publish().unwrap()
@@ -732,37 +753,44 @@ mod tests {
         assert_eq!(store.scores(0, v0).unwrap(), leaf_scores(&[(10, 5), (11, 5)]));
     }
 
-    /// `publish_as` registers the published state under its key, so a later
-    /// builder opens it through `resolve_anchor`; a plain publish registers
-    /// nothing; two publishes under two keys register independent states.
+    /// A publish under a registered key publishes at its resolved id, so a
+    /// later builder opens it through `resolve_anchor`; resolving an
+    /// unregistered key fails before any building; two keys publish at
+    /// independent ids.
     #[test]
-    fn publish_as_registers_anchor() {
+    fn registered_anchor_publishes_at_its_id() {
         let mut store = Store::new();
         let v0 = {
-            let mut b = store.begin(0, None);
+            let mut b = begin_fresh(&mut store, 0, None);
             b.append_leaf(1);
             b.publish().unwrap()
         };
         let unregistered = anchor_key(AnchorInput { root: 1, pov: 1, k: 0 });
-        assert_eq!(store.resolve_anchor(&unregistered).unwrap(), None, "a plain publish registers nothing");
+        assert_eq!(store.resolve_anchor(&unregistered).unwrap(), None, "nothing registers an uninserted conflict");
+        assert!(matches!(store.resolve_publish_id(0, &unregistered).unwrap_err(), StoreError::KeyNotFound(_)));
+        assert_eq!(store.latest_version(0).unwrap(), Some(v0), "a failed resolve exposes no state");
 
         let first = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
+        store.register_version(first.clone()).unwrap();
         let v1 = {
-            let mut b = store.begin(0, Some(v0));
+            let publishes_at = store.resolve_publish_id(0, &first).unwrap();
+            let mut b = TreeBuilder::begin(&mut store, 0, OpenTree { extends: Some(v0), publishes_at });
             b.append_leaf(2);
-            b.publish_as(first.clone()).unwrap()
+            b.publish().unwrap()
         };
         let second = anchor_key(AnchorInput { root: 1, pov: 3, k: 0 });
+        store.register_version(second.clone()).unwrap();
         let v2 = {
-            let mut b = store.begin(0, Some(v1));
+            let publishes_at = store.resolve_publish_id(0, &second).unwrap();
+            let mut b = TreeBuilder::begin(&mut store, 0, OpenTree { extends: Some(v1), publishes_at });
             b.append_leaf(3);
-            b.publish_as(second.clone()).unwrap()
+            b.publish().unwrap()
         };
         assert_eq!(store.resolve_anchor(&first).unwrap(), Some(v1));
         assert_eq!(store.resolve_anchor(&second).unwrap(), Some(v2));
         assert_eq!(store.scores(0, v1).unwrap(), leaf_scores(&[(1, 0), (2, 0)]), "the first registered state is unchanged");
         let resumed = store.resolve_anchor(&first).unwrap();
-        let b = store.begin(0, resumed);
+        let b = begin_fresh(&mut store, 0, resumed);
         assert_eq!(b.scores(), leaf_scores(&[(1, 0), (2, 0)]));
     }
 
@@ -770,7 +798,7 @@ mod tests {
     #[test]
     fn scan_leaves_reads_without_pushing() {
         let mut store = Store::new();
-        let mut b = store.begin(0, None);
+        let mut b = begin_fresh(&mut store, 0, None);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -787,7 +815,7 @@ mod tests {
         let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let mut stores = UmcTreeStores::<u64, i64>::new(db, Capacities { nodes: 100, metadata: 100, anchors: 0 });
         let v0 = {
-            let mut b = stores.begin(3, None);
+            let mut b = begin_fresh(&mut stores, 3, None);
             for v in 0..4 {
                 b.append_leaf(v);
             }
@@ -800,7 +828,7 @@ mod tests {
         };
         assert_eq!(stores.scores(3, v0).unwrap(), leaf_scores(&[(0, 2), (1, 1), (2, 0), (3, 0)]));
         let v1 = {
-            let mut b = stores.begin(3, Some(v0));
+            let mut b = begin_fresh(&mut stores, 3, Some(v0));
             b.append_leaf(4);
             b.range_add(0, 5, 5);
             b.publish().unwrap()
@@ -888,7 +916,7 @@ mod tests {
     #[test]
     fn latest_blue_ancestor_is_read_only() {
         let mut store = Store::new();
-        let mut b = store.begin(2, None);
+        let mut b = begin_fresh(&mut store, 2, None);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -1108,7 +1136,7 @@ mod tests {
                         anchor = keys[rng.gen_range(0..keys.len())];
                     }
                     let mut events = histories[&anchor].clone();
-                    let mut b = store.begin(k, anchor);
+                    let mut b = begin_fresh(&mut store, k, anchor);
                     check_builder(&b, &oracle, &events);
                     for _ in 0..rng.gen_range(0..=7) {
                         let block = oracle.next_id();
@@ -1150,14 +1178,14 @@ mod tests {
         let oracle = DagOracle::default();
         let mut store = Store::new();
         let mut events = Vec::new();
-        let mut b = store.begin(0, None);
+        let mut b = begin_fresh(&mut store, 0, None);
         check_builder(&b, &oracle, &events);
         assert!(b.apply_delta(std::iter::empty(), 0, &oracle.probe()));
         let empty = b.publish().unwrap();
         check_published(&store, 0, empty, &oracle, &events);
         assert_eq!(store.metadata(0, empty).unwrap().expect("empty metadata").root_version, None);
 
-        let mut b = store.begin(0, Some(empty));
+        let mut b = begin_fresh(&mut store, 0, Some(empty));
         for block in 0..6u64 {
             oracle.add(&chain_parents(block));
             assert!(process_weighted(&mut b, &oracle, &mut events, event(block, false, 3 + block as i64), 0, &oracle.probe()));
@@ -1168,7 +1196,7 @@ mod tests {
 
         // The first blue leaf is not an ancestor of the earlier reds, so the
         // tree starts fresh at zero.
-        let mut b = store.begin(0, Some(red_only));
+        let mut b = begin_fresh(&mut store, 0, Some(red_only));
         oracle.add(&[5]);
         assert!(process_weighted(&mut b, &oracle, &mut events, event(6, true, 7), 0, &oracle.probe()));
         assert_eq!(b.scores(), leaf_scores(&[(6, 0)]));
@@ -1193,13 +1221,13 @@ mod tests {
                 let mut events = Vec::new();
                 let queries = RefCell::new(Vec::new());
                 let probe = oracle.recording_probe(&queries);
-                let mut b = store.begin(k, None);
+                let mut b = begin_fresh(&mut store, k, None);
                 for block in 0..n {
                     oracle.add(&chain_parents(block));
                     process_weighted(&mut b, &oracle, &mut events, event(block, true, 1), 0, &probe);
                 }
                 let anchor = b.publish().unwrap();
-                let mut b = store.begin(k, Some(anchor));
+                let mut b = begin_fresh(&mut store, k, Some(anchor));
                 oracle.add(&chain_parents(n));
                 queries.borrow_mut().clear();
                 process_weighted(&mut b, &oracle, &mut events, event(n, true, 1), 0, &probe);
@@ -1247,11 +1275,11 @@ mod tests {
 
             let queries = RefCell::new(Vec::new());
             let probe = oracle.recording_probe(&queries);
-            let mut b = store.begin(k, None);
+            let mut b = begin_fresh(&mut store, k, None);
             b.apply_delta(events.iter().copied(), 0, &probe);
             let anchor = b.publish().unwrap();
             let old_events = events.clone();
-            let mut b = store.begin(k, Some(anchor));
+            let mut b = begin_fresh(&mut store, k, Some(anchor));
             queries.borrow_mut().clear();
             process_weighted(&mut b, &oracle, &mut events, event(new_blue, true, 6), 0, &probe);
 
@@ -1276,7 +1304,7 @@ mod tests {
             let oracle = DagOracle::default();
             let mut store = Store::new();
             let mut events = Vec::new();
-            let mut b = store.begin(0, None);
+            let mut b = begin_fresh(&mut store, 0, None);
             for block in 0..n + 6 {
                 oracle.add(&chain_parents(block));
                 process_weighted(&mut b, &oracle, &mut events, event(block, block < n, 1 + block as i64), 0, &oracle.probe());
@@ -1286,7 +1314,7 @@ mod tests {
             let old_scores = store.scores(0, anchor).unwrap();
             let old_height = store.metadata(0, anchor).unwrap().expect("anchor metadata").root_height;
 
-            let mut b = store.begin(0, Some(anchor));
+            let mut b = begin_fresh(&mut store, 0, Some(anchor));
             let new_blue = n + 6;
             oracle.add(&[new_blue - 1]);
             let work = 4;
@@ -1319,12 +1347,12 @@ mod tests {
         let events = vec![event(0, false, 5), event(1, true, 3)];
         let mut store = Store::new();
         let anchor = {
-            let mut b = store.begin(0, None);
+            let mut b = begin_fresh(&mut store, 0, None);
             b.apply_delta(events.iter().copied(), 0, &oracle.probe());
             b.publish().unwrap()
         };
 
-        let mut b = store.begin(0, Some(anchor));
+        let mut b = begin_fresh(&mut store, 0, Some(anchor));
         let mut events = events.clone();
         process_weighted(&mut b, &oracle, &mut events, event(2, false, 7), 0, &oracle.probe());
         assert!(b.buffer.is_empty(), "a no-op red must not touch any record");
@@ -1350,20 +1378,20 @@ mod tests {
         let mut store = Store::new();
         let base = vec![event(0, true, 2), event(1, true, 3)];
         let anchor = {
-            let mut b = store.begin(1, None);
+            let mut b = begin_fresh(&mut store, 1, None);
             b.apply_delta(base.iter().copied(), 0, &oracle.probe());
             b.publish().unwrap()
         };
         let mut left_events = base.clone();
         let left_version = {
-            let mut b = store.begin(1, Some(anchor));
+            let mut b = begin_fresh(&mut store, 1, Some(anchor));
             process_weighted(&mut b, &oracle, &mut left_events, event(2, true, 5), 0, &oracle.probe());
             process_weighted(&mut b, &oracle, &mut left_events, event(4, false, 4), 0, &oracle.probe());
             b.publish().unwrap()
         };
         let mut right_events = base.clone();
         let right_version = {
-            let mut b = store.begin(1, Some(anchor));
+            let mut b = begin_fresh(&mut store, 1, Some(anchor));
             process_weighted(&mut b, &oracle, &mut right_events, event(3, true, 6), 0, &oracle.probe());
             process_weighted(&mut b, &oracle, &mut right_events, event(5, false, 8), 0, &oracle.probe());
             b.publish().unwrap()
@@ -1385,7 +1413,7 @@ mod tests {
         let oracle = DagOracle::default();
         let mut store = Store::new();
         let mut events = Vec::new();
-        let mut b = store.begin(1, None);
+        let mut b = begin_fresh(&mut store, 1, None);
         oracle.add(&[]);
         assert!(process_weighted(&mut b, &oracle, &mut events, event(0, true, 1), 0, &oracle.probe()));
         assert_eq!(b.minimum_score(), Some(0));
@@ -1408,7 +1436,7 @@ mod tests {
         let oracle = DagOracle::default();
         let mut store = Store::new();
         let mut events = Vec::new();
-        let mut b = store.begin(1, None);
+        let mut b = begin_fresh(&mut store, 1, None);
         oracle.add(&[]);
         oracle.add(&[0]);
         process_weighted(&mut b, &oracle, &mut events, event(0, true, 2), 0, &oracle.probe());
@@ -1425,7 +1453,7 @@ mod tests {
         assert_eq!(b.buffer, buffer, "qualification queries must not buffer records");
         drop(b);
 
-        let b = store.begin(1, None);
+        let b = begin_fresh(&mut store, 1, None);
         for deficit in [0, 5, 1000] {
             assert!(b.qualifies(deficit), "an empty tree qualifies at deficit {deficit}");
         }
@@ -1445,7 +1473,7 @@ mod tests {
             vec![event(0, true, 1), event(1, true, 2), event(2, true, 2), event(3, true, 2), event(4, false, 9), event(5, true, 8)];
         let mut store = Store::new();
         let (stepwise_scores, stepwise_minimum, stepwise_version) = {
-            let mut b = store.begin(1, None);
+            let mut b = begin_fresh(&mut store, 1, None);
             let mut events = Vec::new();
             let mut results = Vec::new();
             for &e in &run {
@@ -1457,7 +1485,7 @@ mod tests {
             (scores, minimum, b.publish().unwrap())
         };
         let batch_version = {
-            let mut b = store.begin(1, None);
+            let mut b = begin_fresh(&mut store, 1, None);
             assert!(b.apply_delta(run.iter().copied(), 0, &oracle.probe()));
             assert_eq!(b.scores(), stepwise_scores);
             assert_eq!(b.minimum_score(), stepwise_minimum);
@@ -1477,7 +1505,8 @@ mod tests {
     fn signed_work_scores_negate_end_to_end() {
         let work = |n: u64| SignedWork::from(Uint192::from_u64(n));
         let mut store = MemoryUmcTreeStore::<u64, SignedWork>::new();
-        let mut b = store.begin(1, None);
+        let publishes_at = store.allocate().unwrap();
+        let mut b = TreeBuilder::begin(&mut store, 1, OpenTree { extends: None, publishes_at });
         assert!(b.process_block(Arrival { block: 0, blue: true, work: work(7) }, work(0), &chain_ancestry));
         assert!(b.process_block(Arrival { block: 1, blue: true, work: work(3) }, work(0), &chain_ancestry));
         // A red over both blues subtracts its full work from each of them.

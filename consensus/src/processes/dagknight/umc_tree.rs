@@ -31,7 +31,7 @@ mod records;
 mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-pub use builder::{AncestryProbe, Arrival, TreeBuilder};
+pub use builder::{AncestryProbe, Arrival, OpenTree, TreeBuilder};
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, RevVersion, VersionKey};
 pub use mem::MemoryUmcTreeStore;
@@ -42,16 +42,14 @@ pub use records::{
 pub use stores::{Capacities, UmcTreeStores};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the
-/// key built from them, and a one-leaf state published and registered under it.
+/// key built from them, and a one-leaf state published under a registered key.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::collections::HashMap;
-
     use kaspa_consensus_core::KType;
     use kaspa_database::prelude::StoreResult;
     use kaspa_hashes::Hash;
 
-    use super::{NodeCoord, NodeRecord, PublishedVersion, UmcTreeStore, VersionMetadata};
+    use super::{OpenTree, TreeBuilder, UmcTreeStore};
     use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
     /// The zone and the block an anchor key names, as `u64` words.
@@ -70,17 +68,13 @@ pub(crate) mod test_support {
     }
 
     /// Publish, from scratch in partition `k`, the one-leaf state a builder
-    /// writes for a tree's first leaf (of value `0`), registered under `anchor`;
-    /// returns its version.
+    /// writes for a tree's first leaf (of value `0`) under `anchor`: register
+    /// the key, resolve its id, and publish at it; returns that id.
     pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &mut St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
-        let version = store.allocate_version()?;
-        let publish = PublishedVersion {
-            version,
-            metadata: VersionMetadata { anchor_version: None, root_version: Some(version), root_height: 0, blue_count: 1 },
-            records: HashMap::from([(NodeCoord { h: 0, j: 0 }, NodeRecord::Leaf { minimum: 0, value: 0 })]),
-            anchor: Some(anchor),
-        };
-        store.publish(k, publish)?;
-        Ok(version)
+        store.register_version(anchor.clone())?;
+        let publishes_at = store.resolve_publish_id(k, &anchor)?;
+        let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
+        builder.append_leaf(0);
+        builder.publish()
     }
 }

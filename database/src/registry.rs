@@ -95,12 +95,12 @@ pub enum DatabaseStorePrefixes {
     DagKnightUmcNodes = 82,
     // Published-state metadata: `prefix(1) | k(2 BE) | rev_version(8 BE)`
     DagKnightUmcVersions = 83,
-    // Singleton version-id counter: `prefix(1)`, value `u64` BE
-    DagKnightUmcMeta = 84,
 
     // `prefix(1) | ConflictZoneColoringKey` (root_hash | k | pov_hash | free_search),
     // value `u64` BE version
     DagKnightConflictZoneVersions = 85,
+    // Conflict-zone version-id markers: `prefix(1) | id (u64 BE)` per reserved id, empty value
+    DagKnightConflictZoneCounter = 86,
 
     // ---- Separator ----
     /// Reserved as a separator

@@ -4,14 +4,17 @@
 //! The cache is keyed by the exact storage keys ([`NodeKey`]/[`VersionKey`]), so
 //! memory ordering equals DB ordering and the same seek constants serve both levels.
 
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::StoreResult;
+use kaspa_database::prelude::{StoreError, StoreResult};
 use kaspa_database::registry::DatabaseStorePrefixes;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-use super::builder::TreeBuilder;
+use super::builder::{OpenTree, TreeBuilder};
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata, VersionedNode};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
@@ -125,25 +128,29 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
 /// Reads never fail and nothing is ever evicted; the store suits tests and
 /// ephemeral use. `begin` panics on an unknown anchor version (the builder
 /// expects anchor metadata to exist), while the trait methods return
-/// `Option`/`StoreResult`.
+/// `Option`/`StoreResult`. Registration and the id counter share one id
+/// space per store instance, independent of the DB level's namespaces.
 pub struct MemoryUmcTreeStore<T, S> {
-    /// Version-id allocator image; ids are handed out monotonically and never reused.
-    next_version_id: u64,
+    /// Version-id allocator image; ids are handed out monotonically and never
+    /// reused. Test scaffolding: production ids come from the coloring store.
+    #[cfg(test)]
+    next_version_id: Cell<u64>,
     /// Published node records keyed exactly as the DB level keys them.
     nodes: BoundedCache<NodeKey, NodeRecord<T, S>>,
     /// Published version metadata keyed exactly as the DB level keys it.
     versions: BoundedCache<VersionKey, VersionMetadata>,
-    /// Anchor entries: anchor key to registering version.
-    anchors: HashMap<ConflictZoneColoringKey, u64>,
+    /// Anchor entries: anchor key to its registered version id.
+    anchors: RefCell<HashMap<ConflictZoneColoringKey, u64>>,
 }
 
 impl<T, S> Default for MemoryUmcTreeStore<T, S> {
     fn default() -> Self {
         Self {
-            next_version_id: 0,
+            #[cfg(test)]
+            next_version_id: Cell::new(0),
             nodes: BoundedCache::new(usize::MAX),
             versions: BoundedCache::new(usize::MAX),
-            anchors: HashMap::new(),
+            anchors: RefCell::new(HashMap::new()),
         }
     }
 }
@@ -155,15 +162,16 @@ impl<T: Clone, S: Score> MemoryUmcTreeStore<T, S> {
     }
 
     /// Start a working tree in partition `k` from scratch, or extending the
-    /// published `anchor_version` state; panics on an unknown anchor version.
-    pub fn begin(&mut self, k: KType, anchor_version: Option<u64>) -> TreeBuilder<'_, T, S, Self> {
-        TreeBuilder::begin(self, k, anchor_version)
+    /// published state named by `open.extends`, publishing at
+    /// `open.publishes_at`; panics on an unknown anchor version.
+    pub fn begin(&mut self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
+        TreeBuilder::begin(self, k, open)
     }
 }
 
 impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for MemoryUmcTreeStore<T, S> {
     fn resolve_anchor(&self, anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
-        Ok(self.anchors.get(anchor).copied())
+        Ok(self.anchors.borrow().get(anchor).copied())
     }
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
@@ -192,15 +200,27 @@ impl<T: Clone, S: Score> UmcTreeStoreReader<T, S> for MemoryUmcTreeStore<T, S> {
 }
 
 impl<T: Clone, S: Score> UmcTreeStore<T, S> for MemoryUmcTreeStore<T, S> {
-    fn allocate_version(&mut self) -> StoreResult<u64> {
-        let version = self.next_version_id;
-        self.next_version_id += 1;
+    #[cfg(test)]
+    fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
+        if let Some(&version) = self.anchors.borrow().get(&key) {
+            return Ok(version);
+        }
+        let version = self.next_version_id.get();
+        self.next_version_id.set(version + 1);
+        self.anchors.borrow_mut().insert(key, version);
         Ok(version)
     }
 
-    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<()> {
-        if let Some(anchor) = &publish.anchor {
-            self.validate_anchor(k, anchor)?;
+    #[cfg(test)]
+    fn allocate(&self) -> StoreResult<u64> {
+        let version = self.next_version_id.get();
+        self.next_version_id.set(version + 1);
+        Ok(version)
+    }
+
+    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
+        if self.metadata(k, publish.version)?.is_some() {
+            return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", publish.version)));
         }
         let node_prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
         for (coord, record) in publish.records.iter() {
@@ -208,10 +228,7 @@ impl<T: Clone, S: Score> UmcTreeStore<T, S> for MemoryUmcTreeStore<T, S> {
         }
         self.versions
             .insert(VersionKey::new(DatabaseStorePrefixes::DagKnightUmcVersions.into(), k, publish.version), publish.metadata);
-        if let Some(anchor) = publish.anchor {
-            self.anchors.insert(anchor, publish.version);
-        }
-        Ok(())
+        Ok(publish.version)
     }
 }
 
@@ -344,8 +361,21 @@ mod tests {
         }
     }
 
-    /// The memory store registers a published state under its anchor key and
-    /// keeps the first registration when the key is registered again.
+    /// Resolving an anchor that was never registered fails with `KeyNotFound`
+    /// and leaves nothing written: no registration, no metadata, no records.
+    #[test]
+    fn resolve_without_registration_writes_nothing() {
+        let store = MemoryUmcTreeStore::<u64, i64>::new();
+        let key = anchor_key(AnchorInput { root: 1, pov: 9, k: 0 });
+        let error = store.resolve_publish_id(0, &key).unwrap_err();
+        assert!(matches!(error, StoreError::KeyNotFound(_)));
+        assert_eq!(store.resolve_anchor(&key).unwrap(), None, "no registration appeared");
+        assert_eq!(store.latest_version(0).unwrap(), None, "no state was published");
+    }
+
+    /// The memory store keeps the first registration of a key: registering it
+    /// again returns the same id without burning a new one, and the state
+    /// publishes at that id.
     #[test]
     fn publish_registers_anchor() {
         let mut store = MemoryUmcTreeStore::<u64, i64>::new();
@@ -354,22 +384,35 @@ mod tests {
 
         let registered = register(&mut store, 0, key.clone()).unwrap();
         assert_eq!(store.resolve_anchor(&key).unwrap(), Some(registered));
-        assert_eq!(store.minimum_score(0, registered).unwrap(), Some(0), "the key resolves to the state published with it");
-        let error = register(&mut store, 0, key.clone()).unwrap_err();
+        assert_eq!(store.minimum_score(0, registered).unwrap(), Some(0), "the key resolves to the state published at its id");
+        assert_eq!(store.register_version(key.clone()).unwrap(), registered, "re-registering burns no id");
+        // The early rejection: the id already names a published state.
+        let error = store.resolve_publish_id(0, &key).unwrap_err();
+        assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
+        // The edge guard: a second state built at the same id is refused. It
+        // extends nothing — an id is single-use, so no real flow extends and
+        // publishes at one id.
+        let mut b = store.begin(0, OpenTree { extends: None, publishes_at: registered });
+        b.append_leaf(7);
+        let error = b.publish().unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
         assert_eq!(store.resolve_anchor(&key).unwrap(), Some(registered), "the first registration stands");
+        let other = anchor_key(AnchorInput { root: 1, pov: 3, k: 0 });
+        assert_eq!(store.register_version(other).unwrap(), registered + 1, "ids keep increasing");
     }
 
     /// An anchor names the partition its state publishes into. A mismatch
-    /// panics before anything is written, so it cannot poison the key.
+    /// panics at resolve time, before anything is built or written, so it
+    /// cannot poison the registration.
     #[test]
     fn anchor_of_other_k_is_rejected() {
-        let mut store = MemoryUmcTreeStore::<u64, i64>::new();
+        let store = MemoryUmcTreeStore::<u64, i64>::new();
         let key = anchor_key(AnchorInput { root: 1, pov: 1, k: 1 });
-        let published = catch_unwind(AssertUnwindSafe(|| register(&mut store, 0, key.clone())));
-        let payload = published.expect_err("an anchor of another k panics");
+        let id = store.register_version(key.clone()).unwrap();
+        let resolved = catch_unwind(AssertUnwindSafe(|| store.resolve_publish_id(0, &key)));
+        let payload = resolved.expect_err("an anchor of another k panics");
         assert!(payload.downcast_ref::<String>().is_some_and(|message| message.contains("names k 1")), "{payload:?}");
-        assert_eq!(store.resolve_anchor(&key).unwrap(), None, "the key was not registered");
+        assert_eq!(store.resolve_anchor(&key).unwrap(), Some(id), "the registration stands");
         assert_eq!(store.latest_version(0).unwrap(), None, "the state was not published");
     }
 }
