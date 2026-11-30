@@ -104,52 +104,40 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         Self { k, root, free_search, dagknight_store, headers_store, reachability_service, relations_store }
     }
 
-    pub fn has(&self, pov_hash: Hash) -> bool {
-        let key = self.get_key(pov_hash);
-
-        self.dagknight_store.has(key).unwrap()
+    fn has_coloring(&self, block: Hash, kind: ColoringKind) -> bool {
+        self.dagknight_store.has(self.key(block, kind)).unwrap()
     }
 
-    pub fn insert(&self, pov_hash: Hash, gd: Arc<GhostdagData>) -> Result<(), StoreError> {
-        let key = self.get_key(pov_hash);
-
-        self.dagknight_store.insert(key, gd)
+    fn insert_coloring(&self, block: Hash, kind: ColoringKind, data: Arc<GhostdagData>) -> Result<(), StoreError> {
+        self.dagknight_store.insert(self.key(block, kind), data)
     }
 
     fn coloring_kind(&self) -> ColoringKind {
         if self.free_search { ColoringKind::Free } else { ColoringKind::Committed }
     }
 
-    fn get_key(&self, pov_hash: Hash) -> DagknightKey {
-        DagknightKey::new(self.root, pov_hash, self.k, self.coloring_kind())
+    fn key(&self, block: Hash, kind: ColoringKind) -> DagknightKey {
+        DagknightKey::new(self.root, block, self.k, kind)
     }
 
     pub fn get_blue_score(&self, pov_hash: Hash) -> Result<u64, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.dagknight_store.get_data(key)?.blue_score)
+        Ok(self.get_data(pov_hash, self.coloring_kind())?.blue_score)
     }
 
     pub fn get_blue_work(&self, pov_hash: Hash) -> Result<BlueWorkType, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.dagknight_store.get_data(key)?.blue_work)
+        Ok(self.get_data(pov_hash, self.coloring_kind())?.blue_work)
     }
 
     pub fn get_selected_parent(&self, pov_hash: Hash) -> Result<Hash, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.dagknight_store.get_data(key)?.coloring_progenitor)
+        Ok(self.get_data(pov_hash, self.coloring_kind())?.coloring_progenitor)
     }
 
     pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.dagknight_store.get_data(key)?.blues_anticone_sizes.clone())
+        Ok(self.get_data(pov_hash, self.coloring_kind())?.blues_anticone_sizes.clone())
     }
 
     pub fn get_data(&self, block: Hash, kind: ColoringKind) -> Result<Arc<GhostdagData>, StoreError> {
-        self.dagknight_store.get_data(DagknightKey::new(self.root, block, self.k, kind))
+        self.dagknight_store.get_data(self.key(block, kind))
     }
 
     pub fn k_colouring(&self, parents: &[Hash], progenitor_kind: ColoringKind, custom_selected_parent: Option<Hash>) -> GhostdagData {
@@ -351,9 +339,11 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     }
 
     pub fn init_root(&self) {
-        if !self.has(self.root) {
-            self.insert(
+        let kind = self.coloring_kind();
+        if !self.has_coloring(self.root, kind) {
+            self.insert_coloring(
                 self.root,
+                kind,
                 Arc::new(GhostdagData::new(
                     0,
                     Default::default(),
@@ -390,7 +380,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                 continue;
             }
 
-            if self.has(curr) {
+            if self.has_coloring(curr, self.coloring_kind()) {
                 roots.push(curr);
             } else {
                 for &parent in self.relations_store.get_parents(curr).unwrap().iter() {
@@ -455,7 +445,8 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                 continue;
             }
 
-            if !self.has(current_hash) {
+            let kind = self.coloring_kind();
+            if !self.has_coloring(current_hash, kind) {
                 let parents = &self.relations_store.get_parents(current_hash).unwrap();
 
                 // For free_search, select from all parents; for committed search, only from agreeing parents
@@ -483,7 +474,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                     // all parents here must already exist assuming topological sorting is honored
                     // so finding one that doesn't means an error in processing and must be diagnosed
                     if let Some(&parent) = agreeing_parents.iter().find(|&&parent| {
-                        !self.has(parent) && tips.iter().any(|&tip| self.reachability_service.is_chain_ancestor_of(parent, tip))
+                        !self.has_coloring(parent, kind) && tips.iter().any(|&tip| self.reachability_service.is_chain_ancestor_of(parent, tip))
                     }) {
                         last_known_tips
                             .iter()
@@ -508,7 +499,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                         );
                     };
 
-                    if !agreeing_parents.iter().any(|&parent| self.has(parent)) {
+                    if !agreeing_parents.iter().any(|&parent| self.has_coloring(parent, kind)) {
                         panic!(
                             "cg: {} | k: {} | fs: {} | nca: {:?} | last_known_tips: {:?} | no agreeing parent with data | current: {:#?} | agreeing_parents: {:#?} | tips: {:?}",
                             self.root,
@@ -526,9 +517,9 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                     self.find_selected_parent(agreeing_parents.iter().copied(), ColoringKind::Committed)
                 };
 
-                let current_gd = self.k_colouring(parents, self.coloring_kind(), Some(selected_parent));
+                let current_gd = self.k_colouring(parents, kind, Some(selected_parent));
 
-                self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
+                self.insert_coloring(current_hash, kind, Arc::new(current_gd)).idempotent().unwrap();
             }
 
             for child in self.relations_store.get_children(current_hash).unwrap().read().iter().copied() {
@@ -758,8 +749,8 @@ mod tests {
             (hash_x, hash_y),
         ] {
             let gd = GhostdagData::new_with_coloring_progenitor(selected_parent, ColoringKind::Committed, 0);
-            manager_committed.insert(hash, Arc::new(gd.clone())).unwrap();
-            manager_free.insert(hash, Arc::new(gd)).unwrap();
+            manager_committed.insert_coloring(hash, ColoringKind::Committed, Arc::new(gd.clone())).unwrap();
+            manager_free.insert_coloring(hash, ColoringKind::Free, Arc::new(gd)).unwrap();
         }
 
         // Tips are F and W (no records yet)
