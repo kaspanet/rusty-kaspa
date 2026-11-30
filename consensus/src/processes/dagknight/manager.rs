@@ -143,8 +143,8 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     pub fn k_colouring(&self, parents: &[Hash], progenitor_kind: ColoringKind, custom_selected_parent: Option<Hash>) -> GhostdagData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
-        // Run the GHOSTDAG parent selection algorithm
-        let selected_parent = custom_selected_parent.unwrap_or(self.find_selected_parent(parents.iter().copied(), progenitor_kind));
+        let selected_parent =
+            custom_selected_parent.unwrap_or_else(|| self.find_selected_parent(parents.iter().copied(), progenitor_kind));
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
@@ -453,11 +453,12 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                 let selected_parent = if self.free_search {
                     self.find_selected_parent(parents.iter().copied(), ColoringKind::Free)
                 } else {
-                    let next_chain_ancestor_of_current = next_chain_ancestor.unwrap();
+                    let next_chain_ancestor_of_current = self.reachability_service.get_next_chain_ancestor(current_hash, self.root);
                     let agreeing_parents = parents
                         .iter()
                         .copied()
                         .filter(|&p| {
+                            // When current_hash is the first block on its side, the root is the only parent in the zone.
                             next_chain_ancestor_of_current == current_hash
                                 || self.reachability_service.is_chain_ancestor_of(next_chain_ancestor_of_current, p)
                         })
