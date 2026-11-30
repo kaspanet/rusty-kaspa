@@ -173,12 +173,15 @@ impl<
         let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(group_tips.iter().copied());
         let virtual_gd: GhostdagData = conflict_zone_manager.k_colouring(all_tips, k_prime, Some(subgroup_virtual_sp));
 
-        // Walk the chain from virtual's selected parent back to conflict_genesis
+        // Walk the coloring progenitor chain back to the conflict genesis.
         let mut chain_blocks: Vec<Hash> = Vec::new();
         let mut curr_sp = virtual_gd.coloring_progenitor;
+        let mut current_coloring_kind = virtual_gd.progenitor_kind;
         while curr_sp != conflict_genesis {
             chain_blocks.push(curr_sp);
-            curr_sp = conflict_zone_manager.get_selected_parent(curr_sp).unwrap();
+            let coloring = conflict_zone_manager.get_data(curr_sp, current_coloring_kind).unwrap();
+            curr_sp = coloring.coloring_progenitor;
+            current_coloring_kind = coloring.progenitor_kind;
         }
         chain_blocks.push(conflict_genesis);
 

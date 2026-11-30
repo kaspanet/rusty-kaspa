@@ -282,6 +282,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     fn blue_anticone_size(&self, block: Hash, context: &GhostdagData) -> KType {
         let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
         let mut current_selected_parent = context.coloring_progenitor;
+        let mut current_coloring_kind = context.progenitor_kind;
         loop {
             if let Some(size) = current_blues_anticone_sizes.get(&block) {
                 return *size;
@@ -291,9 +292,10 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             //     panic!("block {block} is not in blue set of the given context");
             // }
 
-            let coloring = self.get_data(current_selected_parent, self.coloring_kind()).unwrap();
+            let coloring = self.get_data(current_selected_parent, current_coloring_kind).unwrap();
             current_blues_anticone_sizes = coloring.blues_anticone_sizes.clone();
             current_selected_parent = coloring.coloring_progenitor;
+            current_coloring_kind = coloring.progenitor_kind;
         }
     }
 
@@ -328,10 +330,9 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                 ColoringState::Pending => (), // continue looping
             }
 
-            chain_block = ChainBlock {
-                hash: Some(chain_block.data.coloring_progenitor),
-                data: self.get_data(chain_block.data.coloring_progenitor, self.coloring_kind()).unwrap().into(),
-            }
+            let parent = chain_block.data.coloring_progenitor;
+            let coloring = self.get_data(parent, chain_block.data.progenitor_kind).unwrap();
+            chain_block = ChainBlock { hash: Some(parent), data: coloring.into() };
         }
     }
 
