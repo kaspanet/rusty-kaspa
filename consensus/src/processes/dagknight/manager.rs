@@ -7,7 +7,7 @@ use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashExtensions, BlockHashes},
 };
-use kaspa_database::prelude::{StoreError, StoreResultExt};
+use kaspa_database::prelude::{StoreError, StoreResultExt, StoreResultUnitExt};
 use kaspa_hashes::Hash;
 
 use crate::{
