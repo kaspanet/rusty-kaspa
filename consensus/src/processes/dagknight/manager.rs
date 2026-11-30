@@ -143,9 +143,12 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         self.dagknight_store.insert(key, gd)
     }
 
+    fn coloring_kind(&self) -> ColoringKind {
+        if self.free_search { ColoringKind::Free } else { ColoringKind::Committed }
+    }
+
     fn get_key(&self, pov_hash: Hash) -> DagknightKey {
-        let kind = if self.free_search { ColoringKind::Free } else { ColoringKind::Committed };
-        DagknightKey::new(self.root, pov_hash, self.k, kind)
+        DagknightKey::new(self.root, pov_hash, self.k, self.coloring_kind())
     }
 
     pub fn get_blue_score(&self, pov_hash: Hash) -> Result<u64, StoreError> {
@@ -186,10 +189,10 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
-            return GhostdagData::new_with_coloring_progenitor(selected_parent, 1); // k is only a capacity hint here
+            return GhostdagData::new_with_coloring_progenitor(selected_parent, self.coloring_kind(), 1); // k is only a capacity hint here
         }
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = GhostdagData::new_with_coloring_progenitor(selected_parent, k);
+        let mut new_block_data = GhostdagData::new_with_coloring_progenitor(selected_parent, self.coloring_kind(), k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
@@ -818,7 +821,7 @@ mod tests {
             (hash_y, hash_z),
             (hash_x, hash_y),
         ] {
-            let gd = GhostdagData::new_with_coloring_progenitor(selected_parent, 0);
+            let gd = GhostdagData::new_with_coloring_progenitor(selected_parent, ColoringKind::Committed, 0);
             manager_committed.insert(hash, Arc::new(gd.clone())).unwrap();
             manager_free.insert(hash, Arc::new(gd)).unwrap();
         }

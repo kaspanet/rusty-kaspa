@@ -11,7 +11,7 @@ use crate::{
     model::{
         services::reachability::ReachabilityService,
         stores::{
-            ghostdag::{GhostdagData, GhostdagStoreReader, HashKTypeMap, KType},
+            ghostdag::{ColoringKind, GhostdagData, GhostdagStoreReader, HashKTypeMap, KType},
             headers::HeaderStoreReader,
             relations::RelationsStoreReader,
         },
@@ -163,7 +163,8 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
-            return GhostdagData::new_with_coloring_progenitor(selected_parent, 1); // k is only a capacity hint here
+            // k is only a capacity hint here.
+            return GhostdagData::new_with_coloring_progenitor(selected_parent, ColoringKind::Committed, 1);
         }
 
         self.incremental_coloring(parents, selected_parent)
@@ -172,7 +173,7 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
     pub fn incremental_coloring(&self, parents: &[Hash], selected_parent: Hash) -> GhostdagData {
         let k = self.k;
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = GhostdagData::new_with_coloring_progenitor(selected_parent, k);
+        let mut new_block_data = GhostdagData::new_with_coloring_progenitor(selected_parent, ColoringKind::Committed, k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 

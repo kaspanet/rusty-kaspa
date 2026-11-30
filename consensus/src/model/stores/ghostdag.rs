@@ -110,7 +110,7 @@ impl GhostdagData {
         }
     }
 
-    pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, k: KType) -> Self {
+    pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, progenitor_kind: ColoringKind, k: KType) -> Self {
         let mut mergeset_blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
         let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
         mergeset_blues.push(coloring_progenitor);
@@ -120,7 +120,7 @@ impl GhostdagData {
             blue_score: Default::default(),
             blue_work: Default::default(),
             coloring_progenitor,
-            progenitor_kind: ColoringKind::Committed,
+            progenitor_kind,
             mergeset_blues: BlockHashes::new(mergeset_blues),
             mergeset_reds: Default::default(),
             blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
@@ -579,7 +579,7 @@ mod tests {
         store.insert(5.into(), factory(9)).unwrap();
         store.insert(6.into(), factory(11)).unwrap(); // Tie-breaking case
 
-        let mut data = GhostdagData::new_with_coloring_progenitor(1.into(), 5);
+        let mut data = GhostdagData::new_with_coloring_progenitor(1.into(), ColoringKind::Committed, 5);
         data.add_blue(2.into(), Default::default(), &Default::default());
         data.add_blue(3.into(), Default::default(), &Default::default());
 
