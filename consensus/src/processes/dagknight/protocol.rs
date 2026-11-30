@@ -340,7 +340,7 @@ impl<
                 .iter()
                 .filter_map(|(curr_conflict_genesis, subgroup)| {
                     // `subgroup` is an `&Arc<Vec<Hash>>` here; pass a `&[Hash]` to the colouring function
-                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, k, &zone).map(
+                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, &zone).map(
                         |selected_parent| {
                             (
                                 (*curr_conflict_genesis, subgroup.clone()),
@@ -378,9 +378,9 @@ impl<
         conflict_genesis: Hash,
         subgroup: &[Hash],
         all_tips: &[Hash],
-        k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
+        let k_to_check = conflict_zone_manager.k();
         // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
         let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied(), ColoringKind::Committed);
         let virtual_gd = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Committed, Some(subgroup_virtual_sp));

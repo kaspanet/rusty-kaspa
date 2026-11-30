@@ -87,6 +87,10 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         Self { k, root, dagknight_store, headers_store, reachability_service, relations_store }
     }
 
+    pub(super) fn k(&self) -> KType {
+        self.k
+    }
+
     fn has_coloring(&self, block: Hash, kind: ColoringKind) -> bool {
         self.dagknight_store.has(self.key(block, kind)).unwrap()
     }
