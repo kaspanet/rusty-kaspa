@@ -37,40 +37,13 @@ use crate::{
     },
 };
 
-/// Granular lock key for k-colouring operations.
-/// Uniquely identifies a subgroup's processing context by its conflict genesis,
-/// k-value, next chain ancestor (NCA), and search type.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct KColouringLockKey {
+/// Serializes zone fills for one conflict genesis and k.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct KColouringLockKey {
     conflict_genesis: Hash,
     k: KType,
-    nca: Hash,
-    free_search: bool,
 }
 
-impl KColouringLockKey {
-    /// Creates a lock key for committed search.
-    /// The NCA must be a block whose selected parent is the conflict genesis.
-    pub fn committed_search_key(conflict_genesis: Hash, k: KType, nca: Hash) -> Self {
-        Self { conflict_genesis, k, nca, free_search: false }
-    }
-
-    /// Creates a lock key for free search.
-    /// In free search, the NCA defaults to the conflict genesis itself.
-    pub fn free_search_key(conflict_genesis: Hash, k: KType) -> Self {
-        Self { conflict_genesis, k, nca: conflict_genesis, free_search: true }
-    }
-
-    pub fn conflict_genesis(&self) -> Hash {
-        self.conflict_genesis
-    }
-
-    pub fn is_free_search(&self) -> bool {
-        self.free_search
-    }
-}
-
-// Global lock map for granular k-colouring synchronization.
 static K_COLOURING_LOCKS: OnceLock<DashMap<KColouringLockKey, Arc<RwLock<()>>>> = OnceLock::new();
 
 fn get_k_colouring_locks() -> &'static DashMap<KColouringLockKey, Arc<RwLock<()>>> {
@@ -441,20 +414,17 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     //
     // Returns the conflict zone manager which gives access to the coloring data of the conflict zone
     pub fn fill_zone_data(&self, tips: &[Hash], next_chain_ancestor: Option<Hash>) -> BlockHashSet {
-        // Construct lock key and validate parameters
-        let lock_key = if self.free_search {
+        if self.free_search {
             assert!(next_chain_ancestor.is_none(), "free_search expects None for next_chain_ancestor");
-            KColouringLockKey::free_search_key(self.root, self.k)
         } else {
             let nca = next_chain_ancestor.expect("committed_search expects Some(next_chain_ancestor)");
-            // Assert NCA's selected parent is self.root (conflict_genesis)
             assert!(
-                self.reachability_service.is_chain_ancestor_of(self.root, next_chain_ancestor.unwrap()),
+                self.reachability_service.is_chain_ancestor_of(self.root, nca),
                 "conflict_genesis must be a chain ancestor of next_chain_ancestor"
             );
-            KColouringLockKey::committed_search_key(self.root, self.k, nca)
-        };
+        }
 
+        let lock_key = KColouringLockKey { conflict_genesis: self.root, k: self.k };
         // Acquire lock for this zone fill
         let locks = get_k_colouring_locks();
         let lock_arc = locks.entry(lock_key).or_insert_with(|| Arc::new(RwLock::new(()))).clone();
@@ -576,7 +546,9 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             }
         }
 
-        // Opportunistically cleanup unused locks after zone fill
+        drop(_guard);
+        drop(lock_arc);
+        // TODO: Revisit how zone fills release and clean up their locks.
         cleanup_k_colouring_locks();
 
         visited_subdag
@@ -611,45 +583,11 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn test_k_colouring_lock_key_constructors() {
-        let cg: Hash = 1_u64.into();
-        let nca: Hash = 2_u64.into();
-        let k = 5;
-
-        let committed = KColouringLockKey::committed_search_key(cg, k, nca);
-        assert_eq!(committed.conflict_genesis(), cg);
-        assert!(!committed.is_free_search());
-
-        let free = KColouringLockKey::free_search_key(cg, k);
-        assert_eq!(free.conflict_genesis(), cg);
-        // Free search key should use conflict_genesis as nca
-        assert_eq!(free.nca, cg);
-        assert!(free.is_free_search());
-    }
-
-    #[test]
     fn test_k_colouring_lock_key_equality() {
-        let cg: Hash = 1_u64.into();
-        let nca1: Hash = 2_u64.into();
-        let nca2: Hash = 3_u64.into();
-        let k1 = 5;
-        let k2 = 10;
-
-        let key1 = KColouringLockKey::committed_search_key(cg, k1, nca1);
-        let key2 = KColouringLockKey::committed_search_key(cg, k1, nca1);
-        assert_eq!(key1, key2);
-
-        // Different NCA should yield different keys (allows concurrent processing of independent subgroups)
-        let key3 = KColouringLockKey::committed_search_key(cg, k1, nca2);
-        assert_ne!(key1, key3);
-
-        // Different K should yield different keys
-        let key4 = KColouringLockKey::committed_search_key(cg, k2, nca1);
-        assert_ne!(key1, key4);
-
-        // Free search key should differ from committed key with same CG and K
-        let key5 = KColouringLockKey::free_search_key(cg, k1);
-        assert_ne!(key1, key5);
+        let key = KColouringLockKey { conflict_genesis: 1_u64.into(), k: 5 };
+        assert_eq!(key, KColouringLockKey { conflict_genesis: 1_u64.into(), k: 5 });
+        assert_ne!(key, KColouringLockKey { conflict_genesis: 2_u64.into(), k: 5 });
+        assert_ne!(key, KColouringLockKey { conflict_genesis: 1_u64.into(), k: 10 });
     }
 
     #[test]
@@ -662,9 +600,9 @@ mod tests {
     #[test]
     fn test_cleanup_k_colouring_locks_removes_unused() {
         let map = get_k_colouring_locks();
-        let key = KColouringLockKey::committed_search_key(100_u64.into(), 5, 101_u64.into());
+        let key = KColouringLockKey { conflict_genesis: 100_u64.into(), k: 5 };
         let lock = Arc::new(RwLock::new(()));
-        map.insert(key.clone(), lock.clone());
+        map.insert(key, lock.clone());
 
         assert!(map.contains_key(&key), "Key should exist in map");
 
@@ -676,9 +614,9 @@ mod tests {
     #[test]
     fn test_cleanup_k_colouring_locks_keeps_used() {
         let map = get_k_colouring_locks();
-        let key = KColouringLockKey::committed_search_key(200_u64.into(), 5, 201_u64.into());
+        let key = KColouringLockKey { conflict_genesis: 200_u64.into(), k: 5 };
         let lock = Arc::new(RwLock::new(()));
-        map.insert(key.clone(), lock.clone());
+        map.insert(key, lock.clone());
 
         // Acquire the lock to simulate active usage
         let _guard = lock.read();
