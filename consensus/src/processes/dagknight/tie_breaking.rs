@@ -87,9 +87,7 @@ impl<
 
     /// Computes the free-search k-colouring reference cluster.
     ///
-    /// This is equivalent to `select_parent_from_k_colouring` but uses
-    /// `ConflictZoneManager::with_free_search` with `free_search = true`,
-    /// allowing unrestricted maximization of the k-cluster across all parents.
+    /// The virtual block considers the free coloring of every parent.
     ///
     /// Returns the blue set and chain backbone.
     pub fn compute_reference_cluster(&self, conflict_genesis: Hash, all_tips: &[Hash], k: KType) -> ReferenceCluster {
@@ -97,17 +95,16 @@ impl<
         let relations_store = self.relations_store.read();
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), conflict_genesis);
 
-        let conflict_zone_manager = ConflictZoneManager::with_free_search(
+        let conflict_zone_manager = ConflictZoneManager::new(
             k,
             conflict_genesis,
             self.dagknight_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
-            true, // free_search = true
         );
 
-        conflict_zone_manager.fill_zone_data(all_tips, None); // free_search: NCA is None
+        conflict_zone_manager.fill_zone_data(all_tips);
 
         // Run k-colouring with free search — no custom selected parent is passed,
         // so the manager freely selects from all parents.
@@ -154,20 +151,16 @@ impl<
         let relations_store = self.relations_store.read();
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), conflict_genesis);
 
-        // Committed (non-free-search) manager
-        let conflict_zone_manager = ConflictZoneManager::with_free_search(
+        let conflict_zone_manager = ConflictZoneManager::new(
             k_prime,
             conflict_genesis,
             self.dagknight_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
-            false, // free_search = false (committed)
         );
 
-        // Calculate the subgroup's next chain ancestor above conflict_genesis
-        let subgroup_nca = self.reachability_service.get_next_chain_ancestor(group_tips[0], conflict_genesis);
-        conflict_zone_manager.fill_zone_data(all_tips, Some(subgroup_nca));
+        conflict_zone_manager.fill_zone_data(all_tips);
 
         // Condition virtual on the group: force selected parent from group_tips
         let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(group_tips.iter().copied(), ColoringKind::Committed);
