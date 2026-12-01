@@ -17,9 +17,7 @@
 //!   the production singleton across all k. Its module doc carries the
 //!   normative newest-suffix invariant that makes cache hits authoritative.
 //!
-//! [`TreeBuilder`] holds the tree algorithm (add/push/pull, range additions,
-//! hole correction, leaf scans, root growth, publication) and is generic over
-//! the store trait. Generic over the leaf value `T` and the score arithmetic
+//! The levels are generic over the leaf value `T` and the score arithmetic
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
 
 mod api;

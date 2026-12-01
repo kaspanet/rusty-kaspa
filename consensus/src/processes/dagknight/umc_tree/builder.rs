@@ -3,9 +3,7 @@
 //!
 //! The builder copies records on first edit (path copying), buffers them keyed
 //! by coordinate, and publishes them as one immutable version. Child references
-//! select exact records; updating one branch cannot alter another. The store is
-//! a generic parameter, so the same algorithm runs over the exact memory store
-//! in tests and the bounded facade in production.
+//! select exact records; updating one branch cannot alter another.
 
 use std::collections::HashMap;
 

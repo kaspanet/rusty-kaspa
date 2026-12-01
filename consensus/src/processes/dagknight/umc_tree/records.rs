@@ -1,12 +1,9 @@
-//! Domain types of the UMC tree: scores, coordinates, node records, published-state
-//! metadata, the geometry helpers shared by every storage level, and the fixed-layout
-//! zerocopy wire encoding the DB level persists.
+//! Domain types of the UMC tree: scores, coordinates, node records,
+//! published-state metadata, geometry helpers, and the fixed-layout wire
+//! encoding the DB level persists.
 //!
-//! Records are immutable once published; a record is identified by the version that
-//! wrote it plus its tree coordinate. `NodeRecord` and `VersionMetadata` are the
-//! serialization units of the DB level: they encode into the padding-free wire
-//! structs below ([`LeafWire`], [`InternalWire`], [`VersionMetadataWire`]) via the
-//! [`ScoreWire`]/[`ValueWire`] codecs. Nothing in this module is serde.
+//! Records are immutable once published; a record is identified by the version
+//! that wrote it plus its tree coordinate.
 
 use std::ops::Neg;
 
@@ -103,8 +100,7 @@ pub struct VersionMetadata {
 /// byte-aligned zerocopy form persisted inside the record wire structs.
 pub trait ScoreWire: Score {
     /// Stored form. Must be padding-free and byte-aligned: zerocopy's `IntoBytes`
-    /// forbids padding (any padded layout cannot be written), so the wire type is
-    /// byte-oriented.
+    /// forbids padding.
     type Wire: FromBytes + IntoBytes + KnownLayout + Immutable + Unaligned;
 
     /// Encode into the wire form.
@@ -162,11 +158,9 @@ impl ScoreWire for SignedWork {
 }
 
 /// Fixed-layout storage encoding of a leaf value: `Wire` is the padding-free,
-/// byte-aligned zerocopy form persisted inside the record wire structs.
-///
-/// A raw `IntoBytes` bound on `T` is not enough: an aligned value field (say
-/// `u64`) would pad the surrounding `#[repr(C)]` layout, which zerocopy forbids,
-/// so values cross the storage boundary through a codec like scores do.
+/// byte-aligned zerocopy form persisted inside the record wire structs. A raw
+/// `IntoBytes` bound is not enough (an aligned field would pad the surrounding
+/// layout), so values cross the storage boundary through a codec like scores.
 pub trait ValueWire: Clone {
     /// Stored form. Must be padding-free and byte-aligned like [`ScoreWire::Wire`].
     type Wire: FromBytes + IntoBytes + KnownLayout + Immutable + Unaligned;

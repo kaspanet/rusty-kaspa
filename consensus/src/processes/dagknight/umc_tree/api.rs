@@ -1,10 +1,5 @@
-//! The general UMC tree storage interface: working buffer, published versions
-//! and the reader/store traits satisfied by the memory, database and facade
-//! levels. Every query names its k partition directly.
-//!
-//! Static dispatch only (no `dyn` anywhere): [`crate::processes::dagknight::umc_tree::builder::TreeBuilder`]
-//! is generic over `St: UmcTreeStore<T, S>`, so a trait bound falls out naturally
-//! while algorithm tests keep instantiating the pure-memory store.
+//! The UMC tree storage interface: the reader and store traits satisfied by
+//! the memory, database and facade levels.
 
 use std::collections::HashMap;
 
@@ -27,8 +22,7 @@ pub struct PublishedVersion<T, S> {
     pub records: HashMap<NodeCoord, NodeRecord<T, S>>,
 }
 
-/// Read-only storage contract for published UMC tree records; satisfied by the
-/// memory, database and combined (facade) levels.
+/// Read-only storage contract for published UMC tree records.
 pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     /// Version registered for `anchor`; `None` when no conflict inserted it. A
     /// registered version may have no published state yet.

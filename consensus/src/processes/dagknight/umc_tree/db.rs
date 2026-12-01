@@ -1,14 +1,9 @@
 //! RocksDB-backed store of published UMC tree records, partitioned by k via key
 //! prefixes.
 //!
-//! Values are the fixed-layout zerocopy wire structs of `records.rs`: node
-//! records and metadata encode/decode through `encode_node`/`decode_node` and
-//! friends, and decode failures carry the key coordinates. Point reads decode a
-//! missing key to `None`; newest-first queries use raw iterators with the same
-//! seek keys as the memory level. Publication commits node puts and the
-//! metadata put, keyed by the state's caller-chosen version, as one atomic
-//! `WriteBatch`, guarded by the already-published check; neither registration
-//! nor id resolution happens here.
+//! Decode failures carry the key coordinates and a missing key reads as `None`.
+//! Publication commits one version as a single atomic batch; neither
+//! registration nor id resolution happens here.
 
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -34,12 +29,8 @@ use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 /// fall back to the database.
 pub(crate) const ANCHOR_CACHE_ENTRIES: usize = 256;
 
-/// RocksDB-backed store of published UMC tree records, partitioned by k via key
-/// prefixes.
-///
-/// Generic callers need `T`/`S` to round-trip through the wire encoding; the
-/// store keeps only prefixes and the anchor map (entries, cache and id counter)
-/// besides the database handle.
+/// RocksDB-backed store of published UMC tree records, sharing the database
+/// handle and anchor map of the owning consensus stores.
 pub struct DbUmcTreeStore<T, S> {
     /// Database handle shared with the owning consensus stores.
     db: Arc<DB>,

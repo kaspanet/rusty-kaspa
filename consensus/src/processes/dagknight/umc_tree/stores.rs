@@ -3,21 +3,15 @@
 //!
 //! A concrete struct (like `SmtStores`) shared as `Arc<UmcTreeStores>`: the db
 //! level is safe for concurrent use on its own, and the two bounded caches sit
-//! behind one interior lock that a publish also holds across its DB batch, so
-//! a cache probe never lands between the batch commit and the matching
-//! write-through.
+//! behind one interior lock.
 //!
 //! # Newest-suffix invariant
 //!
-//! For every coordinate, the versions retained in the node cache are the
-//! newest suffix of that coordinate's published history, so a cache hit of
-//! [`UmcTreeStores::latest_node`] is authoritative without consulting the DB;
-//! the metadata cache satisfies the analogous per-k property for
-//! `latest_version`. Publish maintains the suffix by write-through on commit
-//! and globally version-ordered eviction, and an insert below the cache's
-//! current minimum version is refused admission, so a late publish of an old
-//! registered id simply stays DB-only. Reads never refill the caches, so
-//! after a restart every record is DB-only until republished; a miss is
+//! For every coordinate, the versions retained in each cache are the newest
+//! suffix of that coordinate's published history, so a cache hit of
+//! [`UmcTreeStores::latest_node`] or `latest_version` is authoritative without
+//! consulting the DB. A late publish of an old registered id stays DB-only,
+//! and after a restart every record is DB-only until republished; a miss is
 //! always answered by the DB's newest-first range scan.
 //!
 //! The open builder's working buffer never enters the store, so eviction

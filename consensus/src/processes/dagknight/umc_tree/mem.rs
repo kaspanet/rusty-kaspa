@@ -1,8 +1,5 @@
-//! Memory representation of the UMC tree: a bounded cache shared by the facade
-//! (as its cache level) and an exact unbounded store for tests and ephemeral use.
-//!
-//! The cache is keyed by the exact storage keys ([`NodeKey`]/[`VersionKey`]), so
-//! memory ordering equals DB ordering and the same seek constants serve both levels.
+//! Memory representation of the UMC tree: a bounded cache used by the facade
+//! as its cache level, and an exact unbounded store for tests and ephemeral use.
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -90,8 +87,7 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
     }
 
     /// First entry at or after `seek` whose key matches `prefix_len` bytes of
-    /// `seek`; `None` when no such entry exists. This is the newest-first range
-    /// probe both levels use for `latest_*` queries.
+    /// `seek`; `None` when no such entry exists.
     pub(crate) fn latest_matching(&self, seek: &K, prefix_len: usize) -> Option<(&K, &V)> {
         self.entries.range(seek..).next().filter(|(k, _)| k.as_ref().get(..prefix_len) == seek.as_ref().get(..prefix_len))
     }
@@ -121,9 +117,7 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
 /// ephemeral use. `begin` panics on an unknown anchor version (the builder
 /// expects anchor metadata to exist), while the trait methods return
 /// `Option`/`StoreResult`. Registration and the id counter share one id
-/// space per store instance, independent of the DB level's namespaces. The
-/// maps sit behind `RefCell` so publication works through a shared
-/// reference, mirroring the facade's interior lock.
+/// space per store instance, independent of the DB level's namespaces.
 pub struct MemoryUmcTreeStore<T, S> {
     /// Version-id allocator image; ids are handed out monotonically and never
     /// reused: registrations, allocations and transient reservations all draw
