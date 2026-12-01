@@ -138,6 +138,45 @@ where
         Ok(id)
     }
 
+    /// Delete every entry whose key starts with `key_prefix`, and the id marker
+    /// of each version it held, from `writer`; returns the removed raw entry
+    /// keys (namespace byte stripped) and their versions. Nothing becomes
+    /// visible until the caller's batch commits; the entry cache is not
+    /// touched here.
+    pub fn prune_prefix_into(&self, writer: &mut impl DbWriter, key_prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, u64)>> {
+        let mut seek = Vec::with_capacity(1 + key_prefix.len());
+        seek.push(self.namespaces.entries);
+        seek.extend_from_slice(key_prefix);
+        let mut pruned = Vec::new();
+        let mut iter = self.db.raw_iterator();
+        iter.seek(&seek);
+        while iter.valid() {
+            let Some(key_bytes) = iter.key() else { break };
+            if !key_bytes.starts_with(&seek) {
+                break;
+            }
+            let Some(value_bytes) = iter.value() else { break };
+            let value: [u8; 8] = value_bytes
+                .try_into()
+                .map_err(|_| StoreError::DataInconsistency("version map entry must be 8 big-endian bytes".to_string()))?;
+            let version = u64::from_be_bytes(value);
+            writer.delete(key_bytes).map_err(StoreError::DbError)?;
+            writer.delete(self.marker_key(version)).map_err(StoreError::DbError)?;
+            pruned.push((key_bytes[1..].to_vec(), version));
+            iter.next();
+        }
+        iter.status().map_err(StoreError::DbError)?;
+        drop(iter);
+        Ok(pruned)
+    }
+
+    /// Drop every cached entry. Call it only after the batch that deleted the
+    /// entries committed: a cache cleared before the commit can be refilled
+    /// with rows the database still serves.
+    pub fn clear_entry_cache(&self) {
+        self.cache.remove_all();
+    }
+
     /// Reserve the next id: install the image from the durable markers on
     /// first use (the largest marked id plus one; an empty namespace counts
     /// from zero) and hand ids out one at a time from the shared in-memory
@@ -155,7 +194,12 @@ where
 
     /// Put the id marker `counter | version` with an empty value into `writer`.
     fn put_marker(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
-        writer.put(DbKey::new(&[self.namespaces.counter], version.to_be_bytes()), [0u8; 0]).map_err(StoreError::DbError)
+        writer.put(self.marker_key(version), [0u8; 0]).map_err(StoreError::DbError)
+    }
+
+    /// Key of the id marker `counter | version (u64 BE)`.
+    fn marker_key(&self, version: u64) -> DbKey {
+        DbKey::new(&[self.namespaces.counter], version.to_be_bytes())
     }
 
     /// Largest id marked in the counter namespace: a backward seek from the
@@ -381,5 +425,119 @@ mod tests {
         assert!(db.get(marker(namespaces, 0)).unwrap().is_some(), "the allocated id is marked");
         assert_eq!(map.get(&key(1)).unwrap(), None, "no entry was written");
         assert_eq!(map.register(&key(1)).unwrap(), 1, "the next registration continues past the allocation");
+    }
+
+    /// Raw entry key `entries | key` of a registration.
+    fn entry(namespaces: VersionNamespaces, key: &Key) -> Vec<u8> {
+        let mut raw = vec![namespaces.entries];
+        raw.extend_from_slice(key);
+        raw
+    }
+
+    /// Eight-byte key `hi << 56 | lo`: keys of different `hi` differ in their
+    /// first byte, so a one-byte prefix selects a whole `hi` family.
+    fn prefixed(hi: u8, lo: u8) -> Key {
+        ((u64::from(hi) << 56) | u64::from(lo)).to_be_bytes()
+    }
+
+    /// A committed prune deletes the matching entries and their id markers and
+    /// returns exactly those registrations, while every entry and marker
+    /// outside the prefix survives.
+    #[test]
+    fn prune_prefix_into_deletes_entries_and_markers() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let namespaces = namespaces();
+        let map = VersionMap::new(db.clone(), namespaces, 4);
+        assert_eq!(map.register(&prefixed(0x01, 0x01)).unwrap(), 0);
+        assert_eq!(map.register(&prefixed(0x01, 0x02)).unwrap(), 1);
+        assert_eq!(map.register(&prefixed(0x02, 0x01)).unwrap(), 2);
+        assert_eq!(map.register(&prefixed(0x02, 0x02)).unwrap(), 3);
+
+        let mut batch = WriteBatch::default();
+        let pruned = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
+        db.write(batch).unwrap();
+
+        assert_eq!(
+            pruned,
+            vec![(prefixed(0x01, 0x01).to_vec(), 0), (prefixed(0x01, 0x02).to_vec(), 1)],
+            "the prune returns exactly the matching registrations"
+        );
+        for pruned_key in [&prefixed(0x01, 0x01), &prefixed(0x01, 0x02)] {
+            assert_eq!(db.get(entry(namespaces, pruned_key)).unwrap(), None, "a pruned entry is gone");
+        }
+        for id in [0u64, 1] {
+            assert_eq!(db.get(marker(namespaces, id)).unwrap(), None, "a pruned id marker is gone");
+        }
+        for survivor in [&prefixed(0x02, 0x01), &prefixed(0x02, 0x02)] {
+            assert!(db.get(entry(namespaces, survivor)).unwrap().is_some(), "an entry outside the prefix survives");
+        }
+        for id in [2u64, 3] {
+            assert!(db.get(marker(namespaces, id)).unwrap().is_some(), "a marker outside the prefix survives");
+        }
+    }
+
+    /// A prefix no key starts with prunes nothing: the returned vec is empty
+    /// and every entry and marker is still present after the commit.
+    #[test]
+    fn prune_prefix_into_empty_prefix_returns_nothing() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let namespaces = namespaces();
+        let map = VersionMap::new(db.clone(), namespaces, 4);
+        assert_eq!(map.register(&prefixed(0x01, 0x01)).unwrap(), 0);
+        assert_eq!(map.register(&prefixed(0x02, 0x01)).unwrap(), 1);
+
+        let mut batch = WriteBatch::default();
+        let pruned = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x07]).unwrap();
+        db.write(batch).unwrap();
+
+        assert!(pruned.is_empty(), "a prefix no key starts with removes nothing");
+        for survivor in [&prefixed(0x01, 0x01), &prefixed(0x02, 0x01)] {
+            assert!(db.get(entry(namespaces, survivor)).unwrap().is_some(), "every entry survives");
+        }
+        for id in [0u64, 1] {
+            assert!(db.get(marker(namespaces, id)).unwrap().is_some(), "every marker survives");
+        }
+    }
+
+    /// A committed prune survives a restart: a fresh map resolves a survivor,
+    /// answers `None` for the pruned key, and resumes one past the largest
+    /// surviving marker.
+    #[test]
+    fn prune_prefix_into_survives_restart() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let namespaces = namespaces();
+        {
+            let map = VersionMap::new(db.clone(), namespaces, 4);
+            assert_eq!(map.register(&prefixed(0x01, 0x01)).unwrap(), 0);
+            assert_eq!(map.register(&prefixed(0x02, 0x01)).unwrap(), 1);
+            assert_eq!(map.register(&prefixed(0x02, 0x02)).unwrap(), 2);
+            let mut batch = WriteBatch::default();
+            map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
+            db.write(batch).unwrap();
+        }
+
+        let reopened = VersionMap::new(db, namespaces, 4);
+        assert_eq!(reopened.get(&prefixed(0x01, 0x01)).unwrap(), None, "a pruned key resolves to nothing");
+        assert_eq!(reopened.get(&prefixed(0x02, 0x01)).unwrap(), Some(1), "a survivor still resolves");
+        assert_eq!(reopened.register(&prefixed(0x03, 0x01)).unwrap(), 3, "the next id is one past the largest surviving marker");
+    }
+
+    /// A cleared cache holds nothing and a later read is still answered from
+    /// the database.
+    #[test]
+    fn clear_entry_cache_drops_cached_entries() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let namespaces = namespaces();
+        let map = VersionMap::new(db.clone(), namespaces, 4);
+        let keys = [key(0x11), key(0x21)];
+        for k in &keys {
+            map.register(k).unwrap();
+            assert!(map.is_cached(k), "a registration fills the cache");
+        }
+
+        map.clear_entry_cache();
+        assert!(keys.iter().all(|k| !map.is_cached(k)), "a cleared cache holds nothing");
+        assert!(map.get(&keys[0]).unwrap().is_some(), "a read after the clear is answered by the database");
+        assert!(map.is_cached(&keys[0]), "the answering read refills the cache");
     }
 }
