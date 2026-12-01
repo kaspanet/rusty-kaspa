@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     ops::Deref,
     sync::{Arc, OnceLock},
 };
@@ -105,7 +104,6 @@ pub struct ConflictZoneManager<
 > {
     k: KType,
     root: Hash,
-    free_search: bool,
     coloring_store: Arc<C>,
     headers_store: Arc<O>,
     relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
@@ -127,63 +125,7 @@ impl<
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
     ) -> Self {
-        Self { k, root, free_search: false, coloring_store, headers_store, reachability_service, relations_store }
-    }
-
-    pub fn with_free_search(
-        k: KType,
-        root: Hash,
-        coloring_store: Arc<C>,
-        headers_store: Arc<O>,
-        relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
-        reachability_service: MTReachabilityService<R>,
-        free_search: bool,
-    ) -> Self {
-        Self { k, root, free_search, coloring_store, headers_store, reachability_service, relations_store }
-    }
-
-    pub fn has(&self, pov_hash: Hash) -> bool {
-        let key = self.get_key(pov_hash);
-
-        self.coloring_store.has(key).unwrap()
-    }
-
-    pub fn insert(&self, pov_hash: Hash, coloring: Arc<ColoringData>) -> Result<(), StoreError> {
-        let key = self.get_key(pov_hash);
-
-        self.coloring_store.insert(key, coloring)
-    }
-
-    fn coloring_kind(&self) -> ColoringKind {
-        if self.free_search { ColoringKind::Free } else { ColoringKind::Committed }
-    }
-
-    fn get_key(&self, pov_hash: Hash) -> ConflictZoneColoringKey {
-        self.key(pov_hash, self.coloring_kind())
-    }
-
-    pub fn get_blue_score(&self, pov_hash: Hash) -> Result<u64, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.coloring_store.get_data(key)?.blue_score)
-    }
-
-    pub fn get_blue_work(&self, pov_hash: Hash) -> Result<BlueWorkType, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.coloring_store.get_data(key)?.blue_work)
-    }
-
-    pub fn get_selected_parent(&self, pov_hash: Hash) -> Result<Hash, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.coloring_store.get_data(key)?.coloring_progenitor)
-    }
-
-    pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.coloring_store.get_data(key)?.blues_anticone_sizes.clone())
+        Self { k, root, coloring_store, headers_store, reachability_service, relations_store }
     }
 
     fn has_coloring(&self, block: Hash, kind: ColoringKind) -> bool {
@@ -200,6 +142,22 @@ impl<
 
     pub fn get_data(&self, block: Hash, kind: ColoringKind) -> Result<Arc<ColoringData>, StoreError> {
         self.coloring_store.get_data(self.key(block, kind))
+    }
+
+    pub fn get_blue_score(&self, block: Hash, kind: ColoringKind) -> Result<u64, StoreError> {
+        Ok(self.get_data(block, kind)?.blue_score)
+    }
+
+    pub fn get_blue_work(&self, block: Hash, kind: ColoringKind) -> Result<BlueWorkType, StoreError> {
+        Ok(self.get_data(block, kind)?.blue_work)
+    }
+
+    pub fn get_progenitor(&self, block: Hash, kind: ColoringKind) -> Result<Hash, StoreError> {
+        Ok(self.get_data(block, kind)?.coloring_progenitor)
+    }
+
+    pub fn get_blues_anticone_sizes(&self, block: Hash, kind: ColoringKind) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
+        Ok(self.get_data(block, kind)?.blues_anticone_sizes.clone())
     }
 
     fn has_both_colorings(&self, block: Hash) -> bool {
@@ -392,16 +350,10 @@ impl<
         unordered_mergeset_without_selected_parent(&self.relations_store, &self.reachability_service, selected_parent, parents)
     }
 
-    pub fn is_free_search(&self) -> bool {
-        self.free_search
-    }
-
     pub fn find_selected_parent(&self, parents: impl IntoIterator<Item = Hash>, kind: ColoringKind) -> Hash {
         let selected_parent = parents
             .into_iter()
-            .filter_map(|parent| {
-                self.get_data(parent, kind).ok().map(|coloring| SortableBlock { hash: parent, blue_work: coloring.blue_work })
-            })
+            .filter_map(|parent| self.get_blue_work(parent, kind).ok().map(|blue_work| SortableBlock { hash: parent, blue_work }))
             .max()
             .unwrap()
             .hash;
@@ -436,38 +388,6 @@ impl<
         }
     }
 
-    pub fn find_last_known_tips(&self, tips: &[Hash]) -> (Vec<Hash>, BlockHashSet) {
-        let mut visited = BlockHashSet::new();
-        let mut queue: VecDeque<Hash> = VecDeque::from_iter(tips.iter().copied());
-
-        let mut roots = vec![];
-
-        while let Some(curr) = queue.pop_front() {
-            if !visited.insert(curr) {
-                continue;
-            }
-
-            if !self.free_search && !self.reachability_service.is_chain_ancestor_of(self.root, curr) {
-                continue;
-            }
-
-            if self.has(curr) {
-                roots.push(curr);
-            } else {
-                for parent in self.relations_store.get_parents(curr).unwrap().iter() {
-                    queue.push_back(*parent);
-                }
-            }
-        }
-
-        (roots, visited)
-    }
-
-    // Calculates the rank of the subgroup over the region: <root, tips>
-    // root = conflict genesis
-    // subgroup = the current subgroup
-    // tips = all tips in this conflict. part of which is the subgroup
-    //
     /// Fills both colorings for blocks in the DAG past of the tips and in the
     /// future of this conflict genesis. Both parent colorings are available before
     /// a child is colored, and each copy can be stored independently.
@@ -534,10 +454,10 @@ impl<
         });
         let committed_parent = agreeing_parents
             .map(|parent| {
-                let coloring = self.get_data(parent, ColoringKind::Committed).unwrap_or_else(|err| {
+                let blue_work = self.get_blue_work(parent, ColoringKind::Committed).unwrap_or_else(|err| {
                     panic!("Failed to read committed coloring for agreeing parent {parent} of block {block}: {err}");
                 });
-                SortableBlock::new(parent, coloring.blue_work)
+                SortableBlock::new(parent, blue_work)
             })
             .max()
             .unwrap_or_else(|| panic!("Expected at least one agreeing parent for block {block}"))
@@ -628,158 +548,6 @@ mod tests {
         assert!(!map.contains_key(&key), "Lock should be cleaned up after all external references are dropped");
     }
 
-    /// Test that `find_last_known_tips` correctly uses chain ancestry (committed)
-    /// vs DAG ancestry (free_search) when traversing back from tips.
-    ///
-    /// DAG structure:
-    ///
-    ///         A <= B <= D <= F
-    ///          \           /
-    ///            \       /
-    ///        Z <- C <= E <= W
-    ///         \    \      /
-    ///           \   \   /
-    ///            Y <= X
-    ///
-    /// Selected parents:
-    /// - A: ORIGIN, B: A, D: B, Z: ORIGIN
-    /// - C: A (agrees with A), E: C
-    /// - Y: Z, X: Y (X's chain is X→Y→Z→ORIGIN, NOT through A)
-    /// - F: D, W: E
-    ///
-    /// Parents:
-    /// - A:[ORIGIN], B:[A], D:[B], F:[D,E]
-    /// - Z:[ORIGIN], C:[A,Z], E:[C], W:[X,E]
-    /// - Y:[Z], X:[Y,C]
-    ///
-    /// Chain ancestry from A: A→B→D, A→C→E
-    /// X is NOT a chain descendant of A
-    ///
-    /// Records filled for: A, B, C, D, E, Y, Z, X
-    /// F and W are tips (no records)
-    ///
-    /// TEST with tips = [F, W]:
-    /// - free_search=false: find_last_known_tips returns [D, E]
-    ///   (F→D,E; W→X,E but X is skipped: not a chain descendant of root A,
-    ///   so the walk never descends through it)
-    /// - free_search=true: find_last_known_tips returns [D, E, X]
-    ///   (no chain filter: X has data and is a DAG ancestor of W)
-    #[test]
-    fn test_find_last_known_tips_uses_correct_ancestry_type() {
-        let hash_a: Hash = 1_u64.into(); // root
-        let hash_b: Hash = 2_u64.into();
-        let hash_d: Hash = 3_u64.into();
-        let hash_z: Hash = 4_u64.into();
-        let hash_c: Hash = 5_u64.into();
-        let hash_e: Hash = 6_u64.into();
-        let hash_y: Hash = 7_u64.into();
-        let hash_x: Hash = 8_u64.into();
-        let hash_f: Hash = 9_u64.into();
-        let hash_w: Hash = 10_u64.into();
-
-        let dk_map = RefCell::new(HashMap::new());
-        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map.clone()));
-        let headers_store = Arc::new(MemoryHeaderStore::new());
-        let mut reachability = MemoryReachabilityStore::new();
-        let mut relations = MemoryRelationsStore::new();
-
-        // Build DAG
-        {
-            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
-            builder.init();
-            builder.add_block(DagBlock::new(hash_a, vec![ORIGIN]));
-            builder.add_block(DagBlock::new(hash_z, vec![ORIGIN]));
-            builder.add_block_with_selected_parent(DagBlock::new(hash_b, vec![hash_a]), hash_a);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_c, vec![hash_a, hash_z]), hash_a);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_d, vec![hash_b]), hash_b);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_e, vec![hash_c]), hash_c);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_y, vec![hash_z]), hash_z);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_x, vec![hash_y, hash_c]), hash_y);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_f, vec![hash_d, hash_e]), hash_d); // Tip
-            builder.add_block_with_selected_parent(DagBlock::new(hash_w, vec![hash_x, hash_e]), hash_e); // Tip
-
-            // Insert headers with valid bits
-            for (hash, parents) in [
-                (hash_a, vec![]),
-                (hash_b, vec![hash_a]),
-                (hash_d, vec![hash_b]),
-                (hash_z, vec![]),
-                (hash_c, vec![hash_a, hash_z]),
-                (hash_e, vec![hash_c]),
-                (hash_y, vec![hash_z]),
-                (hash_x, vec![hash_y, hash_c]),
-                (hash_f, vec![hash_d, hash_e]),
-                (hash_w, vec![hash_x, hash_e]),
-            ] {
-                let mut header = Header::from_precomputed_hash(hash, parents);
-                header.bits = 0x207fffff;
-                headers_store.insert(Arc::new(header));
-            }
-        }
-
-        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), hash_a);
-
-        // Create both managers sharing the same stores
-        let manager_committed = ConflictZoneManager::new(
-            0,
-            hash_a,
-            coloring_store.clone(),
-            headers_store.clone(),
-            relations_service.clone(),
-            reachability_service.clone(),
-        );
-
-        let manager_free = ConflictZoneManager::with_free_search(
-            0,
-            hash_a,
-            coloring_store.clone(),
-            headers_store.clone(),
-            relations_service,
-            reachability_service,
-            true,
-        );
-
-        // Initialize root and fill records for all blocks except tips F and W
-        manager_committed.init_root();
-        manager_free.init_root();
-
-        // Fill records for non-tip blocks
-        for (hash, selected_parent) in [
-            (hash_b, hash_a),
-            (hash_d, hash_b),
-            (hash_z, ORIGIN),
-            (hash_c, hash_a),
-            (hash_e, hash_c),
-            (hash_y, hash_z),
-            (hash_x, hash_y),
-        ] {
-            for manager in [&manager_committed, &manager_free] {
-                let cd = ColoringData::new_with_coloring_progenitor(selected_parent, manager.coloring_kind(), 0);
-                manager.insert(hash, Arc::new(cd)).unwrap();
-            }
-        }
-
-        // Tips are F and W (no records yet)
-        let tips = vec![hash_f, hash_w];
-
-        // CG-scoped committed LKT: walk from all tips, skipping blocks that are
-        // not chain descendants of root A. X is reached from W but skipped (its
-        // chain goes through Z, not A), so the walk never descends through it.
-        let (roots_committed, _) = manager_committed.find_last_known_tips(&tips);
-        assert_eq!(roots_committed.len(), 2, "Committed LKT should find D and E only");
-        assert!(roots_committed.contains(&hash_d));
-        assert!(roots_committed.contains(&hash_e));
-        assert!(!roots_committed.contains(&hash_x));
-
-        // Free search LKT: no chain filter, so X (has data, DAG ancestor of W) is a root too.
-        let (roots_free, _) = manager_free.find_last_known_tips(&tips);
-        assert_eq!(roots_free.len(), 3, "Free search should find D, E, X");
-        assert!(roots_free.contains(&hash_d));
-        assert!(roots_free.contains(&hash_e));
-        assert!(roots_free.contains(&hash_x));
-    }
-
     /// Test demonstrating the key difference between free_search and committed search.
     ///
     /// DAG structure:
@@ -859,8 +627,8 @@ mod tests {
         let tips = [hash_x, hash_d];
         manager.fill_zone_data(&tips);
 
-        let committed_sp = manager.get_data(hash_x, ColoringKind::Committed).unwrap().coloring_progenitor;
-        let free_sp = manager.get_data(hash_x, ColoringKind::Free).unwrap().coloring_progenitor;
+        let committed_sp = manager.get_progenitor(hash_x, ColoringKind::Committed).unwrap();
+        let free_sp = manager.get_progenitor(hash_x, ColoringKind::Free).unwrap();
 
         assert_eq!(committed_sp, hash_y, "In committed search, X's selected parent must be Y (the only agreeing parent)");
 
@@ -875,7 +643,7 @@ mod tests {
     type JsonTestBlock<SP = Hash> = (Hash, Vec<Hash>, Uint192, u32, u64, u64, SP);
 
     #[test]
-    fn test_czm_lkt_correctness() {
+    fn test_zone_fill_on_captured_conflict() {
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
         let headers_store = Arc::new(MemoryHeaderStore::new());
@@ -945,13 +713,15 @@ mod tests {
         let czm =
             ConflictZoneManager::new(1, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
 
-        println!("lkt before fill: {:?}", czm.find_last_known_tips(&tips).0);
+        println!("missing colorings before fill: {:?}", czm.blocks_missing_colorings(&tips));
         czm.fill_zone_data(&tips);
-        println!("lkt after fill: {:?}", czm.find_last_known_tips(&tips).0);
+        let missing = czm.blocks_missing_colorings(&tips);
+        println!("missing colorings after fill: {missing:?}");
+        assert!(missing.is_empty());
     }
 
     #[test]
-    fn test_czm_lkt_correctness_2() {
+    fn test_incremental_zone_fill_on_captured_k5_conflict() {
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
         let headers_store = Arc::new(MemoryHeaderStore::new());
@@ -1047,28 +817,22 @@ mod tests {
         let czm =
             ConflictZoneManager::new(5, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
 
-        // The captured last-known tips; their LCA is the conflict genesis
-        let lkt_tips: Vec<Hash> = [
-            "7060636f8d0df73776bcb313bf1d82eaacb3e73019f992b160a8c399f8fc0668",
-            "8e742298cd2c0b52fe3d15500ed22bb751fdbfbc3877004f63f5bb88b44d2f53",
-            "ecff100eb4017c319a57536cdec0297cc4fcf0b62629cd704506eec7cdfbaf4f",
-            "11b3b68baddf89943c302fed1d1a9cb6ab0a2ae6d977f68a67f74aee62caca34",
-            "91015a3c99995f8eb65622833aba4ca8842604c28b5b5b1e714c03266f965020",
-            "e834b5f79d3f9e626fb1c3dd773a7f2cf5a25268b5dfde61b6effcd9913e41f5",
-            "320c2bd043a480994503b9d35abb85654e788a261d2f2c37dbb0184910f301fe",
-            "57a75061912b083b0950b91fd517edd331b39148796254cfdfa1d76bcc6c5094",
-        ]
-        .iter()
-        .map(|s| Hash::from_str(s).unwrap())
-        .collect();
+        let first_tip = tips[0];
+        czm.fill_zone_data(&[first_tip]);
+        assert!(czm.has_both_colorings(first_tip));
+        assert!(tips[1..].iter().any(|&tip| !czm.has_both_colorings(tip)), "first fill must leave work for the second fill");
 
-        let (lkt, zone) = lkt_snapshot(&czm, &lkt_tips, &tips);
-        println!("lkt base: lkt={:?} zone={:?}", lkt, zone);
-
-        // A single CG-scoped fill over all zone tips
+        println!("missing colorings before fill: {:?}", czm.blocks_missing_colorings(&tips));
         czm.fill_zone_data(&tips);
-        let (lkt, zone) = lkt_snapshot(&czm, &lkt_tips, &tips);
-        println!("lkt after all-tips fill: lkt={:?} zone={:?}", lkt, zone);
+        println!("missing colorings after fill: {:?}", czm.blocks_missing_colorings(&tips));
+
+        let reachability = &czm.reachability_service;
+        for block in added.into_iter().filter(|&block| {
+            reachability.is_dag_ancestor_of(conflict_genesis, block)
+                && tips.iter().any(|&tip| reachability.is_dag_ancestor_of(block, tip))
+        }) {
+            assert!(czm.has_both_colorings(block), "missing coloring for zone block {block}");
+        }
     }
 
     /// Inserts headers with the standard test bits for a list of (hash, parents) blocks.
@@ -1124,24 +888,11 @@ mod tests {
         czm.fill_zone_data(&[b1, a2]);
 
         for block in [r, b, b1, a, a1, a2] {
-            assert!(czm.has(block), "block {block:?} must be colored by the whole-zone fill");
+            assert!(czm.has_both_colorings(block), "block {block:?} must be colored by the whole-zone fill");
         }
         // SP selection is per-block NCA: the cross-referencing a1 still picks a (not b1).
-        assert_eq!(czm.get_selected_parent(b1).unwrap(), b);
-        assert_eq!(czm.get_selected_parent(a1).unwrap(), a);
-        assert_eq!(czm.get_selected_parent(a2).unwrap(), a1);
-    }
-
-    fn lkt_snapshot<
-        C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
-        O: HeaderStoreReader,
-        D: RelationsStoreReader,
-        R: ReachabilityStoreReader + Clone,
-    >(
-        czm: &ConflictZoneManager<C, O, D, R>,
-        lkt_tips: &[Hash],
-        zone_tips: &[Hash],
-    ) -> (Vec<Hash>, Vec<Hash>) {
-        (czm.find_last_known_tips(lkt_tips).0, czm.find_last_known_tips(zone_tips).0)
+        assert_eq!(czm.get_progenitor(b1, ColoringKind::Committed).unwrap(), b);
+        assert_eq!(czm.get_progenitor(a1, ColoringKind::Committed).unwrap(), a);
+        assert_eq!(czm.get_progenitor(a2, ColoringKind::Committed).unwrap(), a1);
     }
 }
