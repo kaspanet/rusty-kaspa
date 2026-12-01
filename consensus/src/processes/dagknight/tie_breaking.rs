@@ -87,9 +87,7 @@ impl<
 
     /// Computes the free-search k-colouring reference cluster.
     ///
-    /// This is equivalent to `select_parent_from_k_colouring` but uses
-    /// `ConflictZoneManager::with_free_search` with `free_search = true`,
-    /// allowing unrestricted maximization of the k-cluster across all parents.
+    /// The virtual block considers the free coloring of every parent.
     ///
     /// Returns the blue set and chain backbone.
     pub fn compute_reference_cluster(&self, conflict_genesis: Hash, all_tips: &[Hash], k: KType) -> ReferenceCluster {
@@ -97,14 +95,13 @@ impl<
         let relations_store = self.relations_store.read();
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), conflict_genesis);
 
-        let conflict_zone_manager = ConflictZoneManager::with_free_search(
+        let conflict_zone_manager = ConflictZoneManager::new(
             k,
             conflict_genesis,
             self.coloring_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
-            true, // free_search = true
         );
 
         conflict_zone_manager.fill_zone_data(all_tips);
@@ -154,15 +151,13 @@ impl<
         let relations_store = self.relations_store.read();
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), conflict_genesis);
 
-        // Committed (non-free-search) manager
-        let conflict_zone_manager = ConflictZoneManager::with_free_search(
+        let conflict_zone_manager = ConflictZoneManager::new(
             k_prime,
             conflict_genesis,
             self.coloring_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
-            false, // free_search = false (committed)
         );
 
         // A single CG-scoped fill over all tips colors the whole zone
