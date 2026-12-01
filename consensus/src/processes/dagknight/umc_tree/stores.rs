@@ -88,7 +88,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// whose state never published (the crash-hole shape).
     #[cfg(test)]
     pub fn erase_published_state(&self, k: KType, version: u64) -> StoreResult<()> {
-        self.caches.lock().versions.evict_below_version(version.saturating_add(1));
+        self.caches.lock().versions.remove_versions(|v| v == version);
         self.db.erase_state_metadata(k, version)
     }
 }
@@ -386,8 +386,8 @@ mod tests {
         // Clear both caches entirely: every answer must come from the DB alone.
         {
             let mut caches = stores.caches.lock();
-            caches.nodes.evict_below_version(u64::MAX);
-            caches.versions.evict_below_version(u64::MAX);
+            caches.nodes.remove_versions(|_| true);
+            caches.versions.remove_versions(|_| true);
             assert_eq!((caches.nodes.len(), caches.versions.len()), (0, 0));
         }
         assert_eq!(stores.scores(0, v0).unwrap(), v0_scores);
@@ -477,8 +477,8 @@ mod tests {
         // Evict everything the builder is about to lazily load, metadata included.
         {
             let mut caches = stores.caches.lock();
-            caches.nodes.evict_below_version(u64::MAX);
-            caches.versions.evict_below_version(u64::MAX);
+            caches.nodes.remove_versions(|_| true);
+            caches.versions.remove_versions(|_| true);
             assert_eq!((caches.nodes.len(), caches.versions.len()), (0, 0));
         }
         let v1 = build_v1(&stores, 0, Some(v0));

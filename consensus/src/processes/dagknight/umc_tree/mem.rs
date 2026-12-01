@@ -92,18 +92,16 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
         self.entries.range(seek..).next().filter(|(k, _)| k.as_ref().get(..prefix_len) == seek.as_ref().get(..prefix_len))
     }
 
-    /// Drop all entries with version < floor; returns the count evicted.
-    // TODO(dk): DB-level reclamation (GC) will drive this hook once a retention policy lands
+    /// Drop all entries whose version satisfies `is_dead`; returns the count
+    /// removed. Both indexes stay in agreement.
+    // TODO(dk): reclamation's version drop calls this once it lands
     #[allow(dead_code)]
-    pub(crate) fn evict_below_version(&mut self, floor: u64) -> usize {
-        let mut count = 0;
-        while let Some((&(version, key), ())) = self.evict_order.first_key_value() {
-            if version >= floor {
-                break;
-            }
-            self.evict_order.remove(&(version, key));
+    pub(crate) fn remove_versions(&mut self, is_dead: impl Fn(u64) -> bool) -> usize {
+        let dead: Vec<K> = self.entries.keys().filter(|k| is_dead(k.version())).copied().collect();
+        let count = dead.len();
+        for key in dead {
+            self.evict_order.remove(&(key.version(), key));
             self.entries.remove(&key);
-            count += 1;
         }
         count
     }
@@ -325,19 +323,34 @@ mod tests {
         assert_eq!(coordinate_versions(&cache, prefix, 0, 0, 0), vec![7, 5]);
     }
 
-    /// evict_below_version removes exactly the entries strictly below the floor
-    /// and reports their count.
+    /// `remove_versions` drops exactly the entries whose version satisfies the
+    /// predicate and reports their count; a fully dead cache answers no probes.
     #[test]
-    fn evict_below_version_returns_count() {
+    fn remove_versions_removes_exactly_the_dead() {
         let prefix: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
         let mut cache = BoundedCache::<NodeKey, u64>::new(100);
         for version in 1..=5u64 {
             cache.insert(NodeKey::new(prefix, version as u16, 0, version, version), version);
         }
-        assert_eq!(cache.evict_below_version(3), 2);
+        assert_eq!(cache.remove_versions(|v| v < 3), 2);
         assert_eq!(cache.len(), 3);
-        assert_eq!(cache.evict_below_version(u64::MAX), 3);
+        for version in 1..=2u64 {
+            assert_eq!(
+                cache.get(&NodeKey::new(prefix, version as u16, 0, version, version)),
+                None,
+                "dead version {version} must be gone"
+            );
+        }
+        for version in 3..=5u64 {
+            assert!(
+                cache.get(&NodeKey::new(prefix, version as u16, 0, version, version)).is_some(),
+                "live version {version} must remain"
+            );
+        }
+        assert_eq!(cache.remove_versions(|_| true), 3);
         assert_eq!(cache.len(), 0);
+        let seek = NodeKey::seek_latest(prefix, 3, 0, 3);
+        assert!(cache.latest_matching(&seek, NodeKey::COORDINATE_PREFIX_LEN).is_none(), "an empty cache answers no latest probes");
     }
 
     /// A capacity-1 cache repeatedly fed newer versions of one coordinate
