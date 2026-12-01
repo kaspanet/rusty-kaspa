@@ -104,7 +104,10 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
     /// to delete. Records are deleted outright, not reference-counted: a record
     /// shared with a surviving state leaves with the pruned version, so prune
     /// only versions no surviving state extends. Nothing becomes visible until
-    /// the caller's batch commits, and no cache is touched here.
+    /// the caller's batch commits, and no cache is touched here. Production
+    /// lineage stays within one conflict root: a state's records reference only
+    /// versions registered under their own root, so a whole-root prune never
+    /// deletes a record a surviving state extends.
     pub(crate) fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<usize> {
         let mut deleted = 0usize;
         for reg in pruned {
