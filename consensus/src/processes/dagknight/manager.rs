@@ -71,30 +71,13 @@ impl Deref for ChainBlockData<'_> {
 }
 
 /// Granular lock key for k-colouring operations.
-/// Uniquely identifies a zone's processing context by its conflict genesis,
-/// k-value, and search type.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct KColouringLockKey {
+/// Uniquely identifies a zone's processing context by its conflict genesis and k-value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct KColouringLockKey {
     conflict_genesis: Hash,
     k: KType,
-    free_search: bool,
 }
 
-impl KColouringLockKey {
-    pub fn new(conflict_genesis: Hash, k: KType, free_search: bool) -> Self {
-        Self { conflict_genesis, k, free_search }
-    }
-
-    pub fn conflict_genesis(&self) -> Hash {
-        self.conflict_genesis
-    }
-
-    pub fn is_free_search(&self) -> bool {
-        self.free_search
-    }
-}
-
-// Global lock map for granular k-colouring synchronization.
 static K_COLOURING_LOCKS: OnceLock<DashMap<KColouringLockKey, Arc<RwLock<()>>>> = OnceLock::new();
 
 fn get_k_colouring_locks() -> &'static DashMap<KColouringLockKey, Arc<RwLock<()>>> {
@@ -480,10 +463,10 @@ impl<
         // Acquire lock for this zone fill
         let locks = get_k_colouring_locks();
         let lock_arc = locks
-            .entry(KColouringLockKey::new(self.root, self.k, self.free_search))
+            .entry(KColouringLockKey { conflict_genesis: self.root, k: self.k })
             .or_insert_with(|| Arc::new(RwLock::new(())))
             .clone();
-        let _guard = lock_arc.write();
+        let guard = lock_arc.write();
 
         self.init_root();
 
@@ -530,7 +513,9 @@ impl<
                 self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
             });
 
-        // Opportunistically cleanup unused locks after zone fill
+        drop(guard);
+        drop(lock_arc);
+        // TODO: Revisit how zone fills release and clean up their locks.
         cleanup_k_colouring_locks();
 
         visited_subdag
@@ -615,41 +600,11 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
-    fn test_k_colouring_lock_key_new() {
-        let cg: Hash = 1_u64.into();
-        let k = 5;
-
-        let committed = KColouringLockKey::new(cg, k, false);
-        assert_eq!(committed.conflict_genesis(), cg);
-        assert!(!committed.is_free_search());
-
-        let free = KColouringLockKey::new(cg, k, true);
-        assert_eq!(free.conflict_genesis(), cg);
-        assert!(free.is_free_search());
-    }
-
-    #[test]
     fn test_k_colouring_lock_key_equality() {
-        let cg: Hash = 1_u64.into();
-        let other_cg: Hash = 2_u64.into();
-        let k1 = 5;
-        let k2 = 10;
-
-        let key1 = KColouringLockKey::new(cg, k1, false);
-        let key2 = KColouringLockKey::new(cg, k1, false);
-        assert_eq!(key1, key2);
-
-        // Different CG should yield different keys
-        let key3 = KColouringLockKey::new(other_cg, k1, false);
-        assert_ne!(key1, key3);
-
-        // Different K should yield different keys
-        let key4 = KColouringLockKey::new(cg, k2, false);
-        assert_ne!(key1, key4);
-
-        // Free search key should differ from committed key with same CG and K
-        let key5 = KColouringLockKey::new(cg, k1, true);
-        assert_ne!(key1, key5);
+        let key = KColouringLockKey { conflict_genesis: 1_u64.into(), k: 5 };
+        assert_eq!(key, KColouringLockKey { conflict_genesis: 1_u64.into(), k: 5 });
+        assert_ne!(key, KColouringLockKey { conflict_genesis: 2_u64.into(), k: 5 });
+        assert_ne!(key, KColouringLockKey { conflict_genesis: 1_u64.into(), k: 10 });
     }
 
     #[test]
@@ -662,9 +617,9 @@ mod tests {
     #[test]
     fn test_cleanup_k_colouring_locks_removes_unused() {
         let map = get_k_colouring_locks();
-        let key = KColouringLockKey::new(100_u64.into(), 5, false);
+        let key = KColouringLockKey { conflict_genesis: 100_u64.into(), k: 5 };
         let lock = Arc::new(RwLock::new(()));
-        map.insert(key.clone(), lock.clone());
+        map.insert(key, lock.clone());
 
         assert!(map.contains_key(&key), "Key should exist in map");
 
@@ -676,9 +631,9 @@ mod tests {
     #[test]
     fn test_cleanup_k_colouring_locks_keeps_used() {
         let map = get_k_colouring_locks();
-        let key = KColouringLockKey::new(200_u64.into(), 5, false);
+        let key = KColouringLockKey { conflict_genesis: 200_u64.into(), k: 5 };
         let lock = Arc::new(RwLock::new(()));
-        map.insert(key.clone(), lock.clone());
+        map.insert(key, lock.clone());
 
         // Acquire the lock to simulate active usage
         let _guard = lock.read();
