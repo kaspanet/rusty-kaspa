@@ -5,11 +5,10 @@ use crate::{
         services::{reachability::MTReachabilityService, relations::MTRelationsService, statuses::MTStatusesService},
         stores::{
             DB, block_window_cache::BlockWindowCacheStore, conflict_zone_coloring::DbConflictZoneColoringStore, daa::DbDaaStore,
-            dagknight_rank::DbRankStore,
-            depth::DbDepthStore, ghostdag::DbGhostdagStore, headers::DbHeadersStore, headers_selected_tip::DbHeadersSelectedTipStore,
-            past_pruning_points::DbPastPruningPointsStore, pruning::DbPruningStore, pruning_samples::DbPruningSamplesStore,
-            reachability::DbReachabilityStore, relations::DbRelationsStore, selected_chain::DbSelectedChainStore,
-            statuses::DbStatusesStore,
+            dagknight_rank::DbRankStore, depth::DbDepthStore, ghostdag::DbGhostdagStore, headers::DbHeadersStore,
+            headers_selected_tip::DbHeadersSelectedTipStore, past_pruning_points::DbPastPruningPointsStore, pruning::DbPruningStore,
+            pruning_samples::DbPruningSamplesStore, reachability::DbReachabilityStore, relations::DbRelationsStore,
+            selected_chain::DbSelectedChainStore, statuses::DbStatusesStore,
         },
     },
     processes::{

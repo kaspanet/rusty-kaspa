@@ -324,10 +324,8 @@ impl<
 
             let progenitor = chain_block.data.coloring_progenitor;
             let progenitor_kind = chain_block.data.progenitor_kind;
-            chain_block = ChainBlock {
-                hash: Some(progenitor),
-                data: ChainBlockData::Arc(self.get_data(progenitor, progenitor_kind).unwrap()),
-            };
+            chain_block =
+                ChainBlock { hash: Some(progenitor), data: ChainBlockData::Arc(self.get_data(progenitor, progenitor_kind).unwrap()) };
         }
     }
 
@@ -424,16 +422,11 @@ impl<
             return Vec::new();
         }
 
-        let mut missing: Vec<_> = TopologyIterator::new(
-            &[self.root],
-            &tips,
-            &*self.headers_store,
-            &self.relations_store,
-            &self.reachability_service,
-        )
-        .skip_traversal(|&block| self.has_both_colorings(block))
-        .reverse()
-        .collect();
+        let mut missing: Vec<_> =
+            TopologyIterator::new(&[self.root], &tips, &*self.headers_store, &self.relations_store, &self.reachability_service)
+                .skip_traversal(|&block| self.has_both_colorings(block))
+                .reverse()
+                .collect();
         missing.reverse();
         missing
     }
