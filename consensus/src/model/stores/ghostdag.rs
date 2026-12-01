@@ -19,6 +19,13 @@ use std::{cell::RefCell, sync::Arc};
 /// Re-export for convenience
 pub use kaspa_consensus_core::{HashKTypeMap, KType};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ColoringKind {
+    #[default]
+    Committed,
+    Free,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct GhostdagData {
     pub blue_score: u64,

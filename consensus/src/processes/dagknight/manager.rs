@@ -21,6 +21,7 @@ use crate::{
             conflict_zone_coloring::{
                 ColoringData, ConflictZoneColoringKey, ConflictZoneColoringStore, ConflictZoneColoringStoreReader,
             },
+            ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,
@@ -170,8 +171,12 @@ impl<
         self.coloring_store.insert(key, coloring)
     }
 
+    fn coloring_kind(&self) -> ColoringKind {
+        if self.free_search { ColoringKind::Free } else { ColoringKind::Committed }
+    }
+
     fn get_key(&self, pov_hash: Hash) -> ConflictZoneColoringKey {
-        ConflictZoneColoringKey::new(self.root, pov_hash, self.k, self.free_search)
+        ConflictZoneColoringKey::new(self.root, pov_hash, self.k, self.coloring_kind())
     }
 
     pub fn get_blue_score(&self, pov_hash: Hash) -> Result<u64, StoreError> {
@@ -189,7 +194,7 @@ impl<
     pub fn get_selected_parent(&self, pov_hash: Hash) -> Result<Hash, StoreError> {
         let key = self.get_key(pov_hash);
 
-        Ok(self.coloring_store.get_data(key)?.selected_parent)
+        Ok(self.coloring_store.get_data(key)?.coloring_progenitor)
     }
 
     pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
@@ -212,10 +217,11 @@ impl<
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
-            return ColoringData::new_with_selected_parent(selected_parent, 1); // k is only a capacity hint here
+            // Reserve space for the single entry in the blue anticone map.
+            return ColoringData::new_with_coloring_progenitor(selected_parent, self.coloring_kind(), 1);
         }
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = ColoringData::new_with_selected_parent(selected_parent, k);
+        let mut new_block_data = ColoringData::new_with_coloring_progenitor(selected_parent, self.coloring_kind(), k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
@@ -307,7 +313,7 @@ impl<
     /// Expects `block` to be in the blue set of `context`
     fn blue_anticone_size(&self, block: Hash, context: &ColoringData) -> KType {
         let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
-        let mut current_selected_parent = context.selected_parent;
+        let mut current_selected_parent = context.coloring_progenitor;
         loop {
             if let Some(size) = current_blues_anticone_sizes.get(&block) {
                 return *size;
@@ -354,8 +360,8 @@ impl<
             }
 
             chain_block = ChainBlock {
-                hash: Some(chain_block.data.selected_parent),
-                data: ChainBlockData::Arc(self.get_data(chain_block.data.selected_parent).unwrap()),
+                hash: Some(chain_block.data.coloring_progenitor),
+                data: ChainBlockData::Arc(self.get_data(chain_block.data.coloring_progenitor).unwrap()),
             }
         }
     }
@@ -409,6 +415,7 @@ impl<
                     0,
                     Default::default(),
                     blockhash::ORIGIN,
+                    self.coloring_kind(),
                     BlockHashes::new(Vec::new()),
                     BlockHashes::new(Vec::new()),
                     HashKTypeMap::new(BlockHashMap::new()),
@@ -801,9 +808,10 @@ mod tests {
             (hash_y, hash_z),
             (hash_x, hash_y),
         ] {
-            let cd = ColoringData::new_with_selected_parent(selected_parent, 0);
-            manager_committed.insert(hash, Arc::new(cd.clone())).unwrap();
-            manager_free.insert(hash, Arc::new(cd)).unwrap();
+            for manager in [&manager_committed, &manager_free] {
+                let cd = ColoringData::new_with_coloring_progenitor(selected_parent, manager.coloring_kind(), 0);
+                manager.insert(hash, Arc::new(cd)).unwrap();
+            }
         }
 
         // Tips are F and W (no records yet)
