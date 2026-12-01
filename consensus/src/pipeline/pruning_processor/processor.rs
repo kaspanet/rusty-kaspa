@@ -510,8 +510,8 @@ impl PruningProcessor {
                 // TODO[DK][Activation]: This PR makes no activation check here. The idea is that if the data isn't there,
                 // this is just a NOOP
                 let dk_deleted = self.coloring_store.delete_rooted_range(&mut batch, current).unwrap();
-                if dk_deleted > 0 {
-                    trace!("[PRUNE::DK] Root: {} | Count: {}", current, dk_deleted);
+                if !dk_deleted.is_empty() {
+                    trace!("[PRUNE::DK] Root: {} | Count: {}", current, dk_deleted.len());
                 }
 
                 if let Some(&affiliated_proof_level) = keep_relations.get(&current) {

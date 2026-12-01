@@ -390,6 +390,13 @@ where
         Ok(())
     }
 
+    /// Drop `keys` from the cache without touching the database. Call it only
+    /// after the batch that deleted them committed.
+    pub fn remove_cached_many(&self, keys: impl IntoIterator<Item = TKey>) {
+        let mut keys: Vec<TKey> = keys.into_iter().collect();
+        self.cache.remove_many(&mut keys.drain(..));
+    }
+
     /// Builds the DB key used for writes. For non-versioned stores this is
     /// `[store_prefix || logical_key]`; for versioned stores it is
     /// `[store_prefix || logical_key || version_suffix]`.

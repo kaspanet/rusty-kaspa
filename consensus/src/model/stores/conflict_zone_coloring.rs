@@ -172,6 +172,30 @@ impl PartialEq for ConflictZoneColoringKey {
     }
 }
 
+/// One registration removed by a rooted prune: the key it was registered
+/// under and the version id it held.
+#[derive(Clone, Debug)]
+pub struct PrunedRegistration {
+    /// The removed registration's key.
+    pub key: ConflictZoneColoringKey,
+    /// Version id the key was registered at.
+    pub version: u64,
+}
+
+/// Reconstruct the key a raw version-map entry key holds; `None` when the
+/// slice is not this key type's layout. A wrong-length slice is unreachable
+/// from the map's own writes.
+fn parse_registration_key(bytes: &[u8]) -> Option<ConflictZoneColoringKey> {
+    if bytes.len() != kaspa_hashes::HASH_SIZE * 2 + 3 {
+        return None;
+    }
+    let root = Hash::from_slice(&bytes[0..kaspa_hashes::HASH_SIZE]);
+    let k = u16::from_be_bytes([bytes[kaspa_hashes::HASH_SIZE], bytes[kaspa_hashes::HASH_SIZE + 1]]);
+    let pov = Hash::from_slice(&bytes[kaspa_hashes::HASH_SIZE + 2..2 * kaspa_hashes::HASH_SIZE + 2]);
+    let free_search = bytes[2 * kaspa_hashes::HASH_SIZE + 2] == 1;
+    Some(ConflictZoneColoringKey::new(root, pov, k, free_search))
+}
+
 pub trait ConflictZoneColoringStore {
     /// Reserve the next version id for a conflict about to be inserted. The
     /// reservation is durable once the insert carrying the id commits (its
@@ -184,7 +208,11 @@ pub trait ConflictZoneColoringStore {
     /// entry and the counter advance commit as one batch.
     fn insert(&self, key: ConflictZoneColoringKey, data: Arc<ColoringData>, version: u64) -> Result<(), StoreError>;
     fn delete(&self, key: ConflictZoneColoringKey) -> Result<(), StoreError>;
-    fn delete_rooted_range(&self, batch: &mut WriteBatch, hash: Hash) -> Result<u32, StoreError>;
+
+    /// Delete every coloring entry and version registration rooted at
+    /// `hash` into `batch` and return the removed registrations; nothing
+    /// becomes durable until the batch commits.
+    fn delete_rooted_range(&self, batch: &mut WriteBatch, hash: Hash) -> Result<Vec<PrunedRegistration>, StoreError>;
 }
 
 impl MemoryConflictZoneColoringStore {
@@ -241,7 +269,7 @@ impl ConflictZoneColoringStore for MemoryConflictZoneColoringStore {
         Ok(())
     }
 
-    fn delete_rooted_range(&self, _batch: &mut WriteBatch, _hash: Hash) -> Result<u32, StoreError> {
+    fn delete_rooted_range(&self, _batch: &mut WriteBatch, _hash: Hash) -> Result<Vec<PrunedRegistration>, StoreError> {
         unimplemented!()
     }
 }
@@ -292,6 +320,13 @@ impl DbConflictZoneColoringStore {
     pub fn delete_batch(&self, batch: &mut WriteBatch, key: ConflictZoneColoringKey) -> Result<(), StoreError> {
         self.access.delete(BatchDbWriter::new(batch), key)
     }
+
+    /// Drop the pruned registrations' coloring entries from the read cache. Call
+    /// it only after the batch built by `delete_rooted_range` committed, so a
+    /// concurrent read cannot refill what it removed.
+    pub fn forget_rooted(&self, pruned: &[PrunedRegistration]) {
+        self.access.remove_cached_many(pruned.iter().map(|r| r.key.clone()));
+    }
 }
 
 impl ConflictZoneColoringStoreReader for DbConflictZoneColoringStore {
@@ -336,7 +371,7 @@ impl ConflictZoneColoringStore for DbConflictZoneColoringStore {
         Ok(())
     }
 
-    fn delete_rooted_range(&self, batch: &mut WriteBatch, hash: Hash) -> Result<u32, StoreError> {
+    fn delete_rooted_range(&self, batch: &mut WriteBatch, hash: Hash) -> Result<Vec<PrunedRegistration>, StoreError> {
         // delete records that have a prefix rooted at this coloring store key + hash
         let root_bytes_prefix = {
             let mut bytes = Vec::with_capacity(kaspa_hashes::HASH_SIZE + 1);
@@ -361,21 +396,23 @@ impl ConflictZoneColoringStore for DbConflictZoneColoringStore {
             bytes.push(0xFF); // k = 0xFFFF u16 second byte
             bytes
         };
-        // TODO[DK]: count keys in range. Possibly would be removed.
-        let mut count = 0;
-        let mut iterator = self.db.raw_iterator();
-        iterator.seek(&start_conflict_genesis_bytes);
-        while iterator.valid() {
-            let key = iterator.key();
-            if key.unwrap() >= end_conflict_genesis_bytes.as_slice() {
-                break;
-            }
-            count += 1;
-            iterator.next();
-        }
         // Perform the range delete
         batch.delete_range(start_conflict_genesis_bytes, end_conflict_genesis_bytes);
-        Ok(count)
+        // The registrations under the same root join the batch: their entries
+        // and id markers leave with the coloring entries they belong to.
+        let pruned_raw = self.versions.prune_prefix_into(&mut BatchDbWriter::new(batch), hash.as_ref())?;
+        pruned_raw
+            .into_iter()
+            .map(|(raw_key, version)| {
+                let key = parse_registration_key(&raw_key).ok_or_else(|| {
+                    StoreError::DataInconsistency(format!(
+                        "conflict-zone version map entry key does not match the coloring key layout ({} bytes)",
+                        raw_key.len()
+                    ))
+                })?;
+                Ok(PrunedRegistration { key, version })
+            })
+            .collect()
     }
 }
 
@@ -394,6 +431,27 @@ mod tests {
             },
             16,
         )
+    }
+
+    /// Raw coloring-entry key `DagKnight | key`.
+    fn coloring_entry(key: &ConflictZoneColoringKey) -> Vec<u8> {
+        let mut raw = vec![u8::from(DatabaseStorePrefixes::DagKnight)];
+        raw.extend_from_slice(key.as_ref());
+        raw
+    }
+
+    /// Raw registration entry key `DagKnightConflictZoneVersions | key`.
+    fn version_entry(key: &ConflictZoneColoringKey) -> Vec<u8> {
+        let mut raw = vec![u8::from(DatabaseStorePrefixes::DagKnightConflictZoneVersions)];
+        raw.extend_from_slice(key.as_ref());
+        raw
+    }
+
+    /// Raw id-marker key `DagKnightConflictZoneCounter | id (u64 BE)`.
+    fn id_marker(id: u64) -> Vec<u8> {
+        let mut raw = vec![u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter)];
+        raw.extend_from_slice(&id.to_be_bytes());
+        raw
     }
 
     #[test]
@@ -576,5 +634,113 @@ mod tests {
         store.insert(second.clone(), data(), next).unwrap();
         assert_eq!(store.registered_version(&second), Some(next), "ids increase across keys");
         assert_eq!(store.registered_version(&first), Some(id), "the first registration stands");
+    }
+
+    /// A committed rooted prune removes the root's coloring entries, version
+    /// entries and id markers in one batch while another root survives all
+    /// three namespaces untouched, and the returned registrations carry the
+    /// removed keys (including `k` and `free_search`) and their versions.
+    #[test]
+    fn delete_rooted_range_prunes_registrations_and_markers() {
+        use kaspa_database::prelude::{CachePolicy, ConnBuilder};
+
+        let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
+
+        let root_a = Hash::from_u64_word(0xAAAA);
+        let root_b = Hash::from_u64_word(0xBBBB);
+        let mut inserted: Vec<(ConflictZoneColoringKey, u64)> = Vec::new();
+        for (root, pov_word, k, free_search) in
+            [(root_a, 1u64, 2u16, false), (root_a, 2, 5, false), (root_a, 3, 2, true), (root_b, 4, 2, false), (root_b, 5, 9, true)]
+        {
+            let key = ConflictZoneColoringKey::new(root, Hash::from_u64_word(pov_word), k, free_search);
+            let version = store.allocate_version().unwrap();
+            let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, k));
+            store.insert(key.clone(), data, version).unwrap();
+            inserted.push((key, version));
+        }
+        let root_a_keys: Vec<_> = inserted.iter().filter(|(key, _)| key.root_hash == root_a).collect();
+        let root_b_keys: Vec<_> = inserted.iter().filter(|(key, _)| key.root_hash == root_b).collect();
+
+        let mut batch = WriteBatch::default();
+        let pruned = store.delete_rooted_range(&mut batch, root_a).unwrap();
+        for (key, _) in &root_a_keys {
+            assert!(db.get(coloring_entry(key)).unwrap().is_some(), "nothing is deleted before the batch commits");
+            assert!(db.get(version_entry(key)).unwrap().is_some());
+        }
+        db.write(batch).unwrap();
+
+        assert_eq!(pruned.len(), root_a_keys.len(), "every root-a registration is returned");
+        for (key, version) in &root_a_keys {
+            let registration = pruned.iter().find(|r| r.key == *key).expect("the registration is returned");
+            assert_eq!(registration.version, *version, "the registration carries its version");
+            assert_eq!(db.get(coloring_entry(key)).unwrap(), None, "the coloring entry is gone");
+            assert_eq!(db.get(version_entry(key)).unwrap(), None, "the version entry is gone");
+            assert_eq!(db.get(id_marker(*version)).unwrap(), None, "the id marker is gone");
+        }
+        for (key, version) in &root_b_keys {
+            assert!(db.get(coloring_entry(key)).unwrap().is_some(), "another root's coloring entry stands");
+            assert!(db.get(version_entry(key)).unwrap().is_some(), "another root's version entry stands");
+            assert!(db.get(id_marker(*version)).unwrap().is_some_and(|value| value.is_empty()), "another root's id marker stands");
+        }
+    }
+
+    /// `forget_rooted` drops the pruned keys from the read cache: before it a
+    /// stale cache still answers `has`, after it the key is gone and reads are
+    /// `KeyNotFound`.
+    #[test]
+    fn forget_rooted_clears_cached_coloring_entries() {
+        use kaspa_database::prelude::{CachePolicy, ConnBuilder};
+
+        let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
+
+        let root_a = Hash::from_u64_word(0xAAAA);
+        let key = ConflictZoneColoringKey::new(root_a, Hash::from_u64_word(1), 2, false);
+        let version = store.allocate_version().unwrap();
+        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        store.insert(key.clone(), data, version).unwrap();
+        store.get_data(key.clone()).expect("the entry cache is warm before the prune");
+
+        let mut batch = WriteBatch::default();
+        let pruned = store.delete_rooted_range(&mut batch, root_a).unwrap();
+        db.write(batch).unwrap();
+
+        assert!(store.has(key.clone()).unwrap(), "the stale cache still answers has after the commit");
+        store.forget_rooted(&pruned);
+        assert!(!store.has(key.clone()).unwrap(), "the pruned key is gone from the cache");
+        assert!(matches!(store.get_data(key), Err(StoreError::KeyNotFound(_))), "a read after the forget is KeyNotFound");
+    }
+
+    /// After a committed prune the same key inserts again under a fresh
+    /// registration: no `KeyAlreadyExists`, the map resolves the new id, the
+    /// old id keeps no entry or marker, and allocation continues past both.
+    #[test]
+    fn reinsert_after_prune_registers_fresh() {
+        use kaspa_database::prelude::{CachePolicy, ConnBuilder};
+
+        let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
+
+        let root_a = Hash::from_u64_word(0xAAAA);
+        let key = ConflictZoneColoringKey::new(root_a, Hash::from_u64_word(1), 2, false);
+        let old_version = store.allocate_version().unwrap();
+        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        store.insert(key.clone(), data.clone(), old_version).unwrap();
+
+        let mut batch = WriteBatch::default();
+        let pruned = store.delete_rooted_range(&mut batch, root_a).unwrap();
+        db.write(batch).unwrap();
+        store.forget_rooted(&pruned);
+
+        let new_version = store.allocate_version().unwrap();
+        store.insert(key.clone(), data, new_version).expect("the pruned key inserts again");
+        assert_eq!(store.versions().get(&key).unwrap(), Some(new_version), "the map resolves the new id");
+        assert_eq!(db.get(version_entry(&key)).unwrap().unwrap(), new_version.to_be_bytes(), "the stored entry holds the new id");
+        assert_eq!(db.get(id_marker(old_version)).unwrap(), None, "the old id keeps no marker");
+        assert!(db.get(id_marker(new_version)).unwrap().is_some(), "the new id is marked");
+
+        let next = store.allocate_version().unwrap();
+        assert!(next > old_version.max(new_version), "allocation continues past both ids");
     }
 }
