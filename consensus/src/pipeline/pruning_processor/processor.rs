@@ -504,14 +504,17 @@ impl PruningProcessor {
                 self.smt_metadata_store.delete_batch(&mut batch, current).unwrap();
 
                 // TODO[DK]: Revisit pruning for DagKnight data
-                // Prune the records rooted at this block (may be 0).
                 // TODO[DK]: this can impact DK calls rooted at the current block in the case where the conflict genesis
                 // is already pruned but a new block (obviously should fail) would try to create a conflict.
                 // TODO[DK][Activation]: This PR makes no activation check here. The idea is that if the data isn't there,
                 // this is just a NOOP
-                let dk_deleted = self.coloring_store.delete_rooted_range(&mut batch, current).unwrap();
-                if !dk_deleted.is_empty() {
-                    trace!("[PRUNE::DK] Root: {} | Count: {}", current, dk_deleted.len());
+                // Prune the records rooted at this block (may be 0). The coloring entries,
+                // their version registrations and those versions' tree records leave in this
+                // one batch; the caches follow after it commits.
+                let dk_pruned = self.coloring_store.delete_rooted_range(&mut batch, current).unwrap();
+                if !dk_pruned.is_empty() {
+                    let umc_deleted = self.umc_tree_store.prune_versions_into(&mut batch, &dk_pruned).unwrap();
+                    trace!("[PRUNE::DK] Root: {} | registrations: {} | umc records: {}", current, dk_pruned.len(), umc_deleted);
                 }
 
                 if let Some(&affiliated_proof_level) = keep_relations.get(&current) {
@@ -577,6 +580,11 @@ impl PruningProcessor {
 
                 // Flush the batch to the DB
                 self.db.write(batch).unwrap();
+
+                if !dk_pruned.is_empty() {
+                    self.coloring_store.forget_rooted(&dk_pruned);
+                    self.umc_tree_store.forget_versions(&dk_pruned);
+                }
 
                 // Calling the drops explicitly after the batch is written in order to avoid possible errors.
                 drop(reachability_write);
