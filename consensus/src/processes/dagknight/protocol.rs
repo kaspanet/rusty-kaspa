@@ -315,9 +315,6 @@ impl<
                 reachability_service.clone(),
             );
 
-            // This fill will color from bottom-up, starting from last known tips (if any, else starting from CG).
-            // Each coloring will be from the POV of each block and committed colorings are subject to each block's
-            // committed coloring rule and may only have SP that agrees with it (if committed coloring).
             conflict_zone_manager.fill_zone_data(all_tips);
 
             let (filtered_groups_kv, best_groups): (HashMap<_, _>, Vec<GroupMetadata>) = group_map
