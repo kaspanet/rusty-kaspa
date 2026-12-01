@@ -346,24 +346,14 @@ impl<
         unordered_mergeset_without_selected_parent(&self.relations_store, &self.reachability_service, selected_parent, parents)
     }
 
+    /// Ranks the supplied parents by blue work and hash using the requested coloring.
     pub fn find_selected_parent(&self, parents: impl IntoIterator<Item = Hash>, kind: ColoringKind) -> Hash {
-        let selected_parent = parents
+        parents
             .into_iter()
             .filter_map(|parent| self.get_blue_work(parent, kind).ok().map(|blue_work| SortableBlock { hash: parent, blue_work }))
             .max()
             .unwrap()
-            .hash;
-
-        if kind == ColoringKind::Committed {
-            assert!(
-                self.reachability_service.is_chain_ancestor_of(self.root, selected_parent),
-                "conflict genesis {} not a chain ancestor of selected parent {}",
-                self.root,
-                selected_parent
-            );
-        };
-
-        selected_parent
+            .hash
     }
 
     pub fn init_root(&self) {
@@ -453,6 +443,12 @@ impl<
             .max()
             .unwrap_or_else(|| panic!("Expected at least one agreeing parent for block {block}"))
             .hash;
+
+        assert!(
+            self.reachability_service.is_chain_ancestor_of(self.root, committed_parent),
+            "conflict genesis {} is not a chain ancestor of agreeing parent {committed_parent} for block {block}",
+            self.root
+        );
 
         Arc::new(self.k_colouring(parents, ColoringKind::Committed, Some(committed_parent)))
     }
