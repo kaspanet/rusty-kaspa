@@ -52,13 +52,13 @@ pub trait UmcVoter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoteResult {
     /// The working tree's root minimum over the voted zone.
-    pub virtual_score: SignedWork,
+    pub root_minimum: SignedWork,
     /// Whether the zone passed the UMC test at the deficit.
     pub accepted: bool,
     /// Arrivals applied by this vote: the hole replay plus the virtual mergeset.
     pub voting_blocks: u64,
     /// Whether the vote resumed from the tip's own published state (no hole below it).
-    pub from_checkpoint: bool,
+    pub resumed_from_tip: bool,
     /// Leaf count of the state the vote resumed from; zero when it replayed from scratch.
     pub estimated_effort_saved: u64,
     /// The resumed leaf count plus the blue arrivals this vote applied.
@@ -268,11 +268,11 @@ pub mod test_fixtures {
             }
         }
 
-        /// Expected `virtual_score`, hand-calculated from the zone (loaded from
+        /// Expected `root_minimum`, hand-calculated from the zone (loaded from
         /// `umc_fixture.json`) as a protocol-independent oracle (the voters must agree
         /// with this without being able to read it):
         ///
-        ///   virtual_score = Σ_blue vote(B) + deficit − Σ_red work(R)
+        ///   root_minimum = Σ_blue vote(B) + deficit − Σ_red work(R)
         ///
         /// Voting blues: 11, 10, 9, 7, 6, 5, 4, 3, 2 + CG(1);
         /// Voting reds: 12..17
@@ -292,7 +292,7 @@ pub mod test_fixtures {
         /// (Gray red 8 never votes although it is a red in the futures of 2 (the NCA); the NCA
         /// filter removes it. Reds come from blocks extending NCA=12
         ///
-        /// virtual_score = (10 × +w) + 0 − 6w = 4w
+        /// root_minimum = (10 × +w) + 0 − 6w = 4w
         pub fn expected_score(&self) -> SignedWork {
             let w = calc_work(0x207fffff);
             SignedWork::from(w * 4u64)
@@ -455,7 +455,7 @@ mod tree_voter_tests {
 
         assert!(result.accepted, "the fixture zone qualifies at the k=0 deficit of zero");
         assert_eq!(result.voting_blocks, 6, "the virtual mergeset only: reds 12..17 vote, the tip is already a leaf");
-        assert!(result.from_checkpoint, "the tip's state exists: the vote resumed without a hole");
+        assert!(result.resumed_from_tip, "the tip's state exists: the vote resumed without a hole");
         assert_eq!(result.estimated_effort_saved, 10, "state(11) carries the ten chain leaves 1, 2..7, 9, 10, 11");
         assert_eq!(result.estimated_effort_total, 10, "the saved leaves plus the zero applied blues");
     }
@@ -480,7 +480,7 @@ mod tree_voter_tests {
         let minimum = builder.minimum_score().expect("the replayed zone has leaves");
         assert_eq!(minimum, SignedWork::zero(), "hand-derived: the tip leaf sits at zero and no leaf below it");
 
-        assert_eq!(result.virtual_score, minimum, "the vote's root minimum equals the replay's");
+        assert_eq!(result.root_minimum, minimum, "the vote's root minimum equals the replay's");
         assert_eq!(result.accepted, builder.qualifies(deficit), "the vote decides like the replay at the same deficit");
     }
 
@@ -512,11 +512,11 @@ mod tree_voter_tests {
         let result = voter.vote(&ctx);
 
         assert!(result.accepted, "the hole walk heals the vote: the replayed zone still qualifies");
-        assert!(!result.from_checkpoint, "the vote resumed through a hole, not from the tip state");
+        assert!(!result.resumed_from_tip, "the vote resumed through a hole, not from the tip state");
         assert_eq!(result.estimated_effort_saved, 1, "the walk stopped at state(g): one genesis leaf");
         assert_eq!(result.voting_blocks, 15, "the nine chain blues 2..7, 9, 10, 11 replay plus the six virtual reds");
         assert_eq!(result.estimated_effort_total, 10, "the genesis leaf plus the nine replayed blues");
-        assert_eq!(result.virtual_score, SignedWork::zero(), "the replay lands on the same tree the intact vote lands on");
+        assert_eq!(result.root_minimum, SignedWork::zero(), "the replay lands on the same tree the intact vote lands on");
     }
 
     /// With every published state erased, state(g) included, the walk reaches the
@@ -548,7 +548,7 @@ mod tree_voter_tests {
         let result = voter.vote(&ctx);
 
         assert!(result.accepted, "the from-scratch replay still qualifies");
-        assert!(!result.from_checkpoint, "no state survives: the vote is a full replay");
+        assert!(!result.resumed_from_tip, "no state survives: the vote is a full replay");
         assert_eq!(result.estimated_effort_saved, 0, "no state was resumed: nothing was skipped");
         assert_eq!(result.voting_blocks, 16, "the ten chain blues, genesis leaf included, plus the six virtual reds");
         assert_eq!(result.estimated_effort_total, 10, "the ten applied blues, no saved leaves");
@@ -559,7 +559,7 @@ mod tree_voter_tests {
         let mut builder = store.begin(fixture.k, OpenTree { extends: None, publishes_at });
         assert!(builder.apply_delta(fixture.zone_events(), SignedWork::zero(), &probe), "the replayed zone qualifies at the deficit");
         let minimum = builder.minimum_score().expect("the replayed zone has leaves");
-        assert_eq!(result.virtual_score, minimum, "the vote's root minimum equals the from-scratch replay's");
+        assert_eq!(result.root_minimum, minimum, "the vote's root minimum equals the from-scratch replay's");
         assert_eq!(result.accepted, builder.qualifies(SignedWork::zero()), "the vote decides like the replay at the same deficit");
     }
 
@@ -681,7 +681,7 @@ mod tree_voter_tests {
             TreeUmcVoter::new(headers.clone(), reachability_service.clone(), tree_store.clone(), SignedWork::zero()).vote(&ctx);
         assert!(!probe_result.accepted, "at zero allowance the zone is rejected");
         assert_eq!(
-            probe_result.virtual_score,
+            probe_result.root_minimum,
             SignedWork::zero() - unit - unit,
             "the root minimum is minus two units of work: the genesis leaf carried the tip's work and paid three red votes"
         );
@@ -693,7 +693,7 @@ mod tree_voter_tests {
             TreeUmcVoter::new(headers.clone(), reachability_service.clone(), tree_store.clone(), deficit + one_unit).vote(&ctx);
 
         assert_eq!(at_boundary.voting_blocks, 3, "the three reds vote; the virtual mergeset holds the tip alone");
-        assert!(at_boundary.from_checkpoint, "the tip's state exists");
+        assert!(at_boundary.resumed_from_tip, "the tip's state exists");
         assert_eq!(at_boundary.estimated_effort_saved, 2, "state(c) carries the genesis leaf and the tip");
         assert!(at_boundary.accepted, "the root minimum sits exactly at minus the deficit");
         assert!(!below.accepted, "one unit less allowance rejects the minimum at minus the deficit");

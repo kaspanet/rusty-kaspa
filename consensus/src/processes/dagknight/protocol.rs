@@ -377,7 +377,7 @@ impl<
 
         let vote_result = self.umc_tree_voting(conflict_genesis, subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
 
-        self.counters.record_cascade_stats(vote_result.voting_blocks);
+        self.counters.record_vote_stats(vote_result.voting_blocks);
 
         if vote_result.accepted {
             Some(SortableBlock {

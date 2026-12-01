@@ -139,31 +139,31 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
         let voting_blocks = events.len() as u64;
         let applied_blues = events.iter().filter(|arrival| arrival.blue).count() as u64;
         let estimated_effort_saved = resumed.as_ref().map_or(0, |state| state.blue_count);
-        let from_checkpoint = resumed.is_some() && skipped.is_empty();
+        let resumed_from_tip = resumed.is_some() && skipped.is_empty();
 
         // The working tree builds at a transient id off the shared id image and
         // is dropped after the decision: no state is published, no durable id burned.
         let publishes_at = tree.reserve_transient_id().expect("transient id reservation failed");
         let mut builder = tree.begin(k, OpenTree { extends: resumed.map(|state| state.id), publishes_at });
         let accepted = builder.apply_delta(events, self.deficit, &is_ancestor);
-        let virtual_score = builder.minimum_score().unwrap_or_else(SignedWork::zero);
+        let root_minimum = builder.minimum_score().unwrap_or_else(SignedWork::zero);
 
         debug!(
-            "umc tree vote: k={} | deficit={} | accepted={} | from_checkpoint={} | voting_blocks={} | effort_saved={} | effort_total={}",
+            "umc tree vote: k={} | deficit={} | accepted={} | resumed_from_tip={} | voting_blocks={} | effort_saved={} | effort_total={}",
             k,
             self.deficit,
             accepted,
-            from_checkpoint,
+            resumed_from_tip,
             voting_blocks,
             estimated_effort_saved,
             estimated_effort_saved + applied_blues
         );
 
         VoteResult {
-            virtual_score,
+            root_minimum,
             accepted,
             voting_blocks,
-            from_checkpoint,
+            resumed_from_tip,
             estimated_effort_saved,
             estimated_effort_total: estimated_effort_saved + applied_blues,
         }
