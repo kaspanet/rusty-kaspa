@@ -21,7 +21,7 @@ use super::records::{
     NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata, VersionedNode, decode_metadata, decode_node,
     encode_metadata, encode_node,
 };
-use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};
 
 /// Entry-cache capacity of the shared conflict-zone version map (the anchor
 /// index), sized with the neighboring 256-class caches: registrations arrive
@@ -96,6 +96,55 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
         }
         self.db.write(batch).map_err(StoreError::DbError)?;
         Ok(publish.version)
+    }
+
+    /// Delete the tree records, the metadata and the record-index entries of each
+    /// pruned registration from `batch`, returning the number of node records
+    /// deleted. Registrations whose state never published simply have no records
+    /// to delete. Records are deleted outright, not reference-counted: a record
+    /// shared with a surviving state leaves with the pruned version, so prune
+    /// only versions no surviving state extends. Nothing becomes visible until
+    /// the caller's batch commits, and no cache is touched here.
+    pub(crate) fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<usize> {
+        let mut deleted = 0usize;
+        for reg in pruned {
+            let version = reg.version;
+            let mut records = 0usize;
+            {
+                let mut writer = BatchDbWriter::new(batch);
+                let seek = RecordIndexKey::seek_version(self.index_prefix, version);
+                let mut iter = self.db.raw_iterator();
+                iter.seek(seek);
+                while iter.valid() {
+                    let Some(key_bytes) = iter.key() else { break };
+                    if !key_bytes.starts_with(&seek.as_bytes()[..RecordIndexKey::VERSION_PREFIX_LEN]) {
+                        break;
+                    }
+                    let key = RecordIndexKey::ref_from_bytes(key_bytes)
+                        .map_err(|e| StoreError::DataInconsistency(format!("umc record-index key: {e}")))?;
+                    // The node key's coordinates come from the index key; the
+                    // batch delete never disturbs the live iterator.
+                    writer.delete(NodeKey::new(self.node_prefix, key.k(), key.h(), key.j(), version)).map_err(StoreError::DbError)?;
+                    records += 1;
+                    iter.next();
+                }
+                iter.status().map_err(StoreError::DbError)?;
+            }
+            debug_assert!(version < u64::MAX, "the exclusive range end must not wrap");
+            let mut range_start = Vec::with_capacity(RecordIndexKey::VERSION_PREFIX_LEN);
+            range_start.push(self.index_prefix);
+            range_start.extend_from_slice(&version.to_be_bytes());
+            let mut range_end = Vec::with_capacity(RecordIndexKey::VERSION_PREFIX_LEN);
+            range_end.push(self.index_prefix);
+            range_end.extend_from_slice(&(version + 1).to_be_bytes());
+            // The version's whole index slice leaves as one range delete.
+            batch.delete_range(range_start, range_end);
+            // The metadata's k comes from the registration: the state published
+            // into its anchor's k.
+            BatchDbWriter::new(batch).delete(VersionKey::new(self.version_prefix, reg.key.k, version)).map_err(StoreError::DbError)?;
+            deleted += records;
+        }
+        Ok(deleted)
     }
 }
 
@@ -201,6 +250,7 @@ mod tests {
     use kaspa_database::create_temp_db;
     use kaspa_database::prelude::{ConnBuilder, DbKey, VersionNamespaces};
 
+    use super::super::builder::{OpenTree, TreeBuilder};
     use super::super::records::LeafScore;
     use super::super::test_support::{AnchorInput, anchor_key};
 
@@ -248,6 +298,38 @@ mod tests {
 
     fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
         pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
+    }
+
+    /// Number of raw database keys starting with `prefix`.
+    fn count_prefixed(db: &Arc<DB>, prefix: &[u8]) -> usize {
+        let mut iter = db.raw_iterator();
+        iter.seek(prefix.to_vec());
+        let mut count = 0;
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
+            if !key.starts_with(prefix) {
+                break;
+            }
+            count += 1;
+            iter.next();
+        }
+        count
+    }
+
+    /// Key counts of the three tree namespaces: node records, version metadata,
+    /// record index.
+    fn tree_counts(db: &Arc<DB>) -> (usize, usize, usize) {
+        let nodes: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
+        let versions: u8 = DatabaseStorePrefixes::DagKnightUmcVersions.into();
+        let index: u8 = DatabaseStorePrefixes::DagKnightUmcRecordIndex.into();
+        (count_prefixed(db, &[nodes]), count_prefixed(db, &[versions]), count_prefixed(db, &[index]))
+    }
+
+    /// `prefix` followed by big-endian `suffix`.
+    fn key_prefix(prefix: u8, suffix: &[u8]) -> Vec<u8> {
+        let mut key = vec![prefix];
+        key.extend_from_slice(suffix);
+        key
     }
 
     /// Published records round-trip through the wire encoding and the key
@@ -491,5 +573,127 @@ mod tests {
             iter.next();
         }
         assert_eq!(actual, expected);
+    }
+
+    /// Pruning one registration of a chained pair reclaims exactly the older
+    /// state's records, metadata and index entries, while the newer state keeps
+    /// answering through a fresh store. The newer publish rewrites every
+    /// inherited record, so it owns its whole tree and the older version's
+    /// records belong to the older state alone.
+    #[test]
+    fn prune_versions_deletes_records_metadata_and_index() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let key_older = anchor_key(AnchorInput { root: 1, pov: 1, k: 0 });
+        let key_newer = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
+        let store = Store::new(db.clone(), version_map(db.clone(), 0));
+        let id_older = store.register_version(key_older.clone()).unwrap();
+        let id_newer = store.register_version(key_newer.clone()).unwrap();
+        let first = {
+            let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: None, publishes_at: id_older });
+            b.append_leaf(10);
+            b.append_leaf(11);
+            b.publish().unwrap()
+        };
+        assert_eq!(first, id_older, "the first state publishes at its resolved id");
+        let second = {
+            let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(first), publishes_at: id_newer });
+            b.append_leaf(12);
+            b.correct_holes(&[0, 1, 2], 1);
+            b.publish().unwrap()
+        };
+        assert_eq!(second, id_newer, "the second state publishes at its resolved id");
+
+        let index: u8 = DatabaseStorePrefixes::DagKnightUmcRecordIndex.into();
+        let older_index = key_prefix(index, &id_older.to_be_bytes());
+        let older_records = count_prefixed(&db, &older_index);
+        assert_eq!(older_records, 3, "the older state owns three records");
+        let before = tree_counts(&db);
+
+        let mut batch = WriteBatch::default();
+        let pruned = [PrunedRegistration { key: key_older, version: id_older }];
+        let deleted = store.prune_versions_into(&mut batch, &pruned).unwrap();
+        db.write(batch).unwrap();
+
+        assert_eq!(deleted, older_records, "the return counts the older state's node records");
+        assert_eq!(count_prefixed(&db, &older_index), 0, "the older version's index keys are gone");
+        let after = tree_counts(&db);
+        assert_eq!(
+            after,
+            (before.0 - deleted, before.1 - 1, before.2 - deleted),
+            "nodes, metadata and index shrank by exactly the older state"
+        );
+
+        // The newer state answers through a fresh store over the same database.
+        let fresh = Store::new(db.clone(), version_map(db.clone(), 0));
+        assert_eq!(fresh.scores(0, second).unwrap(), leaf_scores(&[(10, 1), (11, 1), (12, 1)]));
+        assert_eq!(fresh.minimum_score(0, second).unwrap(), Some(1));
+        assert_eq!(fresh.latest_version(0).unwrap(), Some(second));
+        assert!(fresh.metadata(0, id_older).unwrap().is_none(), "the older state's metadata is gone");
+    }
+
+    /// Pruning one k's version leaves another k's records, metadata and index
+    /// entries untouched, and its latest reads unchanged.
+    #[test]
+    fn prune_versions_spares_other_k() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = Store::new(db.clone(), version_map(db.clone(), 0));
+        let v0 = store.allocate().unwrap();
+        store.publish(0, sample_version(v0, 100)).unwrap();
+        let v1 = store.allocate().unwrap();
+        store.publish(1, sample_version(v1, 200)).unwrap();
+
+        let nodes: u8 = DatabaseStorePrefixes::DagKnightUmcNodes.into();
+        let versions: u8 = DatabaseStorePrefixes::DagKnightUmcVersions.into();
+        let index: u8 = DatabaseStorePrefixes::DagKnightUmcRecordIndex.into();
+        let k0_nodes = key_prefix(nodes, &0u16.to_be_bytes());
+        let k0_meta = key_prefix(versions, &0u16.to_be_bytes());
+        let v0_index = key_prefix(index, &v0.to_be_bytes());
+        let k1_nodes = key_prefix(nodes, &1u16.to_be_bytes());
+        let k1_meta = key_prefix(versions, &1u16.to_be_bytes());
+        let v1_index = key_prefix(index, &v1.to_be_bytes());
+        assert_eq!(
+            (count_prefixed(&db, &k1_nodes), count_prefixed(&db, &k1_meta), count_prefixed(&db, &v1_index)),
+            (2, 1, 2),
+            "k 1 published two records and their index entries"
+        );
+
+        let mut batch = WriteBatch::default();
+        let pruned = [PrunedRegistration { key: anchor_key(AnchorInput { root: 1, pov: 1, k: 0 }), version: v0 }];
+        let deleted = store.prune_versions_into(&mut batch, &pruned).unwrap();
+        db.write(batch).unwrap();
+
+        assert_eq!(deleted, 2, "k 0's two records were reclaimed");
+        assert_eq!(count_prefixed(&db, &k0_nodes), 0, "k 0's records are gone");
+        assert_eq!(count_prefixed(&db, &k0_meta), 0, "k 0's metadata is gone");
+        assert_eq!(count_prefixed(&db, &v0_index), 0, "k 0's index entries are gone");
+        assert_eq!(
+            (count_prefixed(&db, &k1_nodes), count_prefixed(&db, &k1_meta), count_prefixed(&db, &v1_index)),
+            (2, 1, 2),
+            "k 1's records, metadata and index entries survive whole"
+        );
+        assert_eq!(store.latest_version(1).unwrap(), Some(v1), "k 1's latest version is unchanged");
+        assert_eq!(store.latest_node(1, NodeCoord { h: 0, j: 0 }).unwrap().unwrap().version, v1, "k 1's latest record is unchanged");
+        assert_eq!(store.metadata(1, v1).unwrap().map(|m| m.blue_count), Some(1));
+    }
+
+    /// A registration whose state never published has nothing to reclaim: the
+    /// call returns zero, the batch commits, and nothing in the tree namespaces
+    /// changes while the registration itself stands.
+    #[test]
+    fn prune_versions_of_unpublished_registration_is_noop() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = Store::new(db.clone(), version_map(db.clone(), 0));
+        let key = anchor_key(AnchorInput { root: 1, pov: 1, k: 0 });
+        let id = store.register_version(key.clone()).unwrap();
+        assert_eq!(store.metadata(0, id).unwrap(), None, "the registration never published");
+        assert_eq!(tree_counts(&db), (0, 0, 0));
+
+        let mut batch = WriteBatch::default();
+        let pruned = [PrunedRegistration { key: key.clone(), version: id }];
+        assert_eq!(store.prune_versions_into(&mut batch, &pruned).unwrap(), 0);
+        db.write(batch).unwrap();
+
+        assert_eq!(tree_counts(&db), (0, 0, 0), "nothing in the tree namespaces changed");
+        assert_eq!(store.resolve_anchor(&key).unwrap(), Some(id), "the registration itself stands");
     }
 }

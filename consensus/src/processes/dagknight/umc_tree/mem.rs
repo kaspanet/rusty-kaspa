@@ -94,8 +94,6 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
 
     /// Drop all entries whose version satisfies `is_dead`; returns the count
     /// removed. Both indexes stay in agreement.
-    // TODO(dk): reclamation's version drop calls this once it lands
-    #[allow(dead_code)]
     pub(crate) fn remove_versions(&mut self, is_dead: impl Fn(u64) -> bool) -> usize {
         let dead: Vec<K> = self.entries.keys().filter(|k| is_dead(k.version())).copied().collect();
         let count = dead.len();

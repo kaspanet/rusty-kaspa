@@ -153,8 +153,6 @@ pub struct RecordIndexKey {
 impl RecordIndexKey {
     /// Length of the version identity `prefix | version`; keys sharing these
     /// bytes belong to the same published version.
-    // TODO(dk): reclamation's per-version scan reads this bound once it lands
-    #[allow(dead_code)]
     pub const VERSION_PREFIX_LEN: usize = 9;
 
     /// Exact key naming the record `(k, h, j)` of `version`.
@@ -165,11 +163,27 @@ impl RecordIndexKey {
 
     /// Smallest key of `version`; a forward scan from here stops at the first
     /// key outside the [`RecordIndexKey::VERSION_PREFIX_LEN`] prefix.
-    // TODO(dk): reclamation's per-version scan starts here once it lands
-    #[allow(dead_code)]
     #[inline]
     pub const fn seek_version(prefix: u8, version: u64) -> Self {
         Self { prefix, version: U64::new(version), k: U16::new(0), h: U16::new(0), j: U64::new(0) }
+    }
+
+    /// K-partition of the indexed record.
+    #[inline]
+    pub const fn k(&self) -> KType {
+        self.k.get()
+    }
+
+    /// Level above the leaves of the indexed record.
+    #[inline]
+    pub const fn h(&self) -> u16 {
+        self.h.get()
+    }
+
+    /// Position within the level of the indexed record.
+    #[inline]
+    pub const fn j(&self) -> u64 {
+        self.j.get()
     }
 }
 

@@ -18,11 +18,13 @@
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
 //! shared with the coloring store; a read refills that map's own cache.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
 use kaspa_database::prelude::{DB, StoreResult, VersionMap};
 use parking_lot::Mutex;
+use rocksdb::WriteBatch;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::builder::{OpenTree, TreeBuilder};
@@ -30,7 +32,7 @@ use super::db::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
 use super::mem::BoundedCache;
 use super::records::{NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata, VersionedNode};
-use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};
 
 /// Entry-count capacities of the facade's caches.
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +83,34 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// captures `k` and routes every query through it.
     pub fn begin(&self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
         TreeBuilder::begin(self, k, open)
+    }
+
+    /// Delete the pruned registrations' records, metadata and index entries from
+    /// `batch`. Records are deleted outright, not reference-counted: a record
+    /// shared with a surviving state leaves with the pruned version, so prune
+    /// only versions no surviving state extends. Call `forget_versions` after
+    /// that batch committed.
+    pub fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<usize> {
+        // The deletes are database-only, but the caches stay locked across them
+        // so no publish interleaves its commit and write-through with the
+        // reclaim.
+        let _caches = self.caches.lock();
+        self.db.prune_versions_into(batch, pruned)
+    }
+
+    /// Drop the pruned versions from both facade caches and clear the shared
+    /// anchor map's entry cache. Only valid after the pruning batch committed:
+    /// called earlier, a concurrent read could refill a cache with rows the
+    /// database still serves.
+    pub fn forget_versions(&self, pruned: &[PrunedRegistration]) {
+        let dead: HashSet<u64> = pruned.iter().map(|reg| reg.version).collect();
+        let mut caches = self.caches.lock();
+        caches.nodes.remove_versions(|v| dead.contains(&v));
+        caches.versions.remove_versions(|v| dead.contains(&v));
+        // The map cache is cleared wholesale rather than per key: it is bounded,
+        // over-invalidation is safe, and per-key removal would need to
+        // reconstruct key objects the prune scan already discarded.
+        self.db.anchors.clear_entry_cache();
     }
 
     /// Test hook: erases a published state's metadata, leaving its registration
@@ -787,5 +817,54 @@ mod tests {
         assert_eq!(stores.latest_version(0).unwrap(), Some(new_id));
         assert_eq!(stores.latest_node(0, NodeCoord { h: 0, j: 0 }).unwrap().unwrap().version, new_id);
         assert_eq!(stores.scores(0, new_id).unwrap(), leaf_scores(&[(30, 0)]));
+    }
+
+    /// `forget_versions` drops the pruned versions from both facade caches:
+    /// until it runs the dead version's record still answers from the cache,
+    /// afterwards it reads as absent instead of stale, and the survivor keeps
+    /// answering the latest queries. The survivor owns the coordinates probed
+    /// (its own new leaf and root); the shared leaf record belonged to the
+    /// pruned version and left with it.
+    #[test]
+    fn forget_versions_clears_the_caches() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let v0 = publish_leaves(&stores, 0, None, 0, 0);
+        let v1 = publish_leaves(&stores, 0, Some(v0), 1, 1);
+        // Warm the caches: point reads of both versions' own records, plus the
+        // latest probes.
+        assert!(stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().is_some());
+        assert!(stores.get_node(0, NodeRef { version: v1, h: 0, j: 1 }).unwrap().is_some());
+        assert_eq!(stores.latest_node(0, NodeCoord { h: 1, j: 0 }).unwrap().unwrap().version, v1);
+        assert_eq!(stores.latest_version(0).unwrap(), Some(v1));
+        {
+            let caches = stores.caches.lock();
+            assert!(caches.nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, v0)).is_some(), "v0's record is cached");
+            assert!(caches.versions.get(&VersionKey::new(stores.db.version_prefix, 0, v0)).is_some(), "v0's metadata is cached");
+        }
+
+        let pruned = [PrunedRegistration { key: anchor_key(AnchorInput { root: 1, pov: 1, k: 0 }), version: v0 }];
+        let mut batch = WriteBatch::default();
+        let deleted = stores.prune_versions_into(&mut batch, &pruned).unwrap();
+        db.write(batch).unwrap();
+        assert_eq!(deleted, 1, "the single-leaf state owns one record");
+        assert!(
+            stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().is_some(),
+            "the dead record still answers from the cache until forget_versions"
+        );
+
+        stores.forget_versions(&pruned);
+        assert_eq!(
+            stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap(),
+            None,
+            "the dead version reads as absent, not stale"
+        );
+        assert_eq!(stores.latest_node(0, NodeCoord { h: 0, j: 1 }).unwrap().unwrap().version, v1, "the survivor answers latest_node");
+        assert_eq!(
+            stores.latest_node(0, NodeCoord { h: 1, j: 0 }).unwrap().unwrap().version,
+            v1,
+            "the survivor's root answers latest_node"
+        );
+        assert_eq!(stores.latest_version(0).unwrap(), Some(v1), "the survivor answers latest_version");
     }
 }
