@@ -579,8 +579,9 @@ impl<
     R: ReachabilityStoreReader + Clone,
 > ColoringReader for ConflictZoneManager<C, O, D, R>
 {
-    fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData> {
-        self.get_data(hash).expect("zone coloring data missing for a chain block that was filled")
+    fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<ColoringData> {
+        let key = ConflictZoneColoringKey::new(self.root, hash, self.k, kind);
+        self.coloring_store.get_data(key).expect("zone coloring data missing for a chain block that was filled")
     }
 }
 
