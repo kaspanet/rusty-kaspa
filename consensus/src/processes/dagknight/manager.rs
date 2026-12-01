@@ -204,9 +204,11 @@ impl<
     }
 
     pub fn get_data(&self, pov_hash: Hash) -> Result<Arc<ColoringData>, StoreError> {
-        let key = self.get_key(pov_hash);
+        self.get_data_for_kind(pov_hash, self.coloring_kind())
+    }
 
-        self.coloring_store.get_data(key)
+    fn get_data_for_kind(&self, pov_hash: Hash, kind: ColoringKind) -> Result<Arc<ColoringData>, StoreError> {
+        self.coloring_store.get_data(ConflictZoneColoringKey::new(self.root, pov_hash, self.k, kind))
     }
 
     pub fn k_colouring(&self, parents: &[Hash], k: KType, custom_selected_parent: Option<Hash>) -> ColoringData {
@@ -314,6 +316,7 @@ impl<
     fn blue_anticone_size(&self, block: Hash, context: &ColoringData) -> KType {
         let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
         let mut current_selected_parent = context.coloring_progenitor;
+        let mut current_coloring_kind = context.progenitor_kind;
         loop {
             if let Some(size) = current_blues_anticone_sizes.get(&block) {
                 return *size;
@@ -323,8 +326,10 @@ impl<
             //     panic!("block {block} is not in blue set of the given context");
             // }
 
-            current_blues_anticone_sizes = self.get_blues_anticone_sizes(current_selected_parent).unwrap();
-            current_selected_parent = self.get_selected_parent(current_selected_parent).unwrap();
+            let coloring = self.get_data_for_kind(current_selected_parent, current_coloring_kind).unwrap();
+            current_blues_anticone_sizes = coloring.blues_anticone_sizes.clone();
+            current_selected_parent = coloring.coloring_progenitor;
+            current_coloring_kind = coloring.progenitor_kind;
         }
     }
 
@@ -359,10 +364,12 @@ impl<
                 ColoringState::Pending => (), // continue looping
             }
 
+            let progenitor = chain_block.data.coloring_progenitor;
+            let progenitor_kind = chain_block.data.progenitor_kind;
             chain_block = ChainBlock {
-                hash: Some(chain_block.data.coloring_progenitor),
-                data: ChainBlockData::Arc(self.get_data(chain_block.data.coloring_progenitor).unwrap()),
-            }
+                hash: Some(progenitor),
+                data: ChainBlockData::Arc(self.get_data_for_kind(progenitor, progenitor_kind).unwrap()),
+            };
         }
     }
 
@@ -580,8 +587,7 @@ impl<
 > ColoringReader for ConflictZoneManager<C, O, D, R>
 {
     fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<ColoringData> {
-        let key = ConflictZoneColoringKey::new(self.root, hash, self.k, kind);
-        self.coloring_store.get_data(key).expect("zone coloring data missing for a chain block that was filled")
+        self.get_data_for_kind(hash, kind).expect("zone coloring data missing for a chain block that was filled")
     }
 }
 
