@@ -369,10 +369,8 @@ impl<
 
             let progenitor = chain_block.data.coloring_progenitor;
             let progenitor_kind = chain_block.data.progenitor_kind;
-            chain_block = ChainBlock {
-                hash: Some(progenitor),
-                data: ChainBlockData::Arc(self.get_data(progenitor, progenitor_kind).unwrap()),
-            };
+            chain_block =
+                ChainBlock { hash: Some(progenitor), data: ChainBlockData::Arc(self.get_data(progenitor, progenitor_kind).unwrap()) };
         }
     }
 

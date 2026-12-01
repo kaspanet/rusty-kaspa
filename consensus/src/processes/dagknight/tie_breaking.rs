@@ -170,7 +170,8 @@ impl<
 
         // Condition virtual on the group: force selected parent from group_tips
         let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(group_tips.iter().copied(), ColoringKind::Committed);
-        let virtual_cd: ColoringData = conflict_zone_manager.k_colouring(all_tips, k_prime, ColoringKind::Committed, Some(subgroup_virtual_sp));
+        let virtual_cd: ColoringData =
+            conflict_zone_manager.k_colouring(all_tips, k_prime, ColoringKind::Committed, Some(subgroup_virtual_sp));
 
         // Walk the chain from virtual's selected parent back to conflict_genesis
         let mut chain_blocks: Vec<Hash> = Vec::new();
