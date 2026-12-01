@@ -4,7 +4,7 @@ use kaspa_consensus_core::{BlueWorkType, KType};
 use kaspa_hashes::Hash;
 use kaspa_math::int::SignedInteger;
 
-use crate::model::stores::conflict_zone_coloring::ColoringData;
+use crate::model::stores::{conflict_zone_coloring::ColoringData, ghostdag::ColoringKind};
 
 /// Signed blue work — `SignedInteger<BlueWorkType>` with sign, used for cascade score
 /// accumulation (Uint192-safe).
@@ -18,7 +18,7 @@ pub trait ColoringReader {
     ///
     /// Zone data for every chain block between the virtual GD and the conflict genesis
     /// is guaranteed present by `fill_zone_data` + `k_colouring`; a missing entry is a bug.
-    fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData>;
+    fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<ColoringData>;
 }
 
 /// Input to a single UMC voting call, shared by all `UmcVoter` implementations.
@@ -75,7 +75,7 @@ pub mod test_fixtures {
     use parking_lot::RwLock;
     use serde::Deserialize;
 
-    use super::{SignedWork, UmcVotingContext};
+    use super::{ColoringKind, SignedWork, UmcVotingContext};
     use crate::processes::{
         difficulty::calc_work,
         reachability::tests::{DagBlock, DagBuilder},
@@ -93,19 +93,20 @@ pub mod test_fixtures {
 
     /// In-memory `ColoringReader` backed by a map of synthetic `ColoringData` per chain block.
     #[derive(Default)]
-    pub struct MemoryColoringReader {
+    pub struct TestColoringReader {
         by_block: HashMap<Hash, Arc<ColoringData>>,
     }
 
-    impl MemoryColoringReader {
-        pub fn add(&mut self, hash: Hash, cd: ColoringData) {
-            self.by_block.insert(hash, Arc::new(cd));
+    impl TestColoringReader {
+        pub fn add(&mut self, hash: Hash, coloring: ColoringData) {
+            self.by_block.insert(hash, Arc::new(coloring));
         }
     }
 
-    impl ColoringReader for MemoryColoringReader {
-        fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData> {
-            self.by_block.get(&hash).cloned().expect("memory coloring reader: block not in zone")
+    impl ColoringReader for TestColoringReader {
+        fn get_coloring_data(&self, hash: Hash, _kind: ColoringKind) -> Arc<ColoringData> {
+            // This test reader returns the same fixture data for both free and committed coloring.
+            self.by_block.get(&hash).cloned().expect("test coloring reader: block not in zone")
         }
     }
 
@@ -114,6 +115,7 @@ pub mod test_fixtures {
             blue_score,
             Default::default(),
             sp,
+            ColoringKind::Committed,
             BlockHashes::new(blues),
             BlockHashes::new(reds),
             HashKTypeMap::new(BlockHashMap::new()),
@@ -165,7 +167,7 @@ pub mod test_fixtures {
     pub struct Fixture {
         pub reachability: MTReachabilityService<MemoryReachabilityStore>,
         pub headers: Arc<MemoryHeaderStore>,
-        pub reader: MemoryColoringReader,
+        pub reader: TestColoringReader,
         pub virtual_cd: Arc<ColoringData>,
         pub subgroup: Vec<Hash>,
         pub conflict_genesis: Hash,
@@ -191,7 +193,7 @@ pub mod test_fixtures {
             builder.init();
 
             let headers = Arc::new(MemoryHeaderStore::new());
-            let mut reader = MemoryColoringReader::default();
+            let mut reader = TestColoringReader::default();
 
             for block in &data.blocks {
                 let hash: Hash = block.id.into();

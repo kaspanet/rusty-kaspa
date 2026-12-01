@@ -9,6 +9,7 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,
@@ -86,9 +87,7 @@ impl<
 
     /// Computes the free-search k-colouring reference cluster.
     ///
-    /// This is equivalent to `select_parent_from_k_colouring` but uses
-    /// `ConflictZoneManager::with_free_search` with `free_search = true`,
-    /// allowing unrestricted maximization of the k-cluster across all parents.
+    /// The virtual block considers the free coloring of every parent.
     ///
     /// Returns the blue set and chain backbone.
     pub fn compute_reference_cluster(&self, conflict_genesis: Hash, all_tips: &[Hash], k: KType) -> ReferenceCluster {
@@ -96,21 +95,20 @@ impl<
         let relations_store = self.relations_store.read();
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), conflict_genesis);
 
-        let conflict_zone_manager = ConflictZoneManager::with_free_search(
+        let conflict_zone_manager = ConflictZoneManager::new(
             k,
             conflict_genesis,
             self.coloring_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
-            true, // free_search = true
         );
 
         conflict_zone_manager.fill_zone_data(all_tips);
 
         // Run k-colouring with free search — no custom selected parent is passed,
         // so the manager freely selects from all parents.
-        let virtual_cd: ColoringData = conflict_zone_manager.k_colouring(all_tips, k, None);
+        let virtual_cd: ColoringData = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Free, None);
 
         // Collect the full blue set by traversing the chain from virtual back to conflict_genesis.
         // Each chain block contributes itself AND its mergeset blues.
@@ -123,15 +121,15 @@ impl<
         }
 
         // Walk the chain: each link adds itself (chain block) and its mergeset blues
-        let mut curr_sp = virtual_cd.selected_parent;
+        let mut curr_sp = virtual_cd.coloring_progenitor;
         while curr_sp != conflict_genesis {
             chain_blocks.push(curr_sp);
             blue_set.insert(curr_sp);
-            let cd = conflict_zone_manager.get_data(curr_sp).unwrap();
+            let cd = conflict_zone_manager.get_data(curr_sp, ColoringKind::Free).unwrap();
             for &blue_block in cd.mergeset_blues.iter() {
                 blue_set.insert(blue_block);
             }
-            curr_sp = cd.selected_parent;
+            curr_sp = cd.coloring_progenitor;
         }
         blue_set.insert(conflict_genesis);
         chain_blocks.push(conflict_genesis);
@@ -153,30 +151,31 @@ impl<
         let relations_store = self.relations_store.read();
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), conflict_genesis);
 
-        // Committed (non-free-search) manager
-        let conflict_zone_manager = ConflictZoneManager::with_free_search(
+        let conflict_zone_manager = ConflictZoneManager::new(
             k_prime,
             conflict_genesis,
             self.coloring_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
-            false, // free_search = false (committed)
         );
 
         // A single CG-scoped fill over all tips colors the whole zone
         conflict_zone_manager.fill_zone_data(all_tips);
 
         // Condition virtual on the group: force selected parent from group_tips
-        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(group_tips.iter().copied());
-        let virtual_cd: ColoringData = conflict_zone_manager.k_colouring(all_tips, k_prime, Some(subgroup_virtual_sp));
+        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(group_tips.iter().copied(), ColoringKind::Committed);
+        let virtual_cd: ColoringData = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Committed, Some(subgroup_virtual_sp));
 
         // Walk the chain from virtual's selected parent back to conflict_genesis
         let mut chain_blocks: Vec<Hash> = Vec::new();
-        let mut curr_sp = virtual_cd.selected_parent;
+        let mut curr_sp = virtual_cd.coloring_progenitor;
+        let mut current_coloring_kind = virtual_cd.progenitor_kind;
         while curr_sp != conflict_genesis {
             chain_blocks.push(curr_sp);
-            curr_sp = conflict_zone_manager.get_selected_parent(curr_sp).unwrap();
+            let coloring = conflict_zone_manager.get_data(curr_sp, current_coloring_kind).unwrap();
+            curr_sp = coloring.coloring_progenitor;
+            current_coloring_kind = coloring.progenitor_kind;
         }
         chain_blocks.push(conflict_genesis);
 
