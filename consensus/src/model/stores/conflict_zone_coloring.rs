@@ -664,9 +664,10 @@ mod tests {
 
         let mut batch = WriteBatch::default();
         let pruned = store.delete_rooted_range(&mut batch, root_a).unwrap();
-        for (key, _) in &root_a_keys {
+        for (key, version) in &root_a_keys {
             assert!(db.get(coloring_entry(key)).unwrap().is_some(), "nothing is deleted before the batch commits");
             assert!(db.get(version_entry(key)).unwrap().is_some());
+            assert!(db.get(id_marker(*version)).unwrap().is_some());
         }
         db.write(batch).unwrap();
 

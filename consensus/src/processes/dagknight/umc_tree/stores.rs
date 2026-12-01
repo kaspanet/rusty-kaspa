@@ -1003,8 +1003,9 @@ mod tests {
 
         // No tree key of a pruned id remains: node and metadata keys store the
         // version reversed in their last eight bytes, record-index keys store
-        // it ascending right after the prefix. Every namespace still holds
-        // the survivor's keys, so the scan is not vacuous.
+        // it ascending right after the prefix. Each namespace decodes to
+        // exactly root b's published ids, pinning the decoders themselves.
+        let alive: HashSet<u64> = [x1, x2].into();
         let index_prefix = u8::from(DatabaseStorePrefixes::DagKnightUmcRecordIndex);
         for prefix in [
             DatabaseStorePrefixes::DagKnightUmcNodes,
@@ -1012,7 +1013,7 @@ mod tests {
             DatabaseStorePrefixes::DagKnightUmcRecordIndex,
         ] {
             let prefix = u8::from(prefix);
-            let mut remaining = 0;
+            let mut seen: HashSet<u64> = HashSet::new();
             let mut iter = db.raw_iterator();
             iter.seek(vec![prefix]);
             while iter.valid() {
@@ -1025,12 +1026,11 @@ mod tests {
                 } else {
                     u64::MAX - u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap())
                 };
-                assert!(!dead.contains(&id), "namespace {prefix} still keys pruned id {id}: {key:?}");
-                remaining += 1;
+                seen.insert(id);
                 iter.next();
             }
             iter.status().unwrap();
-            assert!(remaining > 0, "namespace {prefix} still holds the survivor's keys");
+            assert_eq!(seen, alive, "namespace {prefix} holds exactly root b's published ids");
         }
 
         // Root b's states answer exactly as before the prune.

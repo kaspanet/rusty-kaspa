@@ -303,7 +303,7 @@ mod tests {
     /// Number of raw database keys starting with `prefix`.
     fn count_prefixed(db: &Arc<DB>, prefix: &[u8]) -> usize {
         let mut iter = db.raw_iterator();
-        iter.seek(prefix.to_vec());
+        iter.seek(prefix);
         let mut count = 0;
         while iter.valid() {
             let Some(key) = iter.key() else { break };
@@ -544,8 +544,8 @@ mod tests {
     fn publish_writes_the_record_index() {
         let (_lt, store) = make_store();
         let version = store.allocate().unwrap();
-        store.publish(0, sample_version(version, 42)).unwrap();
         let sample = sample_version(version, 42);
+        store.publish(0, sample.clone()).unwrap();
 
         let prefix: u8 = DatabaseStorePrefixes::DagKnightUmcRecordIndex.into();
         for coord in sample.records.keys() {

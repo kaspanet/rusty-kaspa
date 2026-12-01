@@ -3,7 +3,8 @@
 //!
 //! All multi-byte fields are big-endian, so bytewise order equals numeric order.
 //! Versions are stored reversed (`u64::MAX - version`), so a forward scan at one
-//! coordinate or k-partition yields its records newest first. `k` is `KType` (`u16`,
+//! coordinate or k-partition yields its records newest first; the record index
+//! ([`RecordIndexKey`]) alone stores its version ascending. `k` is `KType` (`u16`,
 //! two bytes). Namespace prefix bytes come from the `DatabaseStorePrefixes` registry.
 
 use zerocopy::byteorder::big_endian::{U16, U64};
