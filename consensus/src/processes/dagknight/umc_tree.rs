@@ -54,7 +54,6 @@ pub(crate) mod test_support {
     use kaspa_database::registry::DatabaseStorePrefixes;
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
-    use parking_lot::Mutex;
 
     use super::{Capacities, OpenTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
     use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
@@ -78,7 +77,7 @@ pub(crate) mod test_support {
     /// Publish, from scratch in partition `k`, the one-leaf state a builder
     /// writes for a tree's first leaf (of value `0`) under `anchor`: register
     /// the key, resolve its id, and publish at it; returns that id.
-    pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &mut St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
+    pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
         store.register_version(anchor.clone())?;
         let publishes_at = store.resolve_publish_id(k, &anchor)?;
         let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
@@ -90,7 +89,7 @@ pub(crate) mod test_support {
     /// version map (16 cached anchor entries, 4096 node and 1024 metadata
     /// cache entries). Committed fills in the rig build states into it; the
     /// caller drops the returned lifetime last.
-    pub(crate) fn test_facade() -> (DbLifetime, Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>) {
+    pub(crate) fn test_facade() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>) {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(
             db.clone(),
@@ -100,6 +99,6 @@ pub(crate) mod test_support {
             },
             16,
         );
-        (lt, Arc::new(Mutex::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 }))))
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })))
     }
 }

@@ -42,7 +42,7 @@ use kaspa_database::prelude::{VersionMap, VersionNamespaces};
 use kaspa_database::registry::DatabaseStorePrefixes;
 use kaspa_hashes::Hash;
 use kaspa_smt_store::processor::SmtStores;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::{ops::DerefMut, sync::Arc};
 
 pub struct ConsensusStorage {
@@ -64,7 +64,7 @@ pub struct ConsensusStorage {
     /// UMC tree facade over the same database; its anchor map is a clone of
     /// the coloring store's version map, so one id image covers coloring
     /// registrations and published states.
-    pub umc_tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+    pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 
     // Append-only stores
     pub topology_ghostdag_store: Arc<DbGhostdagStore>,
@@ -290,11 +290,8 @@ impl ConsensusStorage {
             },
             ANCHOR_CACHE_ENTRIES,
         );
-        let umc_tree_store = Arc::new(Mutex::new(UmcTreeStores::new(
-            db.clone(),
-            conflict_zone_versions.clone(),
-            Capacities { nodes: 256, metadata: 256 },
-        )));
+        let umc_tree_store =
+            Arc::new(UmcTreeStores::new(db.clone(), conflict_zone_versions.clone(), Capacities { nodes: 256, metadata: 256 }));
         let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build(), conflict_zone_versions));
 
         Arc::new(Self {

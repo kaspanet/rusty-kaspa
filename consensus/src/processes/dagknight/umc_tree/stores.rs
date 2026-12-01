@@ -1,68 +1,35 @@
 //! Bounded-memory UMC tree store with transparent DB fallback: the production
 //! singleton across all k.
 //!
-//! A concrete struct (like `SmtStores`), single-writer: `begin` takes `&mut self`
-//! and yields one builder at a time. Callers wrap in `RwLock` when parallel
-//! readers appear, as consensus storage already does for its stores.
+//! A concrete struct (like `SmtStores`) shared as `Arc<UmcTreeStores>`: the db
+//! level is safe for concurrent use on its own, and the two bounded caches sit
+//! behind one interior lock that a publish also holds across its DB batch, so
+//! a cache probe never lands between the batch commit and the matching
+//! write-through.
 //!
 //! # Newest-suffix invariant
 //!
-//! The caches are designed so that, for every coordinate `(k, h, j)`, the set of
-//! versions retained in the node cache is an up-set of that coordinate's
-//! published history ordered by version: if version V at `(k, h, j)` is cached,
-//! then every published version V' > V at that coordinate is also cached.
-//! Equivalently, the first entry of the coordinate's newest-first cache range is
-//! the coordinate's globally newest published record, so
-//! [`UmcTreeStores::latest_node`] may return a cache hit as authoritative
-//! without consulting the DB. It rests on:
+//! For every coordinate, the versions retained in the node cache are the
+//! newest suffix of that coordinate's published history, so a cache hit of
+//! [`UmcTreeStores::latest_node`] is authoritative without consulting the DB;
+//! the metadata cache satisfies the analogous per-k property for
+//! `latest_version`. Publish maintains the suffix by write-through on commit
+//! and globally version-ordered eviction, and an insert below the cache's
+//! current minimum version is refused admission, so a late publish of an old
+//! registered id simply stays DB-only. Reads never refill the caches, so
+//! after a restart every record is DB-only until republished; a miss is
+//! always answered by the DB's newest-first range scan.
 //!
-//! 1. **Write-through on publish.** Every record and the metadata of a published
-//!    version are inserted into the caches in the same `publish` call that
-//!    commits the DB batch. No published record is ever DB-only while its
-//!    version could still be cached.
-//! 2. **Version-ordered eviction.** Both capacity eviction and
-//!    `BoundedCache::evict_below_version` remove the globally lowest-version
-//!    entries first. A higher version at any coordinate is never evicted before
-//!    a lower one, so per-coordinate eviction always carves a prefix
-//!    (oldest-first) out of the coordinate's history and what remains is an
-//!    up-set.
-//! 3. **Admission guard.** An insert whose version is strictly below the cache's
-//!    current global minimum version is not admitted: it would itself be the
-//!    next eviction candidate, and admitting it could leave an older version
-//!    cached while a newer version of the same coordinate lives only in the DB.
-//!    A late publish of an old registered id may be refused admission; it stays
-//!    DB-only and reads of it fall back to the DB, exactly the situation the
-//!    guard exists for.
-//! 4. **No read-refill, cold start.** Reads do not insert into the caches, so
-//!    only write-through inserts contend with eviction. After a restart the
-//!    caches are empty and all published records are DB-only; the weaker
-//!    post-restart invariant (an up-set of versions written since the last
-//!    clear) plus DB fallback keeps reads correct. A cache miss is always
-//!    answered by the DB range scan (`seek_latest` + coordinate-prefix walk),
-//!    the same newest-first query shape at both levels, so fallback needs no
-//!    extra machinery.
-//!
-//! The metadata cache satisfies the analogous per-k property
-//! (`latest_version(k)` cache hit is authoritative) by the same argument with
-//! `VersionKey`.
-//!
-//! Never evicted: the open builder's working buffer lives in the builder and
-//! never enters the store (evicting or persisting it piecemeal would expose a
-//! partial state and break publish atomicity). Version ids come from the
-//! caller: the coloring registration's id, whose marker commits with the
-//! coloring insert, or a transient reservation off the shared id image, which
-//! commits no marker and publishes nothing.
-//!
-//! Anchor entries live in a `VersionMap` cloned from the coloring store's map
-//! (one id image over the conflict-zone namespaces); unlike the record
-//! caches, its eviction order is unspecified and a read refills it. An
-//! evicted entry costs one DB point get, on the read that brings it back into
-//! the cache.
+//! The open builder's working buffer never enters the store, so eviction
+//! cannot expose a partial state. Anchor entries live in a `VersionMap`
+//! cloned from the coloring store's map (one id image over the conflict-zone
+//! namespaces); a read refills that map's own cache.
 
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
 use kaspa_database::prelude::{DB, StoreResult, VersionMap};
+use parking_lot::Mutex;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::builder::{OpenTree, TreeBuilder};
@@ -89,6 +56,13 @@ pub struct Capacities {
 pub struct UmcTreeStores<T, S> {
     /// DB level answering every cache miss.
     db: DbUmcTreeStore<T, S>,
+    /// Both bounded caches under one lock, so a publish's commit and
+    /// write-through are atomic against every probe.
+    caches: Mutex<Caches<T, S>>,
+}
+
+/// The facade's node-record and version-metadata caches, locked together.
+struct Caches<T, S> {
     /// Node-record cache; a miss falls back to a DB point get.
     nodes: BoundedCache<NodeKey, NodeRecord<T, S>>,
     /// Version-metadata cache; a miss falls back to a DB point get.
@@ -103,8 +77,10 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: Capacities) -> Self {
         Self {
             db: DbUmcTreeStore::new(db, anchors),
-            nodes: BoundedCache::new(capacities.nodes),
-            versions: BoundedCache::new(capacities.metadata),
+            caches: Mutex::new(Caches {
+                nodes: BoundedCache::new(capacities.nodes),
+                versions: BoundedCache::new(capacities.metadata),
+            }),
         }
     }
 
@@ -112,18 +88,16 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// published state named by `open.extends`, publishing at
     /// `open.publishes_at`; panics on an unknown anchor version. The builder
     /// captures `k` and routes every query through it.
-    pub fn begin(&mut self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
+    pub fn begin(&self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
         TreeBuilder::begin(self, k, open)
     }
 
-    /// Test hook: erases a published state's metadata, leaving its
-    /// registration and node records in place, so the id reads exactly like a
-    /// registration whose state never published (the crash-hole shape). Scope:
-    /// evicts cached metadata below `version + 1` and deletes the record, so
-    /// the hole is simulated for the id and anything cached beneath it.
+    /// Test hook: erases a published state's metadata, leaving its registration
+    /// and node records in place, so the id reads exactly like a registration
+    /// whose state never published (the crash-hole shape).
     #[cfg(test)]
-    pub fn erase_published_state(&mut self, k: KType, version: u64) -> StoreResult<()> {
-        self.versions.evict_below_version(version.saturating_add(1));
+    pub fn erase_published_state(&self, k: KType, version: u64) -> StoreResult<()> {
+        self.caches.lock().versions.evict_below_version(version.saturating_add(1));
         self.db.erase_state_metadata(k, version)
     }
 }
@@ -135,7 +109,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
         let key = NodeKey::new(self.db.node_prefix, k, node.h, node.j, node.version);
-        if let Some(record) = self.nodes.get(&key) {
+        if let Some(record) = self.caches.lock().nodes.get(&key) {
             return Ok(Some(record.clone()));
         }
         self.db.get_node(k, node)
@@ -144,7 +118,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
     fn latest_node(&self, k: KType, coord: NodeCoord) -> StoreResult<Option<VersionedNode<T, S>>> {
         let seek = NodeKey::seek_latest(self.db.node_prefix, k, coord.h, coord.j);
         // Cache hit is authoritative per the newest-suffix invariant.
-        if let Some((key, record)) = self.nodes.latest_matching(&seek, NodeKey::COORDINATE_PREFIX_LEN) {
+        if let Some((key, record)) = self.caches.lock().nodes.latest_matching(&seek, NodeKey::COORDINATE_PREFIX_LEN) {
             return Ok(Some(VersionedNode { version: key.version(), record: record.clone() }));
         }
         self.db.latest_node(k, coord)
@@ -152,7 +126,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
 
     fn metadata(&self, k: KType, version: u64) -> StoreResult<Option<VersionMetadata>> {
         let key = VersionKey::new(self.db.version_prefix, k, version);
-        if let Some(metadata) = self.versions.get(&key) {
+        if let Some(metadata) = self.caches.lock().versions.get(&key) {
             return Ok(Some(metadata.clone()));
         }
         self.db.metadata(k, version)
@@ -161,7 +135,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
     fn latest_version(&self, k: KType) -> StoreResult<Option<u64>> {
         let seek = VersionKey::seek_latest(self.db.version_prefix, k);
         // Cache hit is authoritative per the per-k analogue of the invariant.
-        if let Some((key, _)) = self.versions.latest_matching(&seek, VersionKey::K_PREFIX_LEN) {
+        if let Some((key, _)) = self.caches.lock().versions.latest_matching(&seek, VersionKey::K_PREFIX_LEN) {
             return Ok(Some(key.version()));
         }
         self.db.latest_version(k)
@@ -183,14 +157,17 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
         self.db.anchors.reserve()
     }
 
-    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
+    fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
+        // One lock across the batch and the write-through: no probe lands
+        // between the commit and the matching cache inserts.
+        let mut caches = self.caches.lock();
         // DB batch first; a failed batch exposes no new state.
         let version = self.db.commit_publish(k, &publish)?;
         // Write-through inserts; eviction is a pure drop because the DB copy is durable.
         for (coord, record) in publish.records {
-            self.nodes.insert(NodeKey::new(self.db.node_prefix, k, coord.h, coord.j, version), record);
+            caches.nodes.insert(NodeKey::new(self.db.node_prefix, k, coord.h, coord.j, version), record);
         }
-        self.versions.insert(VersionKey::new(self.db.version_prefix, k, version), publish.metadata);
+        caches.versions.insert(VersionKey::new(self.db.version_prefix, k, version), publish.metadata);
         Ok(version)
     }
 }
@@ -228,14 +205,14 @@ mod tests {
     }
 
     /// Open a builder at a freshly allocated unanchored id.
-    fn begin_fresh<St: UmcTreeStore<u64, i64>>(store: &mut St, k: KType, extends: Option<u64>) -> TreeBuilder<'_, u64, i64, St> {
+    fn begin_fresh<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, extends: Option<u64>) -> TreeBuilder<'_, u64, i64, St> {
         let publishes_at = store.allocate().unwrap();
         TreeBuilder::begin(store, k, OpenTree { extends, publishes_at })
     }
 
     /// Publish one version anchoring at `anchor` and appending the new leaves
     /// `first..=last` (inherited ones are already in the anchor).
-    fn publish_leaves<St: UmcTreeStore<u64, i64>>(store: &mut St, k: KType, anchor: Option<u64>, first: u64, last: u64) -> u64 {
+    fn publish_leaves<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: Option<u64>, first: u64, last: u64) -> u64 {
         let mut b = begin_fresh(store, k, anchor);
         for value in first..=last {
             b.append_leaf(value);
@@ -248,11 +225,11 @@ mod tests {
     #[test]
     fn publish_write_through_evict_then_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 2, 1, 0);
+        let stores = facade(db, 2, 1, 0);
         let mut anchor = None;
         let mut versions = Vec::new();
         for value in 0..4u64 {
-            let version = publish_leaves(&mut stores, 0, anchor, value, value);
+            let version = publish_leaves(&stores, 0, anchor, value, value);
             versions.push(version);
             anchor = Some(version);
         }
@@ -268,13 +245,13 @@ mod tests {
     #[test]
     fn latest_node_cache_hit_authoritative() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut facade = facade(db, 100, 100, 0);
-        let mut memory = MemoryUmcTreeStore::<u64, i64>::new();
+        let facade = facade(db, 100, 100, 0);
+        let memory = MemoryUmcTreeStore::<u64, i64>::new();
         let mut anchor_f = None;
         let mut anchor_m = None;
         for step in 0..3u64 {
-            anchor_f = Some(publish_leaves(&mut facade, 2, anchor_f, step * 2, step * 2 + 1));
-            anchor_m = Some(publish_leaves(&mut memory, 2, anchor_m, step * 2, step * 2 + 1));
+            anchor_f = Some(publish_leaves(&facade, 2, anchor_f, step * 2, step * 2 + 1));
+            anchor_m = Some(publish_leaves(&memory, 2, anchor_m, step * 2, step * 2 + 1));
         }
         for coord in [NodeCoord { h: 0, j: 0 }, NodeCoord { h: 0, j: 1 }, NodeCoord { h: 1, j: 0 }] {
             let f = facade.latest_node(2, coord).unwrap().map(|vn| vn.version);
@@ -292,21 +269,21 @@ mod tests {
     #[test]
     fn two_ks_one_facade() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 100, 100, 0);
+        let stores = facade(db, 100, 100, 0);
         let v0 = {
-            let mut b = begin_fresh(&mut stores, 0, None);
+            let mut b = begin_fresh(&stores, 0, None);
             b.append_leaf(10);
             b.append_leaf(11);
             b.range_add(0, 2, 5);
             b.publish().unwrap()
         };
-        let w0 = publish_leaves(&mut stores, 1, None, 20, 21);
+        let w0 = publish_leaves(&stores, 1, None, 20, 21);
         assert_eq!(stores.scores(0, v0).unwrap(), leaf_scores(&[(10, 5), (11, 5)]));
         assert_eq!(stores.scores(1, w0).unwrap(), leaf_scores(&[(20, 0), (21, 0)]));
         assert_eq!(stores.latest_version(0).unwrap(), Some(v0));
         assert_eq!(stores.latest_version(1).unwrap(), Some(w0));
         // k1 extends its own anchor without seeing k0's leaves.
-        let w1 = publish_leaves(&mut stores, 1, Some(w0), 22, 22);
+        let w1 = publish_leaves(&stores, 1, Some(w0), 22, 22);
         assert_eq!(stores.scores(1, w1).unwrap(), leaf_scores(&[(20, 0), (21, 0), (22, 0)]));
         assert_eq!(stores.scores(0, v0).unwrap(), leaf_scores(&[(10, 5), (11, 5)]));
     }
@@ -316,9 +293,9 @@ mod tests {
     #[should_panic(expected = "unknown anchor version")]
     fn anchor_from_other_k_rejected() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 100, 100, 0);
-        let v0 = publish_leaves(&mut stores, 0, None, 0, 0);
-        let _ = publish_leaves(&mut stores, 1, Some(v0), 5, 5);
+        let stores = facade(db, 100, 100, 0);
+        let v0 = publish_leaves(&stores, 0, None, 0, 0);
+        let _ = publish_leaves(&stores, 1, Some(v0), 5, 5);
     }
 
     /// Metadata eviction is transparent: an evicted version's metadata is
@@ -326,10 +303,10 @@ mod tests {
     #[test]
     fn metadata_eviction_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 100, 1, 0);
-        let v0 = publish_leaves(&mut stores, 0, None, 0, 0);
-        let v1 = publish_leaves(&mut stores, 0, Some(v0), 1, 1);
-        let v2 = publish_leaves(&mut stores, 0, Some(v1), 2, 2);
+        let stores = facade(db, 100, 1, 0);
+        let v0 = publish_leaves(&stores, 0, None, 0, 0);
+        let v1 = publish_leaves(&stores, 0, Some(v0), 1, 1);
+        let v2 = publish_leaves(&stores, 0, Some(v1), 2, 2);
         assert_eq!(stores.metadata(0, v0).unwrap().map(|m| m.blue_count), Some(1));
         assert_eq!(stores.metadata(0, v1).unwrap().map(|m| m.blue_count), Some(2));
         assert_eq!(stores.metadata(0, v2).unwrap().map(|m| m.blue_count), Some(3));
@@ -340,8 +317,8 @@ mod tests {
     #[test]
     fn unknown_version_reads_error() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 10, 10, 0);
-        let v0 = publish_leaves(&mut stores, 0, None, 1, 1);
+        let stores = facade(db, 10, 10, 0);
+        let v0 = publish_leaves(&stores, 0, None, 1, 1);
         let error = stores.minimum_score(0, v0 + 1).unwrap_err();
         assert!(matches!(error, StoreError::DataInconsistency(ref message) if message.contains("unknown umc version")));
         let error = stores.scores(0, v0 + 1).unwrap_err();
@@ -357,14 +334,14 @@ mod tests {
     #[test]
     fn eviction_never_touches_open_buffer() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 3, 3, 0);
+        let stores = facade(db, 3, 3, 0);
         // Churn the caches with earlier publishes.
         let mut anchor = None;
         for value in 0..4u64 {
-            anchor = Some(publish_leaves(&mut stores, 0, anchor, value, value));
+            anchor = Some(publish_leaves(&stores, 0, anchor, value, value));
         }
         let version = {
-            let mut b = begin_fresh(&mut stores, 0, anchor);
+            let mut b = begin_fresh(&stores, 0, anchor);
             for value in 100..112u64 {
                 b.append_leaf(value);
             }
@@ -383,12 +360,12 @@ mod tests {
     #[test]
     fn root_record_eviction_db_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 3, 2, 0);
+        let stores = facade(db, 3, 2, 0);
         // v0: six leaves under a height-3 root (eleven records, over capacity).
-        let v0 = publish_leaves(&mut stores, 0, None, 0, 5);
+        let v0 = publish_leaves(&stores, 0, None, 0, 5);
         // v1: two more leaves plus a root-wide addition; its inserts evict every v0 record.
         let v1 = {
-            let mut b = begin_fresh(&mut stores, 0, Some(v0));
+            let mut b = begin_fresh(&stores, 0, Some(v0));
             b.append_leaf(6);
             b.append_leaf(7);
             b.range_add(0, 8, 5);
@@ -396,7 +373,7 @@ mod tests {
         };
         // v2: root growth to height 4, two more leaves, another root-wide addition.
         let v2 = {
-            let mut b = begin_fresh(&mut stores, 0, Some(v1));
+            let mut b = begin_fresh(&stores, 0, Some(v1));
             b.append_leaf(8);
             b.append_leaf(9);
             b.range_add(0, 10, 3);
@@ -416,10 +393,12 @@ mod tests {
         assert_eq!(stores.latest_node(0, NodeCoord { h: 2, j: 1 }).unwrap().unwrap().version, v1);
         assert_eq!(stores.latest_node(0, NodeCoord { h: 1, j: 1 }).unwrap().unwrap().version, v0);
         // Clear both caches entirely: every answer must come from the DB alone.
-        stores.nodes.evict_below_version(u64::MAX);
-        stores.versions.evict_below_version(u64::MAX);
-        assert_eq!(stores.nodes.len(), 0);
-        assert_eq!(stores.versions.len(), 0);
+        {
+            let mut caches = stores.caches.lock();
+            caches.nodes.evict_below_version(u64::MAX);
+            caches.versions.evict_below_version(u64::MAX);
+            assert_eq!((caches.nodes.len(), caches.versions.len()), (0, 0));
+        }
         assert_eq!(stores.scores(0, v0).unwrap(), v0_scores);
         assert_eq!(stores.scores(0, v1).unwrap(), v1_scores);
         assert_eq!(stores.scores(0, v2).unwrap(), v2_scores);
@@ -428,7 +407,7 @@ mod tests {
         assert_eq!(stores.latest_node(0, NodeCoord { h: 2, j: 1 }).unwrap().unwrap().version, v1);
         // A builder anchored at the evicted v1 branch (not the newest v2) continues correctly.
         let v3 = {
-            let mut b = begin_fresh(&mut stores, 0, Some(v1));
+            let mut b = begin_fresh(&stores, 0, Some(v1));
             b.append_leaf(10);
             b.range_add(0, 9, 1);
             b.publish().unwrap()
@@ -447,13 +426,13 @@ mod tests {
     #[test]
     fn same_coordinate_publishes_never_stale_at_capacity_one() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 1, 1, 0);
-        let v0 = publish_leaves(&mut stores, 0, None, 0, 1);
+        let stores = facade(db, 1, 1, 0);
+        let v0 = publish_leaves(&stores, 0, None, 0, 1);
         let mut anchor = Some(v0);
         for step in 1..=12u64 {
             // Each publish adds one to leaf 0 only, rewriting coordinate (0, 0).
             let version = {
-                let mut b = begin_fresh(&mut stores, 0, anchor);
+                let mut b = begin_fresh(&stores, 0, anchor);
                 b.range_add(0, 1, 1);
                 b.publish().unwrap()
             };
@@ -482,7 +461,7 @@ mod tests {
     #[test]
     fn cleared_caches_anchor_builder_descends_via_db() {
         /// Eight leaves plus a root-wide lazy addition, published from scratch.
-        fn build_v0<St: UmcTreeStore<u64, i64>>(store: &mut St, k: KType) -> u64 {
+        fn build_v0<St: UmcTreeStore<u64, i64>>(store: &St, k: KType) -> u64 {
             let mut b = begin_fresh(store, k, None);
             for value in 0..8u64 {
                 b.append_leaf(value);
@@ -491,7 +470,7 @@ mod tests {
             b.publish().unwrap()
         }
         /// An append through the evicted anchor, a range addition and hole repair.
-        fn build_v1<St: UmcTreeStore<u64, i64>>(store: &mut St, k: KType, anchor: Option<u64>) -> u64 {
+        fn build_v1<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: Option<u64>) -> u64 {
             let mut b = begin_fresh(store, k, anchor);
             b.append_leaf(8);
             b.range_add(0, 9, 2);
@@ -499,18 +478,20 @@ mod tests {
             b.publish().unwrap()
         }
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 4, 2, 0);
-        let mut oracle = MemoryUmcTreeStore::<u64, i64>::new();
-        let v0 = build_v0(&mut stores, 0);
-        let o0 = build_v0(&mut oracle, 0);
+        let stores = facade(db, 4, 2, 0);
+        let oracle = MemoryUmcTreeStore::<u64, i64>::new();
+        let v0 = build_v0(&stores, 0);
+        let o0 = build_v0(&oracle, 0);
         assert_eq!(v0, o0);
         // Evict everything the builder is about to lazily load, metadata included.
-        stores.nodes.evict_below_version(u64::MAX);
-        stores.versions.evict_below_version(u64::MAX);
-        assert_eq!(stores.nodes.len(), 0);
-        assert_eq!(stores.versions.len(), 0);
-        let v1 = build_v1(&mut stores, 0, Some(v0));
-        let o1 = build_v1(&mut oracle, 0, Some(o0));
+        {
+            let mut caches = stores.caches.lock();
+            caches.nodes.evict_below_version(u64::MAX);
+            caches.versions.evict_below_version(u64::MAX);
+            assert_eq!((caches.nodes.len(), caches.versions.len()), (0, 0));
+        }
+        let v1 = build_v1(&stores, 0, Some(v0));
+        let o1 = build_v1(&oracle, 0, Some(o0));
         assert_eq!(v1, o1);
         assert_eq!(stores.scores(0, v1).unwrap(), oracle.scores(0, o1).unwrap());
         assert_eq!(stores.minimum_score(0, v1).unwrap(), oracle.minimum_score(0, o1).unwrap());
@@ -527,10 +508,10 @@ mod tests {
     #[test]
     fn cross_k_eviction_keeps_cold_k_correct() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 2, 1, 0);
+        let stores = facade(db, 2, 1, 0);
         // k1 publishes first and then goes cold.
         let w0 = {
-            let mut b = begin_fresh(&mut stores, 1, None);
+            let mut b = begin_fresh(&stores, 1, None);
             b.append_leaf(20);
             b.append_leaf(21);
             b.range_add(0, 2, 4);
@@ -541,7 +522,7 @@ mod tests {
         let mut hot_last = None;
         for step in 0..6u64 {
             let version = {
-                let mut b = begin_fresh(&mut stores, 0, anchor);
+                let mut b = begin_fresh(&stores, 0, anchor);
                 b.append_leaf(100 + step);
                 b.range_add(0, 1 + step, 1);
                 b.publish().unwrap()
@@ -555,7 +536,7 @@ mod tests {
         assert_eq!(stores.latest_version(1).unwrap(), Some(w0));
         assert_eq!(stores.latest_node(1, NodeCoord { h: 0, j: 0 }).unwrap().unwrap().version, w0);
         // k1 continues from its own anchor; k0 is unaffected.
-        let w1 = publish_leaves(&mut stores, 1, Some(w0), 22, 22);
+        let w1 = publish_leaves(&stores, 1, Some(w0), 22, 22);
         assert_eq!(stores.scores(1, w1).unwrap(), leaf_scores(&[(20, 4), (21, 4), (22, 0)]));
         assert_eq!(stores.scores(1, w0).unwrap(), leaf_scores(&[(20, 4), (21, 4)]));
         assert_eq!(stores.latest_version(1).unwrap(), Some(w1));
@@ -592,8 +573,8 @@ mod tests {
             }
         }
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 5, 2, 4);
-        let mut oracle = MemoryUmcTreeStore::<u64, i64>::new();
+        let stores = facade(db, 5, 2, 4);
+        let oracle = MemoryUmcTreeStore::<u64, i64>::new();
         let mut rng = Rng(0x5EED_CAFE_F00D_1234);
         let mut anchor = None;
         let mut next_value = 0u64;
@@ -674,7 +655,7 @@ mod tests {
     #[test]
     fn anchor_cache_write_through_then_db_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 100, 100, 2);
+        let stores = facade(db, 100, 100, 2);
         let keys = [
             anchor_key(AnchorInput { root: 1, pov: 1, k: 0 }),
             anchor_key(AnchorInput { root: 1, pov: 2, k: 0 }),
@@ -682,7 +663,7 @@ mod tests {
         ];
         let mut versions = Vec::new();
         for key in &keys {
-            versions.push(register(&mut stores, 0, key.clone()).unwrap());
+            versions.push(register(&stores, 0, key.clone()).unwrap());
         }
         assert_eq!(
             keys.iter().filter(|key| stores.db.anchors.is_cached(key)).count(),
@@ -697,12 +678,12 @@ mod tests {
         assert!(stores.db.anchors.is_cached(evicted), "a read refills the cache");
 
         let resumed = stores.resolve_anchor(&keys[0]).unwrap().unwrap();
-        let continued = publish_leaves(&mut stores, 0, Some(resumed), 10, 10);
+        let continued = publish_leaves(&stores, 0, Some(resumed), 10, 10);
         assert_eq!(stores.scores(0, continued).unwrap(), leaf_scores(&[(0, 0), (10, 0)]));
 
         let (uncached, &uncached_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.anchors.is_cached(key)).unwrap();
         let latest = stores.latest_version(0).unwrap();
-        let error = register(&mut stores, 0, uncached.clone()).unwrap_err();
+        let error = register(&stores, 0, uncached.clone()).unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
         assert_eq!(stores.resolve_anchor(uncached).unwrap(), Some(uncached_version));
         assert_eq!(stores.latest_version(0).unwrap(), latest, "a rejected publish exposes no version");
@@ -715,7 +696,7 @@ mod tests {
     fn anchors_survive_restart() {
         /// Publish, in partition 2, state `version` extended by one leaf of value `3`
         /// and a range addition of `1` over both leaves; returns the new version.
-        fn extend(store: &mut impl UmcTreeStore<u64, i64>, version: u64) -> u64 {
+        fn extend(store: &impl UmcTreeStore<u64, i64>, version: u64) -> u64 {
             let mut b = begin_fresh(store, 2, Some(version));
             b.append_leaf(3);
             b.range_add(0, 1, 1);
@@ -723,17 +704,17 @@ mod tests {
         }
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let key = anchor_key(AnchorInput { root: 7, pov: 9, k: 2 });
-        let mut oracle = MemoryUmcTreeStore::<u64, i64>::new();
-        let mut first = facade(db.clone(), 1, 1, 1);
-        let published = register(&mut first, 2, key.clone()).unwrap();
-        let oracle_published = register(&mut oracle, 2, key.clone()).unwrap();
+        let oracle = MemoryUmcTreeStore::<u64, i64>::new();
+        let first = facade(db.clone(), 1, 1, 1);
+        let published = register(&first, 2, key.clone()).unwrap();
+        let oracle_published = register(&oracle, 2, key.clone()).unwrap();
         assert_eq!(published, oracle_published);
         drop(first);
 
-        let mut restarted = facade(db, 1, 1, 1);
+        let restarted = facade(db, 1, 1, 1);
         assert_eq!(restarted.resolve_anchor(&key).unwrap(), Some(published));
-        let extended = extend(&mut restarted, published);
-        let oracle_extended = extend(&mut oracle, oracle_published);
+        let extended = extend(&restarted, published);
+        let oracle_extended = extend(&oracle, oracle_published);
         assert_eq!(restarted.scores(2, extended).unwrap(), oracle.scores(2, oracle_extended).unwrap());
         drop(restarted);
         drop(lt);
@@ -769,7 +750,7 @@ mod tests {
     #[test]
     fn late_publish_of_older_id_stays_db_only() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = facade(db, 2, 1, 4);
+        let stores = facade(db, 2, 1, 4);
         // Burn ids 0 through 4 so the registered ids sit clearly above the cache floor.
         for pov in 3..8u64 {
             stores.register_version(anchor_key(AnchorInput { root: 1, pov, k: 0 })).unwrap();
@@ -782,21 +763,30 @@ mod tests {
         let new_id = stores.register_version(newer.clone()).unwrap();
         assert!(old_id < mid_id && mid_id < new_id);
 
-        let publish_leaf = |stores: &mut Facade, key: ConflictZoneColoringKey, leaf: u64| {
+        let publish_leaf = |stores: &Facade, key: ConflictZoneColoringKey, leaf: u64| {
             let publishes_at = stores.resolve_publish_id(0, &key).unwrap();
             let mut b = stores.begin(0, OpenTree { extends: None, publishes_at });
             b.append_leaf(leaf);
             b.publish().unwrap()
         };
-        assert_eq!(publish_leaf(&mut stores, newer.clone(), 30), new_id);
-        assert_eq!(publish_leaf(&mut stores, middle, 20), mid_id);
-        assert_eq!(publish_leaf(&mut stores, older.clone(), 10), old_id);
+        assert_eq!(publish_leaf(&stores, newer.clone(), 30), new_id);
+        assert_eq!(publish_leaf(&stores, middle, 20), mid_id);
+        assert_eq!(publish_leaf(&stores, older.clone(), 10), old_id);
 
         // The older publish was refused admission: its records and metadata are DB-only.
-        assert!(stores.nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, old_id)).is_none(), "not in the node cache");
-        assert!(stores.versions.get(&VersionKey::new(stores.db.version_prefix, 0, old_id)).is_none(), "not in the metadata cache");
+        assert!(
+            stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, old_id)).is_none(),
+            "not in the node cache"
+        );
+        assert!(
+            stores.caches.lock().versions.get(&VersionKey::new(stores.db.version_prefix, 0, old_id)).is_none(),
+            "not in the metadata cache"
+        );
         // The newer publishes were admitted, so the refusal is about the old id.
-        assert!(stores.nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, mid_id)).is_some(), "the newer publish is cached");
+        assert!(
+            stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, mid_id)).is_some(),
+            "the newer publish is cached"
+        );
 
         // Every read of the older state is still served, through the DB fallback.
         assert_eq!(stores.resolve_anchor(&older).unwrap(), Some(old_id));

@@ -82,8 +82,8 @@ impl<T, S> DbUmcTreeStore<T, S> {
 impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
     /// Commit one publication atomically: node puts and the metadata put,
     /// keyed by the state's `version`, in a single `WriteBatch`. An id that
-    /// already names a published state of this `k` is `KeyAlreadyExists` before
-    /// anything is written — the one-publish-per-id edge guard.
+    /// already names a published state of this `k` is `KeyAlreadyExists` with
+    /// nothing written.
     pub(crate) fn commit_publish(&self, k: KType, publish: &PublishedVersion<T, S>) -> StoreResult<u64> {
         if self.metadata(k, publish.version)?.is_some() {
             return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", publish.version)));
@@ -191,7 +191,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
         self.anchors.reserve()
     }
 
-    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
+    fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
         self.commit_publish(k, &publish)
     }
 }
@@ -259,7 +259,7 @@ mod tests {
     /// traversal methods.
     #[test]
     fn put_get_roundtrip() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let version = store.allocate().unwrap();
         assert_eq!(version, 0, "the first allocation takes the first id");
         assert_eq!(store.publish(0, sample_version(version, 42)).unwrap(), version);
@@ -278,7 +278,7 @@ mod tests {
     /// latest_node returns the newest record of a coordinate; older versions stay readable.
     #[test]
     fn latest_node_newest_first() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let first = store.allocate().unwrap();
         store.publish(0, sample_version(first, 10)).unwrap();
         let second = store.allocate().unwrap();
@@ -299,7 +299,7 @@ mod tests {
     /// keeps its own metadata and latest version.
     #[test]
     fn per_k_isolation() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let v0 = store.allocate().unwrap();
         store.publish(0, sample_version(v0, 100)).unwrap();
         let v1 = store.allocate().unwrap();
@@ -319,7 +319,7 @@ mod tests {
     #[test]
     fn allocated_id_publish_resumes_from_markers() {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut store = Store::new(db.clone(), version_map(db.clone(), 0));
+        let store = Store::new(db.clone(), version_map(db.clone(), 0));
         // Five registrations burn ids 0 through 4.
         for pov in 0..5u64 {
             store.register_version(anchor_key(AnchorInput { root: 1, pov, k: 0 })).unwrap();
@@ -349,7 +349,7 @@ mod tests {
     /// the record's key coordinates (k, h, j, version).
     #[test]
     fn decode_error_carries_key_context() {
-        let (_lt, mut store) = make_store();
+        let (_lt, store) = make_store();
         let version = store.allocate().unwrap();
         store.publish(0, sample_version(version, 42)).unwrap();
         // Corrupt the leaf record value of (k 0, h 0, j 0, version 0) with an
@@ -373,7 +373,7 @@ mod tests {
     fn publish_at_the_registered_id() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let key = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
-        let mut store = Store::new(db.clone(), version_map(db, 0));
+        let store = Store::new(db.clone(), version_map(db, 0));
         let id = store.register_version(key.clone()).unwrap();
         assert_eq!(id, 0);
         assert_eq!(store.resolve_publish_id(0, &key).unwrap(), id, "the unpublished id resolves");

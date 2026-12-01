@@ -8,7 +8,7 @@ use criterion::{Criterion, SamplingMode, black_box, criterion_group, criterion_m
 use kaspa_consensus_core::{KType, blockhash::ORIGIN, header::Header};
 use kaspa_hashes::Hash;
 use kaspa_math::Uint192;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use kaspa_consensus::{
     model::{
@@ -112,7 +112,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
             },
             16,
         );
-        (lt, Arc::new(Mutex::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 }))))
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })))
     };
 
     let dk_executor = DagknightExecutor {
@@ -143,7 +143,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
         builder.add_block_with_selected_parent(DagBlock::new(block.hash, block.parents.clone()), block.selected_parent);
     }
 
-    // Run dagknight on tips — this triggers tie_breaking internally
+    // Run dagknight on tips; this triggers tie_breaking internally
     let dk_data = dk_executor.dagknight(&tips);
 
     (dk_data.selected_parent, dk_data.conflict_ordered_parents.len())

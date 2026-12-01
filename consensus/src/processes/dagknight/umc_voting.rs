@@ -32,7 +32,7 @@ pub struct UmcVotingContext<'a> {
     pub conflict_genesis: Hash,
     /// Tips of the subgroup being evaluated (virtual block conditioned on these).
     pub subgroup: &'a [Hash],
-    /// The k-coloring data of the virtual GD — head of the virtual GD chain.
+    /// The k-coloring data of the virtual GD: head of the virtual GD chain.
     pub virtual_cd: &'a ColoringData,
     /// The rank `k` under test.
     pub k: KType,
@@ -64,7 +64,6 @@ pub struct CascadeResult {
 }
 
 #[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)]
 pub mod test_fixtures {
     use std::{collections::HashMap, sync::Arc};
 
@@ -75,7 +74,7 @@ pub mod test_fixtures {
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
     use num_traits::Zero;
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::RwLock;
     use serde::Deserialize;
 
     use super::{SignedWork, UmcVotingContext};
@@ -288,7 +287,7 @@ pub mod test_fixtures {
         ///   vote(2)  = +w  future blues +8w, reds {17} = 1w,       8w − 1w ≥ 0
         ///   vote(1)  = +w  future blues +9w, reds {12..17} = 6w,   9w − 6w ≥ 0
         ///
-        /// (Gray red 8 never votes although it is a red in the futures of 2 (the NCA) — the NCA
+        /// (Gray red 8 never votes although it is a red in the futures of 2 (the NCA); the NCA
         /// filter removes it. Reds come from blocks extending NCA=12
         ///
         /// virtual_score = (10 × +w) + 0 − 6w = 4w
@@ -305,7 +304,7 @@ pub mod test_fixtures {
 
         /// One chain block's coloring arrivals, exactly the events a state build applies:
         /// the block's merged blues beyond its selected parent, the block itself, and the
-        /// reds its own gray bound does not exclude.
+        /// reds of the sides the block does not belong to.
         pub fn block_arrivals(&self, block: Hash) -> Vec<Arrival<Hash, SignedWork>> {
             let cd = self.reader.get_coloring_data(block);
             let work = |hash: Hash| SignedWork::from(calc_work(self.headers.get_bits(hash).unwrap()));
@@ -315,9 +314,11 @@ pub mod test_fixtures {
             }
             events.push(Arrival { block, blue: true, work: work(block) });
             if !cd.mergeset_reds.is_empty() {
-                let gray_bound = self.reachability.get_next_chain_ancestor(block, self.conflict_genesis);
+                let own_side_root = self.reachability.get_next_chain_ancestor(block, self.conflict_genesis);
+                let is_own_side = |hash: Hash| self.reachability.is_chain_ancestor_of(own_side_root, hash);
                 for &red in cd.mergeset_reds.iter() {
-                    if !self.reachability.is_chain_ancestor_of(gray_bound, red) {
+                    // Reds of the block's own chain side are its grays and never vote.
+                    if !is_own_side(red) {
                         events.push(Arrival { block: red, blue: false, work: work(red) });
                     }
                 }
@@ -326,17 +327,18 @@ pub mod test_fixtures {
         }
 
         /// The virtual mergeset's arrivals: the merged blues beyond the selected parent
-        /// and the reds that are not grays of the subgroup's own chain ancestor above
-        /// the conflict genesis.
+        /// and the reds of the sides the subgroup does not belong to.
         pub fn virtual_arrivals(&self) -> Vec<Arrival<Hash, SignedWork>> {
             let work = |hash: Hash| SignedWork::from(calc_work(self.headers.get_bits(hash).unwrap()));
             let mut events = Vec::new();
             for &blue in self.virtual_cd.mergeset_blues.iter().skip(1) {
                 events.push(Arrival { block: blue, blue: true, work: work(blue) });
             }
-            let gray_bound = self.reachability.get_next_chain_ancestor(self.subgroup[0], self.conflict_genesis);
+            let own_side_root = self.reachability.get_next_chain_ancestor(self.subgroup[0], self.conflict_genesis);
+            let is_own_side = |hash: Hash| self.reachability.is_chain_ancestor_of(own_side_root, hash);
             for &red in self.virtual_cd.mergeset_reds.iter() {
-                if !self.reachability.is_chain_ancestor_of(gray_bound, red) {
+                // Reds of the subgroup's own chain side are its grays and never vote.
+                if !is_own_side(red) {
                     events.push(Arrival { block: red, blue: false, work: work(red) });
                 }
             }
@@ -377,18 +379,16 @@ pub mod test_fixtures {
             let (lifetime, tree_store) = test_facade();
             let chain = self.chain();
             let mut state_ids: HashMap<Hash, u64> = HashMap::new();
-            {
-                let mut tree = tree_store.lock();
-                for &block in &chain {
-                    let id = tree.register_version(ConflictZoneColoringKey::new(self.conflict_genesis, block, self.k, false)).unwrap();
-                    let extends = state_ids.get(&self.reader.get_coloring_data(block).selected_parent).copied();
-                    let mut builder = tree.begin(self.k, OpenTree { extends, publishes_at: id });
-                    for arrival in self.block_arrivals(block) {
-                        builder.process_block(arrival, SignedWork::zero(), &self.ancestry_probe());
-                    }
-                    builder.publish().unwrap();
-                    state_ids.insert(block, id);
+            for &block in &chain {
+                let id =
+                    tree_store.register_version(ConflictZoneColoringKey::new(self.conflict_genesis, block, self.k, false)).unwrap();
+                let extends = state_ids.get(&self.reader.get_coloring_data(block).selected_parent).copied();
+                let mut builder = tree_store.begin(self.k, OpenTree { extends, publishes_at: id });
+                for arrival in self.block_arrivals(block) {
+                    builder.process_block(arrival, SignedWork::zero(), &self.ancestry_probe());
                 }
+                builder.publish().unwrap();
+                state_ids.insert(block, id);
             }
             TreeRig { tree_store, state_ids, chain, _lifetime: lifetime }
         }
@@ -398,7 +398,7 @@ pub mod test_fixtures {
     /// state id of every chain block, and the chain the states were built along.
     pub struct TreeRig {
         /// The facade the votes run over.
-        pub tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+        pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
         /// Published state id of every chain block, conflict genesis included.
         pub state_ids: HashMap<Hash, u64>,
         /// The selected-parent chain from the conflict genesis to the virtual selected
@@ -411,7 +411,6 @@ pub mod test_fixtures {
 
 /// Tree-vote tests over the fixture zone: `TreeUmcVoter` and `umc_deficit_work`.
 #[cfg(test)]
-#[allow(clippy::arc_with_non_send_sync)]
 mod tree_voter_tests {
     use std::sync::Arc;
 
@@ -471,7 +470,7 @@ mod tree_voter_tests {
         let ctx = fixture.context();
         let result = voter.vote(&ctx);
 
-        let mut store = MemoryUmcTreeStore::<Hash, SignedWork>::new();
+        let store = MemoryUmcTreeStore::<Hash, SignedWork>::new();
         let probe = fixture.ancestry_probe();
         let publishes_at = store.allocate().unwrap();
         let mut builder = store.begin(fixture.k, OpenTree { extends: None, publishes_at });
@@ -493,7 +492,7 @@ mod tree_voter_tests {
         let fixture = Fixture::new();
         let rig = fixture.tree_rig();
         {
-            let mut tree = rig.tree_store.lock();
+            let tree = &rig.tree_store;
             for &block in rig.chain.iter().skip(1) {
                 let id = rig.state_ids[&block];
                 tree.erase_published_state(fixture.k, id).unwrap();
@@ -529,7 +528,7 @@ mod tree_voter_tests {
         let fixture = Fixture::new();
         let rig = fixture.tree_rig();
         {
-            let mut tree = rig.tree_store.lock();
+            let tree = &rig.tree_store;
             for &block in rig.chain.iter() {
                 let id = rig.state_ids[&block];
                 tree.erase_published_state(fixture.k, id).unwrap();
@@ -552,7 +551,7 @@ mod tree_voter_tests {
         assert_eq!(result.voting_blocks, 16, "the ten chain blues, genesis leaf included, plus the six virtual reds");
         assert_eq!(result.estimated_effort_total, 10, "the ten applied blues, no saved leaves");
 
-        let mut store = MemoryUmcTreeStore::<Hash, SignedWork>::new();
+        let store = MemoryUmcTreeStore::<Hash, SignedWork>::new();
         let probe = fixture.ancestry_probe();
         let publishes_at = store.allocate().unwrap();
         let mut builder = store.begin(fixture.k, OpenTree { extends: None, publishes_at });
@@ -573,7 +572,7 @@ mod tree_voter_tests {
         let rig = fixture.tree_rig();
         let tip_id = rig.state_ids[&fixture.virtual_cd.selected_parent];
         let (before, probe) = {
-            let tree = rig.tree_store.lock();
+            let tree = &rig.tree_store;
             (tree.latest_version(fixture.k).unwrap().expect("the rig published states"), tree.reserve_transient_id().unwrap())
         };
 
@@ -588,7 +587,7 @@ mod tree_voter_tests {
         assert!(result.accepted, "the vote answered");
 
         let (latest, tip_metadata, after) = {
-            let tree = rig.tree_store.lock();
+            let tree = &rig.tree_store;
             let latest = tree.latest_version(fixture.k).unwrap();
             let tip_metadata = tree.metadata(fixture.k, tip_id).unwrap();
             let after = tree.reserve_transient_id().unwrap();
@@ -599,7 +598,7 @@ mod tree_voter_tests {
         assert!(after >= probe + 2, "the vote consumed at least one fresh id off the shared image between the probes");
 
         let published = {
-            let mut tree = rig.tree_store.lock();
+            let tree = &rig.tree_store;
             let id = tree
                 .register_version(ConflictZoneColoringKey::new(fixture.conflict_genesis, 99_u64.into(), fixture.k, false))
                 .unwrap();
@@ -608,8 +607,7 @@ mod tree_voter_tests {
             builder.publish().unwrap()
         };
         assert!(published > after, "a durable registration after the vote lands strictly beyond the transient reservations");
-        let tree = rig.tree_store.lock();
-        assert_eq!(tree.latest_version(fixture.k).unwrap(), Some(published), "the post-vote publish is the newest state");
+        assert_eq!(rig.tree_store.latest_version(fixture.k).unwrap(), Some(published), "the post-vote publish is the newest state");
     }
 
     /// The deficit boundary at k = 4: umc_deficit_work is isqrt(4) units of the genesis
@@ -656,17 +654,15 @@ mod tree_voter_tests {
         let unit = SignedWork::from(calc_work(0x207fffff));
         let (_lifetime, tree_store) = test_facade();
         let id_g = {
-            let mut tree = tree_store.lock();
-            let id_g = tree.register_version(ConflictZoneColoringKey::new(g, g, k, false)).unwrap();
-            let mut builder = tree.begin(k, OpenTree { extends: None, publishes_at: id_g });
+            let id_g = tree_store.register_version(ConflictZoneColoringKey::new(g, g, k, false)).unwrap();
+            let mut builder = tree_store.begin(k, OpenTree { extends: None, publishes_at: id_g });
             builder.process_block(Arrival { block: g, blue: true, work: unit }, SignedWork::zero(), &is_ancestor);
             builder.publish().unwrap();
             id_g
         };
         {
-            let mut tree = tree_store.lock();
-            let id_c = tree.register_version(ConflictZoneColoringKey::new(g, c, k, false)).unwrap();
-            let mut builder = tree.begin(k, OpenTree { extends: Some(id_g), publishes_at: id_c });
+            let id_c = tree_store.register_version(ConflictZoneColoringKey::new(g, c, k, false)).unwrap();
+            let mut builder = tree_store.begin(k, OpenTree { extends: Some(id_g), publishes_at: id_c });
             builder.process_block(Arrival { block: c, blue: true, work: unit }, SignedWork::zero(), &is_ancestor);
             builder.publish().unwrap();
         }

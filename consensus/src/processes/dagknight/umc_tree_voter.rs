@@ -8,7 +8,6 @@ use kaspa_consensus_core::KType;
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
 use num_traits::Zero;
-use parking_lot::Mutex;
 
 use crate::{
     model::{
@@ -30,6 +29,14 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
     SignedWork::from(calc_work(bits) * u64::from(k.isqrt()))
 }
 
+/// The published state a vote resumes from.
+struct ResumedState {
+    /// Version id the working tree extends.
+    id: u64,
+    /// Leaf count of the resumed state: the effort the vote saves.
+    blue_count: u64,
+}
+
 /// UMC voter over the UMC tree. Resumes the virtual selected parent's published
 /// state, applies the virtual mergeset over it, and qualifies the working tree
 /// at the deficit. A published state missing below the tip (a crash hole) walks
@@ -38,7 +45,7 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
 pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> {
     headers_store: Arc<O>,
     reachability_service: MTReachabilityService<R>,
-    store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+    store: Arc<UmcTreeStores<Hash, SignedWork>>,
     deficit: SignedWork,
 }
 
@@ -47,7 +54,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     pub fn new(
         headers_store: Arc<O>,
         reachability_service: MTReachabilityService<R>,
-        store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+        store: Arc<UmcTreeStores<Hash, SignedWork>>,
         deficit: SignedWork,
     ) -> Self {
         Self { headers_store, reachability_service, store, deficit }
@@ -62,7 +69,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
         let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
 
-        let mut tree = self.store.lock();
+        let tree = &self.store;
 
         // Walk down the selected-parent chain past holes to the first published
         // state; the blocks stepped over replay bottom-up before the virtual
@@ -71,17 +78,20 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
         // missing, the whole zone replays from scratch.
         let mut skipped: Vec<Hash> = Vec::new();
         let mut current = ctx.virtual_cd.selected_parent;
-        // The resumed state's id and its leaf count, or `None` for a from-scratch replay.
-        let mut resumed: Option<(u64, u64)> = None;
+        // The resumed state, or `None` for a from-scratch replay.
+        let mut resumed: Option<ResumedState> = None;
         loop {
-            let state = tree
-                .resolve_anchor(&reader.anchor_key(current))
-                .expect("anchor resolution failed")
-                .and_then(|id| tree.metadata(k, id).expect("state metadata read failed").map(|metadata| (id, metadata.blue_count)));
+            let state = tree.resolve_anchor(&reader.anchor_key(current)).expect("anchor resolution failed").and_then(|id| {
+                tree.metadata(k, id)
+                    .expect("state metadata read failed")
+                    .map(|metadata| ResumedState { id, blue_count: metadata.blue_count })
+            });
             if let Some(state) = state {
                 resumed = Some(state);
                 break;
             }
+            // A registration without a published state is a crash hole: step
+            // over the block; its arrivals replay below.
             skipped.push(current);
             if current == conflict_genesis {
                 break;
@@ -89,6 +99,9 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
             current = reader.get_coloring_data(current).selected_parent;
         }
 
+        // Replay of the skipped blocks, oldest first: each block's arrivals
+        // extend the state its selected parent left, so the down-walk's
+        // newest-first skip order reverses here.
         let mut events: Vec<Arrival<Hash, SignedWork>> = Vec::new();
         for &block in skipped.iter().rev() {
             let cd = reader.get_coloring_data(block);
@@ -97,9 +110,11 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
             }
             events.push(Arrival { block, blue: true, work: work(block) });
             if !cd.mergeset_reds.is_empty() {
-                let gray_bound = self.reachability_service.get_next_chain_ancestor(block, conflict_genesis);
+                let own_side_root = self.reachability_service.get_next_chain_ancestor(block, conflict_genesis);
+                let is_own_side = |hash: Hash| self.reachability_service.is_chain_ancestor_of(own_side_root, hash);
                 for &red in cd.mergeset_reds.iter() {
-                    if !self.reachability_service.is_chain_ancestor_of(gray_bound, red) {
+                    // Reds of the block's own chain side are its grays and never vote.
+                    if !is_own_side(red) {
                         events.push(Arrival { block: red, blue: false, work: work(red) });
                     }
                 }
@@ -107,27 +122,29 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
         }
 
         // The virtual mergeset's arrivals: the merged blues beyond the selected
-        // parent (index 0 is the tip, already a leaf) and the reds the subgroup's
-        // gray bound does not exclude.
+        // parent (index 0 is the tip, already a leaf) and the reds of the sides
+        // the subgroup does not belong to.
         for &blue in ctx.virtual_cd.mergeset_blues.iter().skip(1) {
             events.push(Arrival { block: blue, blue: true, work: work(blue) });
         }
-        let gray_bound = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], conflict_genesis);
+        let own_side_root = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], conflict_genesis);
+        let is_own_side = |hash: Hash| self.reachability_service.is_chain_ancestor_of(own_side_root, hash);
         for &red in ctx.virtual_cd.mergeset_reds.iter() {
-            if !self.reachability_service.is_chain_ancestor_of(gray_bound, red) {
+            // Reds of the subgroup's own chain side are its grays and never vote.
+            if !is_own_side(red) {
                 events.push(Arrival { block: red, blue: false, work: work(red) });
             }
         }
 
         let voting_blocks = events.len() as u64;
         let applied_blues = events.iter().filter(|arrival| arrival.blue).count() as u64;
-        let estimated_effort_saved = resumed.as_ref().map_or(0, |(_, blue_count)| *blue_count);
+        let estimated_effort_saved = resumed.as_ref().map_or(0, |state| state.blue_count);
         let from_checkpoint = resumed.is_some() && skipped.is_empty();
 
         // The working tree builds at a transient id off the shared id image and
         // is dropped after the decision: no state is published, no durable id burned.
         let publishes_at = tree.reserve_transient_id().expect("transient id reservation failed");
-        let mut builder = tree.begin(k, OpenTree { extends: resumed.map(|(id, _)| id), publishes_at });
+        let mut builder = tree.begin(k, OpenTree { extends: resumed.map(|state| state.id), publishes_at });
         let accepted = builder.apply_delta(events, self.deficit, &is_ancestor);
         let virtual_score = builder.minimum_score().unwrap_or_else(SignedWork::zero);
 

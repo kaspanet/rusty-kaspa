@@ -4,7 +4,7 @@ use itertools::Itertools;
 use kaspa_consensus_core::{BlockHashMap, BlockHashSet, KType};
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use crate::processes::dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext};
 
@@ -96,7 +96,7 @@ pub struct DagknightExecutor<
     pub coloring_store: Arc<C>,
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
-    pub umc_tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+    pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     pub reachability_service: MTReachabilityService<R>,
     pub counters: Arc<DagknightCounters>,
 }
@@ -1184,12 +1184,7 @@ mod tests {
 
     /// Executor over competing linear chain sides above a shared conflict genesis, with unit blue work per block: a side of length p opposite length q ranks max(0, q-p).
     struct RankDag {
-        executor: DagknightExecutor<
-            MemoryConflictZoneColoringStore,
-            MemoryHeaderStore,
-            MemoryRelationsStore,
-            MemoryReachabilityStore,
-        >,
+        executor: DagknightExecutor<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
         genesis: Hash,
         side1: Vec<Hash>,
         side2: Vec<Hash>,

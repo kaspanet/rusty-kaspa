@@ -17,12 +17,6 @@ use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
 /// One immutable published version: metadata plus the frozen buffer contents,
 /// keyed by the version id the caller chose.
-///
-/// The records map lives in the open builder until publication and never
-/// enters a store before then, so storage-level eviction cannot observe or
-/// drop a partial state. The version id comes from the caller — the coloring
-/// registration the anchor resolves to, or a fresh allocation — and every
-/// record and child reference inside already carries it.
 #[derive(Clone, Debug)]
 pub struct PublishedVersion<T, S> {
     /// Version id under which every contained record is keyed.
@@ -41,11 +35,9 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     fn resolve_anchor(&self, anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>>;
 
     /// Id an anchored publish into partition `k` publishes at: the id
-    /// registered for `anchor`. A missing registration is `KeyNotFound` (the
-    /// conflict was never inserted), an id that already names a published state
-    /// of this `k` is `KeyAlreadyExists`, and an anchor of another k panics.
-    /// Reads only, and fails fast — before any building — so pass the returned
-    /// id to the builder's `begin` as the id it publishes at.
+    /// registered for `anchor`. A missing registration is `KeyNotFound`, an id
+    /// that already names a published state of this `k` is `KeyAlreadyExists`,
+    /// and an anchor of another k panics. Reads only, and fails fast.
     fn resolve_publish_id(&self, k: KType, anchor: &ConflictZoneColoringKey) -> StoreResult<u64> {
         assert!(anchor.k == k, "anchor {anchor} names k {}, but the state publishes into k {k}", anchor.k);
         let version = self.resolve_anchor(anchor)?.ok_or_else(|| {
@@ -112,28 +104,22 @@ pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     /// Register `key` and return the version id reserved for it: durable once
     /// this returns, and the id a later publish under `key` publishes at. A key
     /// that is already registered returns its id without reserving another.
-    /// Test scaffolding: production registers when the coloring store inserts
-    /// the conflict, never through the tree store.
     #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64>;
 
-    /// Reserve the next id off the store's id space. Test scaffolding for
-    /// unanchored states: production publishes at ids the coloring
-    /// registration resolved.
+    /// Reserve the next id off the store's id space, for unanchored states.
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64>;
 
     /// Reserve the next id off the store's id space without a registration and
     /// without a durable marker: a transient id for a caller that publishes
-    /// nothing durable under it. Reservations draw from the same image every
-    /// registration and allocation draws from, so no id is handed out twice.
+    /// nothing under it. Draws from the same image as every registration and
+    /// allocation, so no id is handed out twice.
     fn reserve_transient_id(&self) -> StoreResult<u64>;
 
     /// Freeze one immutable version into partition `k` and return the version
-    /// id it published at: node records and metadata, keyed by the state's
-    /// `version`, committed as one batch. The id comes from the caller — the
-    /// anchor's registration or an allocation — and an id that already names a
-    /// published state of this `k` is `KeyAlreadyExists`, nothing written; that
-    /// edge guard is the one-publish-per-id enforcement.
-    fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64>;
+    /// id it published at. An id that already names a published state of this
+    /// `k` is `KeyAlreadyExists` with nothing written: one publish per id.
+    /// Interior mutability only: a store shared by reference stays publishable.
+    fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64>;
 }

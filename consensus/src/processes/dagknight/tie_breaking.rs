@@ -4,7 +4,7 @@ use std::sync::Arc;
 use kaspa_consensus_core::KType;
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use crate::{
     model::{
@@ -76,7 +76,7 @@ pub struct DagknightTieBreaker<
     /// The consensus-wide UMC tree facade: the committed fills here publish
     /// states under ids drawn from the same image the coloring registrations
     /// reserve from.
-    pub tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+    pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 }
 
 impl<
@@ -101,7 +101,7 @@ impl<
         headers_store: Arc<O>,
         relations_store: Arc<RwLock<D>>,
         reachability_service: MTReachabilityService<R>,
-        tree_store: Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>,
+        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     ) -> Self {
         Self { coloring_store, headers_store, relations_store, reachability_service, tree_store }
     }
