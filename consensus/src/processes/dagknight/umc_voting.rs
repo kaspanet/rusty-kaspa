@@ -84,7 +84,8 @@ pub mod test_fixtures {
         model::{
             services::reachability::MTReachabilityService,
             stores::{
-                conflict_zone_coloring::ColoringData, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
+                conflict_zone_coloring::ColoringData, ghostdag::ColoringKind, headers::MemoryHeaderStore,
+                reachability::MemoryReachabilityStore,
                 relations::MemoryRelationsStore,
             },
         },
@@ -114,6 +115,7 @@ pub mod test_fixtures {
             blue_score,
             Default::default(),
             sp,
+            ColoringKind::Committed,
             BlockHashes::new(blues),
             BlockHashes::new(reds),
             HashKTypeMap::new(BlockHashMap::new()),

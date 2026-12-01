@@ -459,8 +459,8 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
 
             mergeset_stack.push(Mergeset { merging_chain_block, mergeset_blues: blues, mergeset_reds: reds });
 
-            merging_chain_block = Some(curr_cd.selected_parent);
-            curr_cd = coloring_reader.get_coloring_data(curr_cd.selected_parent);
+            merging_chain_block = Some(curr_cd.coloring_progenitor);
+            curr_cd = coloring_reader.get_coloring_data(curr_cd.coloring_progenitor);
 
             // Check if a checkpoint exists for the next chain block.
             // If found, break — run_cascade will reload from that state and skip
