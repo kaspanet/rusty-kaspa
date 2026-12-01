@@ -16,8 +16,7 @@
 //!
 //! The open builder's working buffer never enters the store, so eviction
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
-//! cloned from the coloring store's map (one id image over the conflict-zone
-//! namespaces); a read refills that map's own cache.
+//! shared with the coloring store; a read refills that map's own cache.
 
 use std::sync::Arc;
 
@@ -64,10 +63,8 @@ struct Caches<T, S> {
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
-    /// Facade over `db` whose caches hold at most the entries of `capacities`.
-    /// The anchor map is a clone of the coloring store's version map: one id
-    /// image over the conflict-zone namespaces, so a registration the coloring
-    /// store commits is the id this facade resolves and publishes at.
+    /// Facade over `db` whose caches hold at most the entries of `capacities`,
+    /// reading registrations from `anchors`.
     pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: Capacities) -> Self {
         Self {
             db: DbUmcTreeStore::new(db, anchors),

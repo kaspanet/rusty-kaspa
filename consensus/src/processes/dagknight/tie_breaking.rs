@@ -73,9 +73,7 @@ pub struct DagknightTieBreaker<
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub reachability_service: MTReachabilityService<R>,
-    /// The consensus-wide UMC tree facade: the committed fills here publish
-    /// states under ids drawn from the same image the coloring registrations
-    /// reserve from.
+    /// The consensus-wide UMC tree facade.
     pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 }
 

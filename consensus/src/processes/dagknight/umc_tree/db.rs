@@ -38,10 +38,9 @@ pub struct DbUmcTreeStore<T, S> {
     pub(crate) node_prefix: u8,
     /// Key prefix byte of the version-metadata namespace.
     pub(crate) version_prefix: u8,
-    /// Anchor map this store reads registrations from: a clone of the coloring
-    /// store's version map, so one id image covers both. Transient vote
-    /// reservations also land here; two live images over these namespaces
-    /// must never both reserve.
+    /// Anchor map this store reads registrations from and reserves transient
+    /// vote ids against. Two live images over these namespaces must never
+    /// both reserve.
     pub(crate) anchors: VersionMap<ConflictZoneColoringKey>,
     /// Placeholder tying the generic parameters to the store type. Uses a
     /// function pointer so the store owns no `T`/`S`: no drop glue and no

@@ -131,9 +131,7 @@ pub struct ConflictZoneManager<
     headers_store: Arc<O>,
     relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
     reachability_service: MTReachabilityService<R>,
-    /// UMC tree facade every committed coloring's state publishes through; a
-    /// clone of the consensus-wide singleton, so one id image covers coloring
-    /// registrations and published states.
+    /// UMC tree facade every committed coloring's state publishes through.
     tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 }
 

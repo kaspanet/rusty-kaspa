@@ -61,9 +61,7 @@ pub struct ConsensusStorage {
     pub virtual_stores: Arc<RwLock<VirtualStores>>,
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
     pub coloring_store: Arc<DbConflictZoneColoringStore>,
-    /// UMC tree facade over the same database; its anchor map is a clone of
-    /// the coloring store's version map, so one id image covers coloring
-    /// registrations and published states.
+    /// UMC tree facade over the same database.
     pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 
     // Append-only stores
