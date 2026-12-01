@@ -27,7 +27,6 @@ use crate::{
     },
     processes::{
         dagknight::{
-            umc_cascade_persistence::DbUmcCascadeStore,
             umc_tree::{ANCHOR_CACHE_ENTRIES, Capacities, UmcTreeStores},
             umc_voting::SignedWork,
         },
@@ -39,7 +38,7 @@ use crate::{
 
 use super::cache_policy_builder::CachePolicyBuilder as PolicyBuilder;
 use kaspa_consensus_core::{BlockHashSet, blockstatus::BlockStatus};
-use kaspa_database::prelude::{CachePolicy, VersionMap, VersionNamespaces};
+use kaspa_database::prelude::{VersionMap, VersionNamespaces};
 use kaspa_database::registry::DatabaseStorePrefixes;
 use kaspa_hashes::Hash;
 use kaspa_smt_store::processor::SmtStores;
@@ -62,7 +61,6 @@ pub struct ConsensusStorage {
     pub virtual_stores: Arc<RwLock<VirtualStores>>,
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
     pub coloring_store: Arc<DbConflictZoneColoringStore>,
-    pub umc_persistence_store: Arc<DbUmcCascadeStore>,
     /// UMC tree facade over the same database; its anchor map is a clone of
     /// the coloring store's version map, so one id image covers coloring
     /// registrations and published states.
@@ -295,11 +293,9 @@ impl ConsensusStorage {
         let umc_tree_store = Arc::new(Mutex::new(UmcTreeStores::new(
             db.clone(),
             conflict_zone_versions.clone(),
-            // Same 256-entry class as the neighboring UMC cascade store cache.
             Capacities { nodes: 256, metadata: 256 },
         )));
         let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build(), conflict_zone_versions));
-        let umc_persistence_store = Arc::new(DbUmcCascadeStore::new(db.clone(), CachePolicy::Count(256)));
 
         Arc::new(Self {
             _db: db,
@@ -330,7 +326,6 @@ impl ConsensusStorage {
             smt_metadata_store,
             lkg_virtual_state,
             coloring_store,
-            umc_persistence_store,
             umc_tree_store,
         })
     }

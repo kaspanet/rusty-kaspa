@@ -22,7 +22,6 @@ use kaspa_consensus::{
         dagknight::{
             DagknightCounters,
             protocol::DagknightExecutor,
-            umc_cascade_persistence::MemoryUmcCascadeStore,
             umc_tree::{Capacities, UmcTreeStores},
         },
         reachability::tests::{DagBlock, DagBuilder},
@@ -123,7 +122,6 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
         reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
         relations_store: Arc::new(RwLock::new(relations.clone())),
         counters: Arc::new(DagknightCounters::new()),
-        umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
         umc_tree_store: tree_store,
     };
 

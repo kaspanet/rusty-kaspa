@@ -650,6 +650,10 @@ impl<
     fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData> {
         self.get_data(hash).expect("zone coloring data missing for a chain block that was filled")
     }
+
+    fn anchor_key(&self, hash: Hash) -> ConflictZoneColoringKey {
+        self.get_key(hash)
+    }
 }
 
 #[cfg(test)]

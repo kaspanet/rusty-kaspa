@@ -82,7 +82,6 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         CascadeResult {
             virtual_score,
             accepted: total_vote >= SignedWork::zero(),
-            flips: 0,
             voting_blocks,
             from_checkpoint: false,
             estimated_effort_saved: 0,
