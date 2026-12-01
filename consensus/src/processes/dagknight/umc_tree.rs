@@ -32,6 +32,7 @@ mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use builder::{AncestryProbe, Arrival, OpenTree, TreeBuilder};
+pub(crate) use db::ANCHOR_CACHE_ENTRIES;
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, RevVersion, VersionKey};
 pub use mem::MemoryUmcTreeStore;
@@ -45,12 +46,19 @@ pub use stores::{Capacities, UmcTreeStores};
 /// key built from them, and a one-leaf state published under a registered key.
 #[cfg(test)]
 pub(crate) mod test_support {
-    use kaspa_consensus_core::KType;
-    use kaspa_database::prelude::StoreResult;
-    use kaspa_hashes::Hash;
+    use std::sync::Arc;
 
-    use super::{OpenTree, TreeBuilder, UmcTreeStore};
+    use kaspa_consensus_core::KType;
+    use kaspa_database::create_temp_db;
+    use kaspa_database::prelude::{ConnBuilder, StoreResult, VersionMap, VersionNamespaces};
+    use kaspa_database::registry::DatabaseStorePrefixes;
+    use kaspa_database::utils::DbLifetime;
+    use kaspa_hashes::Hash;
+    use parking_lot::Mutex;
+
+    use super::{Capacities, OpenTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
     use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+    use crate::processes::dagknight::umc_voting::SignedWork;
 
     /// The zone and the block an anchor key names, as `u64` words.
     pub(crate) struct AnchorInput {
@@ -76,5 +84,22 @@ pub(crate) mod test_support {
         let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
         builder.append_leaf(0);
         builder.publish()
+    }
+
+    /// A per-rig UMC tree facade over its own temporary database and standalone
+    /// version map (16 cached anchor entries, 4096 node and 1024 metadata
+    /// cache entries). Committed fills in the rig build states into it; the
+    /// caller drops the returned lifetime last.
+    pub(crate) fn test_facade() -> (DbLifetime, Arc<Mutex<UmcTreeStores<Hash, SignedWork>>>) {
+        let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let versions = VersionMap::new(
+            db.clone(),
+            VersionNamespaces {
+                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
+                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
+            },
+            16,
+        );
+        (lt, Arc::new(Mutex::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 }))))
     }
 }

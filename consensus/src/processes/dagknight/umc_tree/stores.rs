@@ -49,17 +49,20 @@
 //! Never evicted: the open builder's working buffer lives in the builder and
 //! never enters the store (evicting or persisting it piecemeal would expose a
 //! partial state and break publish atomicity). Version ids come from the
-//! caller — the coloring registration's id, whose marker commits with the
-//! coloring insert — so the facade itself never reserves one.
+//! caller: the coloring registration's id, whose marker commits with the
+//! coloring insert, or a transient reservation off the shared id image, which
+//! commits no marker and publishes nothing.
 //!
-//! Anchor entries live in a `VersionMap`; unlike the record caches, its eviction
-//! order is unspecified and a read refills it. An evicted entry costs one DB
-//! point get, on the read that brings it back into the cache.
+//! Anchor entries live in a `VersionMap` cloned from the coloring store's map
+//! (one id image over the conflict-zone namespaces); unlike the record
+//! caches, its eviction order is unspecified and a read refills it. An
+//! evicted entry costs one DB point get, on the read that brings it back into
+//! the cache.
 
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{DB, StoreResult};
+use kaspa_database::prelude::{DB, StoreResult, VersionMap};
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::builder::{OpenTree, TreeBuilder};
@@ -76,8 +79,6 @@ pub struct Capacities {
     pub nodes: usize,
     /// Maximum cached version-metadata entries.
     pub metadata: usize,
-    /// Maximum number of cached entries of the anchor map; `0` keeps no cache.
-    pub anchors: usize,
 }
 
 /// Bounded-memory UMC tree store with DB fallback: the production singleton across all k.
@@ -96,9 +97,12 @@ pub struct UmcTreeStores<T, S> {
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// Facade over `db` whose caches hold at most the entries of `capacities`.
-    pub fn new(db: Arc<DB>, capacities: Capacities) -> Self {
+    /// The anchor map is a clone of the coloring store's version map: one id
+    /// image over the conflict-zone namespaces, so a registration the coloring
+    /// store commits is the id this facade resolves and publishes at.
+    pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: Capacities) -> Self {
         Self {
-            db: DbUmcTreeStore::new(db, capacities.anchors),
+            db: DbUmcTreeStore::new(db, anchors),
             nodes: BoundedCache::new(capacities.nodes),
             versions: BoundedCache::new(capacities.metadata),
         }
@@ -110,6 +114,17 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// captures `k` and routes every query through it.
     pub fn begin(&mut self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
         TreeBuilder::begin(self, k, open)
+    }
+
+    /// Test hook: erases a published state's metadata, leaving its
+    /// registration and node records in place, so the id reads exactly like a
+    /// registration whose state never published (the crash-hole shape). Scope:
+    /// evicts cached metadata below `version + 1` and deletes the record, so
+    /// the hole is simulated for the id and anything cached beneath it.
+    #[cfg(test)]
+    pub fn erase_published_state(&mut self, k: KType, version: u64) -> StoreResult<()> {
+        self.versions.evict_below_version(version.saturating_add(1));
+        self.db.erase_state_metadata(k, version)
     }
 }
 
@@ -164,6 +179,10 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
         self.db.allocate()
     }
 
+    fn reserve_transient_id(&self) -> StoreResult<u64> {
+        self.db.anchors.reserve()
+    }
+
     fn publish(&mut self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
         // DB batch first; a failed batch exposes no new state.
         let version = self.db.commit_publish(k, &publish)?;
@@ -180,7 +199,8 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
 mod tests {
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{ConnBuilder, StoreError};
+    use kaspa_database::prelude::{ConnBuilder, StoreError, VersionNamespaces};
+    use kaspa_database::registry::DatabaseStorePrefixes;
 
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
@@ -190,6 +210,21 @@ mod tests {
 
     fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
         pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
+    }
+
+    /// Facade over `db` with the conflict-zone namespaces' version map (the
+    /// anchor index) cached at `anchors` entries; each call builds its own id
+    /// image over its database.
+    fn facade(db: Arc<DB>, nodes: usize, metadata: usize, anchors: usize) -> Facade {
+        let map = VersionMap::new(
+            db.clone(),
+            VersionNamespaces {
+                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
+                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
+            },
+            anchors,
+        );
+        Facade::new(db, map, Capacities { nodes, metadata })
     }
 
     /// Open a builder at a freshly allocated unanchored id.
@@ -213,7 +248,7 @@ mod tests {
     #[test]
     fn publish_write_through_evict_then_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 2, metadata: 1, anchors: 0 });
+        let mut stores = facade(db, 2, 1, 0);
         let mut anchor = None;
         let mut versions = Vec::new();
         for value in 0..4u64 {
@@ -233,7 +268,7 @@ mod tests {
     #[test]
     fn latest_node_cache_hit_authoritative() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut facade = Facade::new(db, Capacities { nodes: 100, metadata: 100, anchors: 0 });
+        let mut facade = facade(db, 100, 100, 0);
         let mut memory = MemoryUmcTreeStore::<u64, i64>::new();
         let mut anchor_f = None;
         let mut anchor_m = None;
@@ -257,7 +292,7 @@ mod tests {
     #[test]
     fn two_ks_one_facade() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 100, metadata: 100, anchors: 0 });
+        let mut stores = facade(db, 100, 100, 0);
         let v0 = {
             let mut b = begin_fresh(&mut stores, 0, None);
             b.append_leaf(10);
@@ -281,7 +316,7 @@ mod tests {
     #[should_panic(expected = "unknown anchor version")]
     fn anchor_from_other_k_rejected() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 100, metadata: 100, anchors: 0 });
+        let mut stores = facade(db, 100, 100, 0);
         let v0 = publish_leaves(&mut stores, 0, None, 0, 0);
         let _ = publish_leaves(&mut stores, 1, Some(v0), 5, 5);
     }
@@ -291,7 +326,7 @@ mod tests {
     #[test]
     fn metadata_eviction_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 100, metadata: 1, anchors: 0 });
+        let mut stores = facade(db, 100, 1, 0);
         let v0 = publish_leaves(&mut stores, 0, None, 0, 0);
         let v1 = publish_leaves(&mut stores, 0, Some(v0), 1, 1);
         let v2 = publish_leaves(&mut stores, 0, Some(v1), 2, 2);
@@ -305,7 +340,7 @@ mod tests {
     #[test]
     fn unknown_version_reads_error() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 10, metadata: 10, anchors: 0 });
+        let mut stores = facade(db, 10, 10, 0);
         let v0 = publish_leaves(&mut stores, 0, None, 1, 1);
         let error = stores.minimum_score(0, v0 + 1).unwrap_err();
         assert!(matches!(error, StoreError::DataInconsistency(ref message) if message.contains("unknown umc version")));
@@ -322,7 +357,7 @@ mod tests {
     #[test]
     fn eviction_never_touches_open_buffer() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 3, metadata: 3, anchors: 0 });
+        let mut stores = facade(db, 3, 3, 0);
         // Churn the caches with earlier publishes.
         let mut anchor = None;
         for value in 0..4u64 {
@@ -348,7 +383,7 @@ mod tests {
     #[test]
     fn root_record_eviction_db_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 3, metadata: 2, anchors: 0 });
+        let mut stores = facade(db, 3, 2, 0);
         // v0: six leaves under a height-3 root (eleven records, over capacity).
         let v0 = publish_leaves(&mut stores, 0, None, 0, 5);
         // v1: two more leaves plus a root-wide addition; its inserts evict every v0 record.
@@ -412,7 +447,7 @@ mod tests {
     #[test]
     fn same_coordinate_publishes_never_stale_at_capacity_one() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 1, metadata: 1, anchors: 0 });
+        let mut stores = facade(db, 1, 1, 0);
         let v0 = publish_leaves(&mut stores, 0, None, 0, 1);
         let mut anchor = Some(v0);
         for step in 1..=12u64 {
@@ -464,7 +499,7 @@ mod tests {
             b.publish().unwrap()
         }
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 4, metadata: 2, anchors: 0 });
+        let mut stores = facade(db, 4, 2, 0);
         let mut oracle = MemoryUmcTreeStore::<u64, i64>::new();
         let v0 = build_v0(&mut stores, 0);
         let o0 = build_v0(&mut oracle, 0);
@@ -492,7 +527,7 @@ mod tests {
     #[test]
     fn cross_k_eviction_keeps_cold_k_correct() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 2, metadata: 1, anchors: 0 });
+        let mut stores = facade(db, 2, 1, 0);
         // k1 publishes first and then goes cold.
         let w0 = {
             let mut b = begin_fresh(&mut stores, 1, None);
@@ -557,7 +592,7 @@ mod tests {
             }
         }
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 5, metadata: 2, anchors: 4 });
+        let mut stores = facade(db, 5, 2, 4);
         let mut oracle = MemoryUmcTreeStore::<u64, i64>::new();
         let mut rng = Rng(0x5EED_CAFE_F00D_1234);
         let mut anchor = None;
@@ -639,7 +674,7 @@ mod tests {
     #[test]
     fn anchor_cache_write_through_then_db_fallback() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 100, metadata: 100, anchors: 2 });
+        let mut stores = facade(db, 100, 100, 2);
         let keys = [
             anchor_key(AnchorInput { root: 1, pov: 1, k: 0 }),
             anchor_key(AnchorInput { root: 1, pov: 2, k: 0 }),
@@ -688,15 +723,14 @@ mod tests {
         }
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let key = anchor_key(AnchorInput { root: 7, pov: 9, k: 2 });
-        let capacities = Capacities { nodes: 1, metadata: 1, anchors: 1 };
         let mut oracle = MemoryUmcTreeStore::<u64, i64>::new();
-        let mut first = Facade::new(db.clone(), capacities);
+        let mut first = facade(db.clone(), 1, 1, 1);
         let published = register(&mut first, 2, key.clone()).unwrap();
         let oracle_published = register(&mut oracle, 2, key.clone()).unwrap();
         assert_eq!(published, oracle_published);
         drop(first);
 
-        let mut restarted = Facade::new(db, capacities);
+        let mut restarted = facade(db, 1, 1, 1);
         assert_eq!(restarted.resolve_anchor(&key).unwrap(), Some(published));
         let extended = extend(&mut restarted, published);
         let oracle_extended = extend(&mut oracle, oracle_published);
@@ -713,12 +747,11 @@ mod tests {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let registered = anchor_key(AnchorInput { root: 7, pov: 8, k: 2 });
         let unpublished = anchor_key(AnchorInput { root: 7, pov: 9, k: 2 });
-        let capacities = Capacities { nodes: 1, metadata: 1, anchors: 1 };
-        let id = Facade::new(db.clone(), capacities).register_version(registered.clone()).unwrap();
-        let next = Facade::new(db.clone(), capacities).register_version(unpublished.clone()).unwrap();
+        let id = facade(db.clone(), 1, 1, 1).register_version(registered.clone()).unwrap();
+        let next = facade(db.clone(), 1, 1, 1).register_version(unpublished.clone()).unwrap();
         assert_eq!(next, id + 1, "reservations continue past the unpublished one");
 
-        let fresh = Facade::new(db, Capacities { nodes: 1, metadata: 1, anchors: 0 });
+        let fresh = facade(db, 1, 1, 0);
         assert_eq!(fresh.resolve_anchor(&registered).unwrap(), Some(id));
         assert_eq!(fresh.resolve_anchor(&unpublished).unwrap(), Some(next));
         let error = fresh.minimum_score(2, id).unwrap_err();
@@ -736,7 +769,7 @@ mod tests {
     #[test]
     fn late_publish_of_older_id_stays_db_only() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = Facade::new(db, Capacities { nodes: 2, metadata: 1, anchors: 4 });
+        let mut stores = facade(db, 2, 1, 4);
         // Burn ids 0 through 4 so the registered ids sit clearly above the cache floor.
         for pov in 3..8u64 {
             stores.register_version(anchor_key(AnchorInput { root: 1, pov, k: 0 })).unwrap();

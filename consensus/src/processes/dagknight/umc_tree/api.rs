@@ -123,6 +123,12 @@ pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64>;
 
+    /// Reserve the next id off the store's id space without a registration and
+    /// without a durable marker: a transient id for a caller that publishes
+    /// nothing durable under it. Reservations draw from the same image every
+    /// registration and allocation draws from, so no id is handed out twice.
+    fn reserve_transient_id(&self) -> StoreResult<u64>;
+
     /// Freeze one immutable version into partition `k` and return the version
     /// id it published at: node records and metadata, keyed by the state's
     /// `version`, committed as one batch. The id comes from the caller — the

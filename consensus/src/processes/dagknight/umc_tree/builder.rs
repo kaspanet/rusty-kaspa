@@ -607,6 +607,7 @@ mod tests {
     use super::*;
     use kaspa_database::create_temp_db;
     use kaspa_database::prelude::ConnBuilder;
+    use kaspa_database::registry::DatabaseStorePrefixes;
     use rand::rngs::SmallRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
@@ -616,7 +617,7 @@ mod tests {
     use super::super::stores::{Capacities, UmcTreeStores};
     use super::super::test_support::{AnchorInput, anchor_key};
     use crate::processes::dagknight::umc_voting::SignedWork;
-    use kaspa_database::prelude::StoreError;
+    use kaspa_database::prelude::{StoreError, VersionMap, VersionNamespaces};
 
     type Store = MemoryUmcTreeStore<u64, i64>;
 
@@ -813,7 +814,18 @@ mod tests {
     #[test]
     fn algorithm_against_facade_over_temp_db() {
         let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = UmcTreeStores::<u64, i64>::new(db, Capacities { nodes: 100, metadata: 100, anchors: 0 });
+        let mut stores = UmcTreeStores::<u64, i64>::new(
+            db.clone(),
+            VersionMap::new(
+                db,
+                VersionNamespaces {
+                    entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
+                    counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
+                },
+                0,
+            ),
+            Capacities { nodes: 100, metadata: 100 },
+        );
         let v0 = {
             let mut b = begin_fresh(&mut stores, 3, None);
             for v in 0..4 {
