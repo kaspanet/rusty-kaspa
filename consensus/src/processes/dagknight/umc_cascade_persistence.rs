@@ -23,12 +23,14 @@ use crate::model::stores::ghostdag::ColoringKind;
 /// The block hash and coloring kind identify the node in the coloring chain.
 /// Layout: conflict_genesis(32) || k(u16 BE) || next_chain_ancestor(32) || checkpoint_block(32) || coloring_kind(1).
 /// The last byte is 0 for committed coloring and 1 for free coloring.
+/// Total: 99 bytes
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct UmcCascadeKey {
     pub conflict_genesis: Hash,
     pub k: KType,
     pub next_chain_ancestor: Hash,
     pub checkpoint_block: Hash,
+    pub coloring_kind: ColoringKind,
     /// Precomputed bytes
     bytes: [u8; 99],
 }
@@ -50,7 +52,7 @@ impl UmcCascadeKey {
             ColoringKind::Committed => 0,
             ColoringKind::Free => 1,
         };
-        Self { conflict_genesis, k, next_chain_ancestor, checkpoint_block, bytes }
+        Self { conflict_genesis, k, next_chain_ancestor, checkpoint_block, coloring_kind, bytes }
     }
 }
 

@@ -57,7 +57,7 @@ impl<S: DepthStoreReader, U: ReachabilityStoreReader, V: GhostdagStoreReader, T:
     }
 
     fn calculate_block_at_depth(&self, ghostdag_data: &GhostdagData, depth_type: BlockDepthType, pruning_point: Hash) -> Hash {
-        if ghostdag_data.coloring_progenitor.is_origin() {
+        if ghostdag_data.selected_parent.is_origin() {
             return ORIGIN;
         }
         let depth = match depth_type {
@@ -74,14 +74,14 @@ impl<S: DepthStoreReader, U: ReachabilityStoreReader, V: GhostdagStoreReader, T:
             return ORIGIN;
         }
 
-        if !self.reachability_service.is_chain_ancestor_of(pruning_point, ghostdag_data.coloring_progenitor) {
+        if !self.reachability_service.is_chain_ancestor_of(pruning_point, ghostdag_data.selected_parent) {
             return ORIGIN;
         }
 
         // We start from the depth/finality point of the selected parent and then walk up the chain.
         let mut current = match depth_type {
-            BlockDepthType::MergeRoot => self.depth_store.merge_depth_root(ghostdag_data.coloring_progenitor).unwrap(),
-            BlockDepthType::Finality => self.depth_store.finality_point(ghostdag_data.coloring_progenitor).unwrap(),
+            BlockDepthType::MergeRoot => self.depth_store.merge_depth_root(ghostdag_data.selected_parent).unwrap(),
+            BlockDepthType::Finality => self.depth_store.finality_point(ghostdag_data.selected_parent).unwrap(),
         };
 
         // In this case we expect the pruning point or a block above it to be the block at depth.
@@ -93,7 +93,7 @@ impl<S: DepthStoreReader, U: ReachabilityStoreReader, V: GhostdagStoreReader, T:
 
         let required_blue_score = ghostdag_data.blue_score - depth;
 
-        for chain_block in self.reachability_service.forward_chain_iterator(current, ghostdag_data.coloring_progenitor, true) {
+        for chain_block in self.reachability_service.forward_chain_iterator(current, ghostdag_data.selected_parent, true) {
             if self.coloring_ghostdag_store.get_blue_score(chain_block).unwrap() >= required_blue_score {
                 break;
             }

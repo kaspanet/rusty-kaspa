@@ -30,9 +30,7 @@ pub enum ColoringKind {
 pub struct GhostdagData {
     pub blue_score: u64,
     pub blue_work: BlueWorkType,
-    pub coloring_progenitor: Hash,
-    // TODO: Migrate previously serialized coloring records to include this field.
-    pub progenitor_kind: ColoringKind,
+    pub selected_parent: Hash,
     pub mergeset_blues: BlockHashes,
     pub mergeset_reds: BlockHashes,
     pub blues_anticone_sizes: HashKTypeMap,
@@ -42,7 +40,7 @@ pub struct GhostdagData {
 pub struct CompactGhostdagData {
     pub blue_score: u64,
     pub blue_work: BlueWorkType,
-    pub coloring_progenitor: Hash,
+    pub selected_parent: Hash,
 }
 
 impl MemSizeEstimator for GhostdagData {
@@ -59,7 +57,7 @@ impl MemSizeEstimator for CompactGhostdagData {}
 impl From<&GhostdagData> for CompactGhostdagData {
     #[inline(always)]
     fn from(value: &GhostdagData) -> Self {
-        Self { blue_score: value.blue_score, blue_work: value.blue_work, coloring_progenitor: value.coloring_progenitor }
+        Self { blue_score: value.blue_score, blue_work: value.blue_work, selected_parent: value.selected_parent }
     }
 }
 
@@ -68,8 +66,7 @@ impl From<ExternalGhostdagData> for GhostdagData {
         Self {
             blue_score: value.blue_score,
             blue_work: value.blue_work,
-            coloring_progenitor: value.selected_parent,
-            progenitor_kind: ColoringKind::Committed,
+            selected_parent: value.selected_parent,
             mergeset_blues: Arc::new(value.mergeset_blues),
             mergeset_reds: Arc::new(value.mergeset_reds),
             blues_anticone_sizes: Arc::new(value.blues_anticone_sizes),
@@ -82,7 +79,7 @@ impl From<&GhostdagData> for ExternalGhostdagData {
         Self {
             blue_score: value.blue_score,
             blue_work: value.blue_work,
-            selected_parent: value.coloring_progenitor,
+            selected_parent: value.selected_parent,
             mergeset_blues: (*value.mergeset_blues).clone(),
             mergeset_reds: (*value.mergeset_reds).clone(),
             blues_anticone_sizes: (*value.blues_anticone_sizes).clone(),
@@ -94,26 +91,24 @@ impl GhostdagData {
     pub fn new(
         blue_score: u64,
         blue_work: BlueWorkType,
-        coloring_progenitor: Hash,
-        progenitor_kind: ColoringKind,
+        selected_parent: Hash,
         mergeset_blues: BlockHashes,
         mergeset_reds: BlockHashes,
         blues_anticone_sizes: HashKTypeMap,
     ) -> Self {
-        Self { blue_score, blue_work, coloring_progenitor, progenitor_kind, mergeset_blues, mergeset_reds, blues_anticone_sizes }
+        Self { blue_score, blue_work, selected_parent, mergeset_blues, mergeset_reds, blues_anticone_sizes }
     }
 
-    pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, progenitor_kind: ColoringKind, k: KType) -> Self {
+    pub fn new_with_selected_parent(selected_parent: Hash, k: KType) -> Self {
         let mut mergeset_blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
         let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
-        mergeset_blues.push(coloring_progenitor);
-        blues_anticone_sizes.insert(coloring_progenitor, 0);
+        mergeset_blues.push(selected_parent);
+        blues_anticone_sizes.insert(selected_parent, 0);
 
         Self {
             blue_score: Default::default(),
             blue_work: Default::default(),
-            coloring_progenitor,
-            progenitor_kind,
+            selected_parent,
             mergeset_blues: BlockHashes::new(mergeset_blues),
             mergeset_reds: Default::default(),
             blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
@@ -188,7 +183,7 @@ impl GhostdagData {
         &'a self,
         store: &'a (impl GhostdagStoreReader + ?Sized),
     ) -> impl Iterator<Item = Hash> + 'a {
-        once(self.coloring_progenitor).chain(self.ascending_mergeset_without_selected_parent(store).map(|s| s.hash))
+        once(self.selected_parent).chain(self.ascending_mergeset_without_selected_parent(store).map(|s| s.hash))
     }
 
     /// Returns an iterator to the mergeset in topological consensus order without the selected parent
@@ -361,9 +356,9 @@ impl GhostdagStoreReader for DbGhostdagStore {
 
     fn get_selected_parent(&self, hash: Hash) -> Result<Hash, StoreError> {
         if let Some(ghostdag_data) = self.access.read_from_cache(hash) {
-            return Ok(ghostdag_data.coloring_progenitor);
+            return Ok(ghostdag_data.selected_parent);
         }
-        Ok(self.compact_access.read(hash)?.coloring_progenitor)
+        Ok(self.compact_access.read(hash)?.selected_parent)
     }
 
     fn get_mergeset_blues(&self, hash: Hash) -> Result<BlockHashes, StoreError> {
@@ -457,7 +452,7 @@ impl GhostdagStore for MemoryGhostdagStore {
         }
         self.blue_score_map.borrow_mut().insert(hash, data.blue_score);
         self.blue_work_map.borrow_mut().insert(hash, data.blue_work);
-        self.selected_parent_map.borrow_mut().insert(hash, data.coloring_progenitor);
+        self.selected_parent_map.borrow_mut().insert(hash, data.selected_parent);
         self.mergeset_blues_map.borrow_mut().insert(hash, data.mergeset_blues.clone());
         self.mergeset_reds_map.borrow_mut().insert(hash, data.mergeset_reds.clone());
         self.blues_anticone_sizes_map.borrow_mut().insert(hash, data.blues_anticone_sizes.clone());
@@ -526,7 +521,6 @@ impl GhostdagStoreReader for MemoryGhostdagStore {
             self.blue_score_map.borrow()[&hash],
             self.blue_work_map.borrow()[&hash],
             self.selected_parent_map.borrow()[&hash],
-            ColoringKind::Committed,
             self.mergeset_blues_map.borrow()[&hash].clone(),
             self.mergeset_reds_map.borrow()[&hash].clone(),
             self.blues_anticone_sizes_map.borrow()[&hash].clone(),
@@ -555,8 +549,7 @@ mod tests {
             Arc::new(GhostdagData {
                 blue_score: Default::default(),
                 blue_work: w.into(),
-                coloring_progenitor: Default::default(),
-                progenitor_kind: ColoringKind::Committed,
+                selected_parent: Default::default(),
                 mergeset_blues: Default::default(),
                 mergeset_reds: Default::default(),
                 blues_anticone_sizes: Default::default(),
@@ -573,7 +566,7 @@ mod tests {
         store.insert(5.into(), factory(9)).unwrap();
         store.insert(6.into(), factory(11)).unwrap(); // Tie-breaking case
 
-        let mut data = GhostdagData::new_with_coloring_progenitor(1.into(), ColoringKind::Committed, 5);
+        let mut data = GhostdagData::new_with_selected_parent(1.into(), 5);
         data.add_blue(2.into(), Default::default(), &Default::default());
         data.add_blue(3.into(), Default::default(), &Default::default());
 

@@ -356,7 +356,7 @@ impl HeaderProcessor {
         let coloring_ghostdag_data = self.coloring_ghostdag_store.get_data(ctx.hash).optional().unwrap().unwrap_or_else(|| {
             Arc::new(if self.dagknight_activation.is_active(ctx.header.daa_score) {
                 let DagknightData { selected_parent: dk_sp, .. } =
-                    self.dagknight_executor.dagknight_for_block(ctx.hash, &ctx.known_direct_parents);
+                    self.dagknight_executor.dagknight_with_preserved_ranks(ctx.hash, &ctx.known_direct_parents);
                 self.coloring_ghostdag_manager.incremental_coloring(&ctx.known_direct_parents, dk_sp)
             } else {
                 self.coloring_ghostdag_manager.ghostdag(&ctx.known_direct_parents)
@@ -408,7 +408,7 @@ impl HeaderProcessor {
         // time, and thus serializing this part will do no harm. However this should be benchmarked. The
         // alternative is to create a separate ReachabilityProcessor and to manage things more tightly.
         let mut staging = StagingReachabilityStore::new(self.reachability_store.upgradable_read());
-        let selected_parent = coloring_ghostdag_data.coloring_progenitor;
+        let selected_parent = coloring_ghostdag_data.selected_parent;
         let mut reachability_mergeset = coloring_ghostdag_data.unordered_mergeset_without_selected_parent();
         reachability::add_block(&mut staging, ctx.hash, selected_parent, &mut reachability_mergeset).unwrap();
 

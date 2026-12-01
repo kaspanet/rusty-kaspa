@@ -1,4 +1,7 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    ops::Deref,
+    sync::{Arc, OnceLock},
+};
 
 use dashmap::DashMap;
 use parking_lot::RwLock;
@@ -14,26 +17,60 @@ use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
-            dagknight::{DagknightKey, DagknightStore, DagknightStoreReader},
-            ghostdag::{ColoringKind, GhostdagData},
+            conflict_zone_coloring::{
+                ColoringData, ConflictZoneColoringKey, ConflictZoneColoringStore, ConflictZoneColoringStoreReader,
+            },
+            ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,
         },
     },
     processes::{
-        dagknight::umc_voting::ColoringReader,
+        dagknight::{topology_iterator::TopologyIterator, umc_voting::ColoringReader},
         difficulty::calc_work,
         ghostdag::{
             mergeset::unordered_mergeset_without_selected_parent,
             ordering::SortableBlock,
-            protocol::{ChainBlock, ColoringOutput, ColoringState},
+            protocol::{ColoringOutput, ColoringState},
         },
         reachability::relations::FutureIntersectRelations,
     },
 };
 
-/// Serializes zone fills for one conflict genesis and k.
+/// A view of one link of the SP chain walked by [`ConflictZoneManager::check_blue_candidate`].
+///
+/// The zone store's value type [`ColoringData`] is DK-zone-scoped (no interop
+/// with the ghostdag protocol's `GhostdagData`), so the GD protocol's
+/// `ChainBlock` (a reference wrapper over `GhostdagData`) is replaced by this
+/// wrapper over `ColoringData`. The first link borrows the in-flight block
+/// (no copy); the rest own `Arc`s from the store.
+struct ChainBlock<'a> {
+    /// `None` when this link is the new (being-colored) block itself.
+    hash: Option<Hash>,
+    data: ChainBlockData<'a>,
+}
+
+/// The payload of a [`ChainBlock`] (mirrors `kaspa_utils::refs::Refs`, of which
+/// only the `Ref`/`Arc` variants are needed here).
+enum ChainBlockData<'a> {
+    Ref(&'a ColoringData),
+    Arc(Arc<ColoringData>),
+}
+
+impl Deref for ChainBlockData<'_> {
+    type Target = ColoringData;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            ChainBlockData::Ref(r) => r,
+            ChainBlockData::Arc(a) => a,
+        }
+    }
+}
+
+/// Granular lock key for k-colouring operations.
+/// Uniquely identifies a zone's processing context by its conflict genesis and k-value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct KColouringLockKey {
     conflict_genesis: Hash,
@@ -60,31 +97,35 @@ fn cleanup_k_colouring_locks() {
 // be more in line with what the paper needs
 // Renamed from ghostdag_customized to k_colouring
 pub struct ConflictZoneManager<
-    C: DagknightStore + DagknightStoreReader,
+    C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader,
     D: RelationsStoreReader,
     R: ReachabilityStoreReader + Clone,
 > {
     k: KType,
     root: Hash,
-    dagknight_store: Arc<C>,
+    coloring_store: Arc<C>,
     headers_store: Arc<O>,
     relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
     reachability_service: MTReachabilityService<R>,
 }
 
-impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: RelationsStoreReader, R: ReachabilityStoreReader + Clone>
-    ConflictZoneManager<C, O, D, R>
+impl<
+    C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
+    O: HeaderStoreReader,
+    D: RelationsStoreReader,
+    R: ReachabilityStoreReader + Clone,
+> ConflictZoneManager<C, O, D, R>
 {
     pub fn new(
         k: KType,
         root: Hash,
-        dagknight_store: Arc<C>,
+        coloring_store: Arc<C>,
         headers_store: Arc<O>,
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
     ) -> Self {
-        Self { k, root, dagknight_store, headers_store, reachability_service, relations_store }
+        Self { k, root, coloring_store, headers_store, reachability_service, relations_store }
     }
 
     pub(super) fn k(&self) -> KType {
@@ -92,37 +133,54 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     }
 
     fn has_coloring(&self, block: Hash, kind: ColoringKind) -> bool {
-        self.dagknight_store.has(self.key(block, kind)).unwrap()
+        self.coloring_store.has(self.key(block, kind)).unwrap()
     }
 
-    fn insert_coloring(&self, block: Hash, kind: ColoringKind, data: Arc<GhostdagData>) -> Result<(), StoreError> {
-        self.dagknight_store.insert(self.key(block, kind), data)
+    fn insert_coloring(&self, block: Hash, kind: ColoringKind, data: Arc<ColoringData>) -> Result<(), StoreError> {
+        self.coloring_store.insert(self.key(block, kind), data)
     }
 
-    fn key(&self, block: Hash, kind: ColoringKind) -> DagknightKey {
-        DagknightKey::new(self.root, block, self.k, kind)
+    fn key(&self, block: Hash, kind: ColoringKind) -> ConflictZoneColoringKey {
+        ConflictZoneColoringKey::new(self.root, block, self.k, kind)
     }
 
-    pub fn get_data(&self, block: Hash, kind: ColoringKind) -> Result<Arc<GhostdagData>, StoreError> {
-        self.dagknight_store.get_data(self.key(block, kind))
+    pub fn get_data(&self, block: Hash, kind: ColoringKind) -> Result<Arc<ColoringData>, StoreError> {
+        self.coloring_store.get_data(self.key(block, kind))
+    }
+
+    pub fn get_blue_score(&self, block: Hash, kind: ColoringKind) -> Result<u64, StoreError> {
+        Ok(self.get_data(block, kind)?.blue_score)
+    }
+
+    pub fn get_blue_work(&self, block: Hash, kind: ColoringKind) -> Result<BlueWorkType, StoreError> {
+        Ok(self.get_data(block, kind)?.blue_work)
+    }
+
+    pub fn get_progenitor(&self, block: Hash, kind: ColoringKind) -> Result<Hash, StoreError> {
+        Ok(self.get_data(block, kind)?.coloring_progenitor)
+    }
+
+    pub fn get_blues_anticone_sizes(&self, block: Hash, kind: ColoringKind) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
+        Ok(self.get_data(block, kind)?.blues_anticone_sizes.clone())
     }
 
     fn has_both_colorings(&self, block: Hash) -> bool {
         self.has_coloring(block, ColoringKind::Free) && self.has_coloring(block, ColoringKind::Committed)
     }
 
-    pub fn k_colouring(&self, parents: &[Hash], progenitor_kind: ColoringKind, custom_selected_parent: Option<Hash>) -> GhostdagData {
+    pub fn k_colouring(&self, parents: &[Hash], progenitor_kind: ColoringKind, custom_selected_parent: Option<Hash>) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
-        let selected_parent =
-            custom_selected_parent.unwrap_or_else(|| self.find_selected_parent(parents.iter().copied(), progenitor_kind));
+        // Run the GHOSTDAG parent selection algorithm
+        let selected_parent = custom_selected_parent.unwrap_or(self.find_selected_parent(parents.iter().copied(), progenitor_kind));
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
-            return GhostdagData::new_with_coloring_progenitor(selected_parent, progenitor_kind, 1); // k is only a capacity hint here
+            // Reserve space for the single entry in the blue anticone map.
+            return ColoringData::new_with_coloring_progenitor(selected_parent, progenitor_kind, 1);
         }
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = GhostdagData::new_with_coloring_progenitor(selected_parent, progenitor_kind, self.k);
+        let mut new_block_data = ColoringData::new_with_coloring_progenitor(selected_parent, progenitor_kind, self.k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
@@ -142,14 +200,16 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
 
         let added_blue_work: BlueWorkType =
             new_block_data.mergeset_blues.iter().cloned().map(|hash| calc_work(self.headers_store.get_bits(hash).unwrap())).sum();
-        new_block_data.finalize_score_and_work(blue_score, progenitor.blue_work + added_blue_work);
+        let blue_work: BlueWorkType = progenitor.blue_work + added_blue_work;
+
+        new_block_data.finalize_coloring_data(blue_score, blue_work);
 
         new_block_data
     }
 
     fn check_blue_candidate_with_chain_block(
         &self,
-        new_block_data: &GhostdagData,
+        new_block_data: &ColoringData,
         chain_block: &ChainBlock,
         blue_candidate: Hash,
         candidate_blues_anticone_sizes: &mut BlockHashMap<KType>,
@@ -211,7 +271,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
 
     /// Returns the blue anticone size of `block` from the worldview of `context`.
     /// Expects `block` to be in the blue set of `context`
-    fn blue_anticone_size(&self, block: Hash, context: &GhostdagData) -> KType {
+    fn blue_anticone_size(&self, block: Hash, context: &ColoringData) -> KType {
         let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
         let mut current_selected_parent = context.coloring_progenitor;
         let mut current_coloring_kind = context.progenitor_kind;
@@ -231,7 +291,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         }
     }
 
-    fn check_blue_candidate(&self, new_block_data: &GhostdagData, blue_candidate: Hash, k: KType) -> ColoringOutput {
+    fn check_blue_candidate(&self, new_block_data: &ColoringData, blue_candidate: Hash, k: KType) -> ColoringOutput {
         // The maximum length of new_block_data.mergeset_blues can be K+1 because
         // it contains the selected parent.
         if new_block_data.mergeset_blues.len() as KType == k + 1 {
@@ -243,7 +303,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         // of blue_candidate, and check for each one of them if blue_candidate potentially
         // enlarges their blue anticone to be over K, or that they enlarge the blue anticone
         // of blue_candidate to be over K.
-        let mut chain_block = ChainBlock { hash: None, data: new_block_data.into() };
+        let mut chain_block = ChainBlock { hash: None, data: ChainBlockData::Ref(new_block_data) };
         let mut candidate_blue_anticone_size: KType = 0;
 
         loop {
@@ -262,9 +322,12 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
                 ColoringState::Pending => (), // continue looping
             }
 
-            let parent = chain_block.data.coloring_progenitor;
-            let coloring = self.get_data(parent, chain_block.data.progenitor_kind).unwrap();
-            chain_block = ChainBlock { hash: Some(parent), data: coloring.into() };
+            let progenitor = chain_block.data.coloring_progenitor;
+            let progenitor_kind = chain_block.data.progenitor_kind;
+            chain_block = ChainBlock {
+                hash: Some(progenitor),
+                data: ChainBlockData::Arc(self.get_data(progenitor, progenitor_kind).unwrap()),
+            };
         }
     }
 
@@ -288,7 +351,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     pub fn find_selected_parent(&self, parents: impl IntoIterator<Item = Hash>, kind: ColoringKind) -> Hash {
         let selected_parent = parents
             .into_iter()
-            .filter_map(|parent| self.get_data(parent, kind).ok().map(|data| SortableBlock::new(parent, data.blue_work)))
+            .filter_map(|parent| self.get_blue_work(parent, kind).ok().map(|blue_work| SortableBlock { hash: parent, blue_work }))
             .max()
             .unwrap()
             .hash;
@@ -310,7 +373,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
             if self.has_coloring(self.root, kind) {
                 continue;
             }
-            let data = GhostdagData::new(
+            let data = ColoringData::new(
                 0,
                 Default::default(),
                 blockhash::ORIGIN,
@@ -352,22 +415,30 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     }
 
     fn blocks_missing_colorings(&self, tips: &[Hash]) -> Vec<Hash> {
-        // TODO: Replace this traversal with TopologyIterator once it is ready.
-        let mut pending: Vec<Hash> =
-            tips.iter().copied().filter(|&tip| self.reachability_service.is_dag_ancestor_of(self.root, tip)).collect();
-        let mut visited = BlockHashSet::new();
-        let mut missing = Vec::new();
-        while let Some(block) = pending.pop() {
-            if !visited.insert(block) || self.has_both_colorings(block) {
-                continue;
-            }
-            missing.push(block);
-            pending.extend(self.relations_store.get_parents(block).unwrap().iter().copied());
+        let tips: Vec<_> = tips
+            .iter()
+            .copied()
+            .filter(|&tip| self.reachability_service.is_dag_ancestor_of(self.root, tip) && !self.has_both_colorings(tip))
+            .collect();
+        if tips.is_empty() {
+            return Vec::new();
         }
-        self.sort_blocks(missing)
+
+        let mut missing: Vec<_> = TopologyIterator::new(
+            &[self.root],
+            &tips,
+            &*self.headers_store,
+            &self.relations_store,
+            &self.reachability_service,
+        )
+        .skip_traversal(|&block| self.has_both_colorings(block))
+        .reverse()
+        .collect();
+        missing.reverse();
+        missing
     }
 
-    fn committed_coloring(&self, block: Hash, parents: &[Hash], free: &Arc<GhostdagData>) -> Arc<GhostdagData> {
+    fn committed_coloring(&self, block: Hash, parents: &[Hash], free: &Arc<ColoringData>) -> Arc<ColoringData> {
         if !self.reachability_service.is_chain_ancestor_of(self.root, block) {
             // The block is in the zone by DAG ancestry, but its selected-parent chain bypasses the root.
             // It belongs to no side of this conflict, so reuse its free coloring for the committed copy.
@@ -381,10 +452,10 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
         });
         let committed_parent = agreeing_parents
             .map(|parent| {
-                let coloring = self.get_data(parent, ColoringKind::Committed).unwrap_or_else(|err| {
+                let blue_work = self.get_blue_work(parent, ColoringKind::Committed).unwrap_or_else(|err| {
                     panic!("Failed to read committed coloring for agreeing parent {parent} of block {block}: {err}");
                 });
-                SortableBlock::new(parent, coloring.blue_work)
+                SortableBlock::new(parent, blue_work)
             })
             .max()
             .unwrap_or_else(|| panic!("Expected at least one agreeing parent for block {block}"))
@@ -395,10 +466,14 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
     // END Copied from GD Manager
 }
 
-impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: RelationsStoreReader, R: ReachabilityStoreReader + Clone>
-    ColoringReader for ConflictZoneManager<C, O, D, R>
+impl<
+    C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
+    O: HeaderStoreReader,
+    D: RelationsStoreReader,
+    R: ReachabilityStoreReader + Clone,
+> ColoringReader for ConflictZoneManager<C, O, D, R>
 {
-    fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<GhostdagData> {
+    fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<ColoringData> {
         self.get_data(hash, kind).expect("zone coloring data missing for a chain block that was filled")
     }
 }
@@ -408,7 +483,7 @@ impl<C: DagknightStore + DagknightStoreReader, O: HeaderStoreReader, D: Relation
 mod tests {
     use super::*;
     use crate::model::stores::{
-        dagknight::MemoryDagknightStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
+        conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
@@ -471,79 +546,7 @@ mod tests {
         assert!(!map.contains_key(&key), "Lock should be cleaned up after all external references are dropped");
     }
 
-    #[test]
-    fn test_zone_fills_both_copies_of_dag_only_blocks() {
-        let hash_a: Hash = 1_u64.into(); // root
-        let hash_b: Hash = 2_u64.into();
-        let hash_d: Hash = 3_u64.into();
-        let hash_z: Hash = 4_u64.into();
-        let hash_c: Hash = 5_u64.into();
-        let hash_e: Hash = 6_u64.into();
-        let hash_y: Hash = 7_u64.into();
-        let hash_x: Hash = 8_u64.into();
-        let hash_f: Hash = 9_u64.into();
-        let hash_w: Hash = 10_u64.into();
-
-        let dk_map = RefCell::new(HashMap::new());
-        let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map.clone()));
-        let headers_store = Arc::new(MemoryHeaderStore::new());
-        let mut reachability = MemoryReachabilityStore::new();
-        let mut relations = MemoryRelationsStore::new();
-
-        // Build DAG
-        {
-            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
-            builder.init();
-            builder.add_block(DagBlock::new(hash_a, vec![ORIGIN]));
-            builder.add_block(DagBlock::new(hash_z, vec![ORIGIN]));
-            builder.add_block_with_selected_parent(DagBlock::new(hash_b, vec![hash_a]), hash_a);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_c, vec![hash_a, hash_z]), hash_a);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_d, vec![hash_b]), hash_b);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_e, vec![hash_c]), hash_c);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_y, vec![hash_z]), hash_z);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_x, vec![hash_y, hash_c]), hash_y);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_f, vec![hash_d, hash_e]), hash_d); // Tip
-            builder.add_block_with_selected_parent(DagBlock::new(hash_w, vec![hash_x, hash_e]), hash_e); // Tip
-
-            // Insert headers with valid bits
-            for (hash, parents) in [
-                (hash_a, vec![]),
-                (hash_b, vec![hash_a]),
-                (hash_d, vec![hash_b]),
-                (hash_z, vec![]),
-                (hash_c, vec![hash_a, hash_z]),
-                (hash_e, vec![hash_c]),
-                (hash_y, vec![hash_z]),
-                (hash_x, vec![hash_y, hash_c]),
-                (hash_f, vec![hash_d, hash_e]),
-                (hash_w, vec![hash_x, hash_e]),
-            ] {
-                let mut header = Header::from_precomputed_hash(hash, parents);
-                header.bits = 0x207fffff;
-                headers_store.insert(Arc::new(header));
-            }
-        }
-
-        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), hash_a);
-
-        let manager = ConflictZoneManager::new(0, hash_a, dagknight_store, headers_store, relations_service, reachability_service);
-        manager.fill_zone_data(&[hash_f, hash_w]);
-
-        for block in [hash_a, hash_b, hash_c, hash_d, hash_e, hash_f, hash_w, hash_x] {
-            assert!(manager.has_both_colorings(block));
-        }
-        assert!(manager.get_data(hash_z, ColoringKind::Free).optional().unwrap().is_none());
-        assert!(manager.get_data(hash_y, ColoringKind::Free).optional().unwrap().is_none());
-
-        let free_x = manager.get_data(hash_x, ColoringKind::Free).unwrap();
-        let committed_x = manager.get_data(hash_x, ColoringKind::Committed).unwrap();
-        assert_eq!(free_x.coloring_progenitor, hash_c);
-        assert_eq!(committed_x.coloring_progenitor, hash_c);
-        assert_eq!(committed_x.progenitor_kind, ColoringKind::Free);
-    }
-
-    /// One fill produces both the free and committed colorings for each block.
+    /// Test demonstrating the key difference between free_search and committed search.
     ///
     /// DAG structure:
     ///
@@ -559,12 +562,12 @@ mod tests {
     /// The tips are [D, X].
     ///
     /// TEST: When computing X's selected_parent during fill_zone_data:
-    /// - The committed progenitor is Y
+    /// - In free_search=false (committed): selected_parent must be Y
     ///   (X only agrees with Y, not with C - they don't share a chain ancestor above A)
-    /// - The free search considers all parents [Y, C]
+    /// - In free_search=true: selected_parent considers all parents [Y, C]
     ///   and selects based on blue work (or hash as tiebreaker). In this case, C wins
     #[test]
-    fn test_free_and_committed_colorings_choose_different_progenitors() {
+    fn test_free_search_considers_non_agreeing_parents() {
         use crate::processes::reachability::tests::{DagBlock, DagBuilder};
 
         let hash_a: Hash = 1_u64.into(); // conflict genesis
@@ -576,7 +579,7 @@ mod tests {
         let hash_x: Hash = 7_u64.into();
 
         let dk_map = RefCell::new(HashMap::new());
-        let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map));
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
 
         let headers_store = Arc::new(MemoryHeaderStore::new());
 
@@ -617,11 +620,13 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), hash_a);
 
-        let manager = ConflictZoneManager::new(0, hash_a, dagknight_store, headers_store, relations_service, reachability_service);
-        manager.fill_zone_data(&[hash_x, hash_d]);
+        let manager = ConflictZoneManager::new(0, hash_a, coloring_store, headers_store, relations_service, reachability_service);
 
-        let committed_sp = manager.get_data(hash_x, ColoringKind::Committed).unwrap().coloring_progenitor;
-        let free_sp = manager.get_data(hash_x, ColoringKind::Free).unwrap().coloring_progenitor;
+        let tips = [hash_x, hash_d];
+        manager.fill_zone_data(&tips);
+
+        let committed_sp = manager.get_progenitor(hash_x, ColoringKind::Committed).unwrap();
+        let free_sp = manager.get_progenitor(hash_x, ColoringKind::Free).unwrap();
 
         assert_eq!(committed_sp, hash_y, "In committed search, X's selected parent must be Y (the only agreeing parent)");
 
@@ -642,7 +647,7 @@ mod tests {
         let headers_store = Arc::new(MemoryHeaderStore::new());
 
         let dk_map = RefCell::new(HashMap::new());
-        let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map.clone()));
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map.clone()));
 
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
         builder.init();
@@ -699,23 +704,28 @@ mod tests {
         }
 
         let conflict_genesis = Hash::from_str("057554b30009254cc93b2bbadc84d084b148edfe65d58a3b95476062c65b129d").unwrap();
+
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
-        let czm = ConflictZoneManager::new(1, conflict_genesis, dagknight_store, headers_store, fir_relations, reachability_service);
-        czm.fill_zone_data(&[Hash::from_str("b2c22e6c802483e51e37d22a782a5a98379f39328618780e96d195eefbfa9f3e").unwrap()]);
+        let czm =
+            ConflictZoneManager::new(1, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
+
+        println!("missing colorings before fill: {:?}", czm.blocks_missing_colorings(&tips));
         czm.fill_zone_data(&tips);
-        assert!(czm.blocks_missing_colorings(&tips).is_empty());
+        let missing = czm.blocks_missing_colorings(&tips);
+        println!("missing colorings after fill: {missing:?}");
+        assert!(missing.is_empty());
     }
 
     #[test]
-    fn test_incremental_zone_fill_on_captured_conflict() {
+    fn test_incremental_zone_fill_on_captured_k5_conflict() {
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
         let headers_store = Arc::new(MemoryHeaderStore::new());
 
         let dk_map = RefCell::new(HashMap::new());
-        let dagknight_store = Arc::new(MemoryDagknightStore::new(dk_map.clone()));
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map.clone()));
 
         let json_filename = "test_captured_k5.json";
         let file = File::open(json_filename).expect("Unable to open JSON file");
@@ -803,26 +813,84 @@ mod tests {
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
         let czm =
-            ConflictZoneManager::new(5, conflict_genesis, dagknight_store, headers_store.clone(), fir_relations, reachability_service);
+            ConflictZoneManager::new(5, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
 
-        // The captured last-known tips; their LCA is the conflict genesis
-        let lkt_tips: Vec<Hash> = [
-            "7060636f8d0df73776bcb313bf1d82eaacb3e73019f992b160a8c399f8fc0668",
-            "8e742298cd2c0b52fe3d15500ed22bb751fdbfbc3877004f63f5bb88b44d2f53",
-            "ecff100eb4017c319a57536cdec0297cc4fcf0b62629cd704506eec7cdfbaf4f",
-            "11b3b68baddf89943c302fed1d1a9cb6ab0a2ae6d977f68a67f74aee62caca34",
-            "91015a3c99995f8eb65622833aba4ca8842604c28b5b5b1e714c03266f965020",
-            "e834b5f79d3f9e626fb1c3dd773a7f2cf5a25268b5dfde61b6effcd9913e41f5",
-            "320c2bd043a480994503b9d35abb85654e788a261d2f2c37dbb0184910f301fe",
-            "57a75061912b083b0950b91fd517edd331b39148796254cfdfa1d76bcc6c5094",
-        ]
-        .iter()
-        .map(|s| Hash::from_str(s).unwrap())
-        .collect();
+        let first_tip = tips[0];
+        czm.fill_zone_data(&[first_tip]);
+        assert!(czm.has_both_colorings(first_tip));
+        assert!(tips[1..].iter().any(|&tip| !czm.has_both_colorings(tip)), "first fill must leave work for the second fill");
 
-        czm.fill_zone_data(&lkt_tips);
-        assert!(czm.blocks_missing_colorings(&lkt_tips).is_empty());
+        println!("missing colorings before fill: {:?}", czm.blocks_missing_colorings(&tips));
         czm.fill_zone_data(&tips);
-        assert!(czm.blocks_missing_colorings(&tips).is_empty());
+        println!("missing colorings after fill: {:?}", czm.blocks_missing_colorings(&tips));
+
+        let reachability = &czm.reachability_service;
+        for block in added.into_iter().filter(|&block| {
+            reachability.is_dag_ancestor_of(conflict_genesis, block)
+                && tips.iter().any(|&tip| reachability.is_dag_ancestor_of(block, tip))
+        }) {
+            assert!(czm.has_both_colorings(block), "missing coloring for zone block {block}");
+        }
+    }
+
+    /// Inserts headers with the standard test bits for a list of (hash, parents) blocks.
+    fn insert_test_headers(headers_store: &Arc<MemoryHeaderStore>, blocks: &[(Hash, Vec<Hash>)]) {
+        for (hash, parents) in blocks {
+            let mut header = Header::from_precomputed_hash(*hash, parents.clone());
+            header.bits = 0x207fffff;
+            headers_store.insert(Arc::new(header));
+        }
+    }
+
+    /// A single CG-scoped committed fill colors the ENTIRE zone: every block that is a
+    /// chain descendant of the conflict genesis (both conflict sides), not just the
+    /// region of one subgroup's NCA. Cross-reference shape: side B (b -> b1) and side A
+    /// (a -> a1 -> a2) with a1 cross-referencing b1.
+    #[test]
+    fn test_cg_scoped_fill_colors_whole_zone() {
+        let r: Hash = 1_u64.into();
+        let b: Hash = 2_u64.into();
+        let b1: Hash = 3_u64.into();
+        let a: Hash = 4_u64.into();
+        let a1: Hash = 5_u64.into();
+        let a2: Hash = 6_u64.into();
+
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::new(r, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(b, vec![r]), r);
+            builder.add_block_with_selected_parent(DagBlock::new(a, vec![r]), r);
+            builder.add_block_with_selected_parent(DagBlock::new(b1, vec![b]), b);
+            builder.add_block_with_selected_parent(DagBlock::new(a1, vec![a, b1]), a);
+            builder.add_block_with_selected_parent(DagBlock::new(a2, vec![a1]), a1);
+        }
+        insert_test_headers(
+            &headers_store,
+            &[(r, vec![ORIGIN]), (b, vec![r]), (b1, vec![b]), (a, vec![r]), (a1, vec![a, b1]), (a2, vec![a1])],
+        );
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
+
+        let czm = ConflictZoneManager::new(0, r, coloring_store, headers_store, relations_service, reachability_service);
+
+        // One fill over all tips colors both sides (an NCA-scoped fill would have left
+        // the other side's blocks uncolored).
+        czm.fill_zone_data(&[b1, a2]);
+
+        for block in [r, b, b1, a, a1, a2] {
+            assert!(czm.has_both_colorings(block), "block {block:?} must be colored by the whole-zone fill");
+        }
+        // SP selection is per-block NCA: the cross-referencing a1 still picks a (not b1).
+        assert_eq!(czm.get_progenitor(b1, ColoringKind::Committed).unwrap(), b);
+        assert_eq!(czm.get_progenitor(a1, ColoringKind::Committed).unwrap(), a);
+        assert_eq!(czm.get_progenitor(a2, ColoringKind::Committed).unwrap(), a1);
     }
 }

@@ -9,6 +9,7 @@ use kaspa_math::Uint192;
 use num_traits::Zero;
 
 use crate::model::services::reachability::{MTReachabilityService, ReachabilityService};
+use crate::model::stores::ghostdag::ColoringKind;
 use crate::model::stores::headers::HeaderStoreReader;
 use crate::model::stores::reachability::ReachabilityStoreReader;
 use crate::processes::dagknight::umc_cascade_persistence::{
@@ -322,8 +323,9 @@ fn strict_ancestor_index(chain: &[Hash], source: Hash, reachability: &impl Reach
 /// remaining mergesets above the checkpoint. When `None`, starts from scratch.
 ///
 /// `from_checkpoint` indicates whether we started from a checkpoint (caller's responsibility).
-/// `estimated_effort_saved` is the checkpoint coloring's blue score, or zero without a checkpoint.
-/// `estimated_effort_total` is virtual_gd.blue_score (total blues in the conflict zone).
+/// `estimated_effort_saved` estimates how many blue blocks the checkpoint lets us skip.
+/// Use the checkpoint coloring's blue score, or zero when starting from scratch.
+/// `estimated_effort_total` is virtual_cd.blue_score (total blues in the conflict zone).
 pub fn run_cascade(
     mut mergeset_stack: Vec<Mergeset>,
     conflict_genesis: BlockWithWork,
@@ -423,7 +425,7 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
     fn vote(&self, ctx: &UmcVotingContext<'_>) -> CascadeResult {
         let conflict_genesis = ctx.conflict_genesis;
         let subgroup = ctx.subgroup;
-        let virtual_gd = ctx.virtual_gd;
+        let virtual_cd = ctx.virtual_cd;
         let k = ctx.k;
         let coloring_reader = ctx.coloring_reader;
 
@@ -431,22 +433,22 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
 
         // Collect mergesets from virtual back to a checkpoint or the conflict genesis.
         let mut mergeset_stack: Vec<Mergeset> = Vec::new();
-        let mut coloring_source = None;
-        let mut checkpoint_state = None;
-        let mut curr_gd = Arc::new(virtual_gd.clone());
+        let mut coloring_source: Option<(Hash, ColoringKind)> = None;
+        let mut checkpoint_state: Option<UmcCascadePersistedState> = None;
+        let mut curr_cd = Arc::new(virtual_cd.clone());
 
         while coloring_source.is_none_or(|(block, _)| block != conflict_genesis) {
             let blues: Vec<(Hash, BlueWorkType)> =
-                curr_gd.mergeset_blues.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
+                curr_cd.mergeset_blues.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
 
             let reds: Vec<(Hash, BlueWorkType)> =
-                curr_gd.mergeset_reds.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
+                curr_cd.mergeset_reds.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
 
             mergeset_stack.push(Mergeset { coloring_source, mergeset_blues: blues, mergeset_reds: reds });
 
-            let (progenitor, progenitor_kind) = (curr_gd.coloring_progenitor, curr_gd.progenitor_kind);
+            let (progenitor, progenitor_kind) = (curr_cd.coloring_progenitor, curr_cd.progenitor_kind);
             coloring_source = Some((progenitor, progenitor_kind));
-            curr_gd = coloring_reader.get_coloring_data(progenitor, progenitor_kind);
+            curr_cd = coloring_reader.get_coloring_data(progenitor, progenitor_kind);
 
             let state_key = UmcCascadeKey::new(conflict_genesis, k, next_chain_ancestor_of_subgroup, progenitor, progenitor_kind);
             if let Ok(Some(existing_state)) = self.umc_persistence_store.get_checkpoint(state_key) {
@@ -455,8 +457,8 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
             }
         }
 
-        let estimated_effort_total = virtual_gd.blue_score;
-        let estimated_effort_saved = if checkpoint_state.is_some() { curr_gd.blue_score } else { 0 };
+        let estimated_effort_total = virtual_cd.blue_score;
+        let estimated_effort_saved = if checkpoint_state.is_some() { curr_cd.blue_score } else { 0 };
         let cg_work = calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
         let conflict_genesis_block = BlockWithWork::new(conflict_genesis, cg_work);
 
@@ -480,7 +482,6 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
 mod checkpoint_tests {
     use super::*;
     use crate::model::services::reachability::MTReachabilityService;
-    use crate::model::stores::ghostdag::ColoringKind;
     use crate::model::stores::reachability::{MemoryReachabilityStore, ReachabilityStore};
     use crate::processes::dagknight::umc_cascade_persistence::{MemoryUmcCascadeStore, UmcCascadeKey, UmcCascadeStoreReader};
     use crate::processes::reachability::interval::Interval;
@@ -579,7 +580,7 @@ mod checkpoint_tests {
         let stack: Vec<Mergeset> = vec![
             Mergeset { coloring_source: None, mergeset_blues: vec![(Hash::from_u64_word(4), work())], mergeset_reds: vec![] },
             Mergeset {
-                coloring_source: Some((Hash::from_u64_word(3), ColoringKind::Free)),
+                coloring_source: Some((Hash::from_u64_word(3), ColoringKind::Committed)),
                 mergeset_blues: vec![(Hash::from_u64_word(3), work())],
                 mergeset_reds: vec![(Hash::from_u64_word(1), work())], // Gray: it is the next chain ancestor
             },
@@ -588,7 +589,7 @@ mod checkpoint_tests {
         let result1 = run_cascade(stack.clone(), cg, k, nca, &reachability, store.clone(), None, 0, 0);
 
         // Reload from checkpoint
-        let checkpoint_key = UmcCascadeKey::new(cg.hash, k, nca, Hash::from_u64_word(3), ColoringKind::Free);
+        let checkpoint_key = UmcCascadeKey::new(cg.hash, k, nca, Hash::from_u64_word(3), ColoringKind::Committed);
         let checkpoint_state = store.get_checkpoint(checkpoint_key).unwrap();
         assert!(checkpoint_state.is_some());
 

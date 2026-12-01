@@ -750,7 +750,7 @@ impl ConsensusApi for Consensus {
     }
 
     fn get_sink(&self) -> Hash {
-        self.lkg_virtual_state.load().coloring_ghostdag_data.coloring_progenitor
+        self.lkg_virtual_state.load().coloring_ghostdag_data.selected_parent
     }
 
     fn get_sink_timestamp(&self) -> u64 {
@@ -1650,7 +1650,7 @@ impl ConsensusApi for Consensus {
                 self.validate_block_exists(hash)?;
                 let ghostdag_data = self.topology_ghostdag_store.get_data(hash).unwrap();
                 // The selected parent header is used within to check for sampling activation, so we verify its existence first
-                if !self.headers_store.has(ghostdag_data.coloring_progenitor).unwrap() {
+                if !self.headers_store.has(ghostdag_data.selected_parent).unwrap() {
                     return Err(ConsensusError::DifficultyError(DifficultyError::InsufficientWindowData(0)));
                 }
                 self.estimate_network_hashes_per_second_impl(&ghostdag_data, window_size)

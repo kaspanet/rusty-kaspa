@@ -312,7 +312,7 @@ async fn ghostdag_test() {
             let output_ghostdag_data = ghostdag_store.get_data(block_id).unwrap();
 
             assert_eq!(
-                output_ghostdag_data.coloring_progenitor,
+                output_ghostdag_data.selected_parent,
                 string_to_hash(&block.selected_parent),
                 "selected parent assertion failed for {}",
                 block.id,

@@ -97,7 +97,7 @@ impl<'a> UtxoProcessingContext<'a> {
     }
 
     pub fn selected_parent(&self) -> Hash {
-        self.ghostdag_data.coloring_progenitor
+        self.ghostdag_data.selected_parent
     }
 }
 
@@ -233,7 +233,7 @@ impl VirtualStateProcessor {
         // header-validity. This maintains compatibility with protocols like DAGKNIGHT,
         // which may not compute selected parents for every block, while still securing
         // the pruning point (which is a qualified chain block by definition).
-        let selected_parent = ctx.ghostdag_data.coloring_progenitor;
+        let selected_parent = ctx.ghostdag_data.selected_parent;
         let first_parent = header.direct_parents()[0];
         if first_parent != selected_parent {
             return Err(WrongSelectedParentOrder(header.hash, selected_parent, first_parent));

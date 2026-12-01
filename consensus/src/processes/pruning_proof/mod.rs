@@ -445,11 +445,11 @@ where
         let mut current_gd = high_gd;
         let mut current = high;
         while current_gd.blue_score + depth >= high_gd.blue_score {
-            if current_gd.coloring_progenitor.is_origin() {
+            if current_gd.selected_parent.is_origin() {
                 break;
             }
             let prev = current;
-            current = current_gd.coloring_progenitor;
+            current = current_gd.selected_parent;
             current_gd = self.get_compact_data(current).map_err(|err| {
                 ProofInternalError::BlockAtDepth(format!(
                     "high: {}, depth: {}, current: {}, high blue score: {}, current blue score: {}, {}",

@@ -49,6 +49,12 @@ pub struct MemoryRankStore {
     ranks: RwLock<HashMap<RankKey, KType>>,
 }
 
+impl MemoryRankStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 impl RankStoreReader for MemoryRankStore {
     fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<KType, StoreError> {
         let key = RankKey::new(block, conflict_genesis);

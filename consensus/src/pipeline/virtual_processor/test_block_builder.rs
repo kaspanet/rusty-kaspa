@@ -43,7 +43,7 @@ impl TestBlockBuilder {
         let virtual_read = self.virtual_stores.read();
         let virtual_state = virtual_read.state.get().unwrap();
         let finality_point = ORIGIN; // No real finality point since we are not actually building virtual here
-        let sink = virtual_state.coloring_ghostdag_data.coloring_progenitor;
+        let sink = virtual_state.coloring_ghostdag_data.selected_parent;
         let mut accumulated_diff = virtual_state.utxo_diff.clone().to_reversed();
         let dk_active = self.dagknight_activation.is_active(virtual_state.daa_score);
         // Same sink search as resolve_virtual: DK v2 writes pruning samples for the

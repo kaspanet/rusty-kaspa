@@ -4,7 +4,8 @@ use crate::{
     model::{
         services::{reachability::MTReachabilityService, relations::MTRelationsService, statuses::MTStatusesService},
         stores::{
-            DB, block_window_cache::BlockWindowCacheStore, daa::DbDaaStore, dagknight::DbDagknightStore, dagknight_rank::DbRankStore,
+            DB, block_window_cache::BlockWindowCacheStore, conflict_zone_coloring::DbConflictZoneColoringStore, daa::DbDaaStore,
+            dagknight_rank::DbRankStore,
             depth::DbDepthStore, ghostdag::DbGhostdagStore, headers::DbHeadersStore, headers_selected_tip::DbHeadersSelectedTipStore,
             past_pruning_points::DbPastPruningPointsStore, pruning::DbPruningStore, pruning_samples::DbPruningSamplesStore,
             reachability::DbReachabilityStore, relations::DbRelationsStore, selected_chain::DbSelectedChainStore,
@@ -52,7 +53,7 @@ pub type DbPruningPointManager = PruningPointManager<
 pub type DbBlockDepthManager = BlockDepthManager<DbDepthStore, DbReachabilityStore, DbGhostdagStore, DbHeadersStore>;
 pub type DbParentsManager = ParentsManager<DbHeadersStore, DbReachabilityStore, MTRelationsService<DbRelationsStore>>;
 pub type DbDagknightExecutor = DagknightExecutor<
-    DbDagknightStore,
+    DbConflictZoneColoringStore,
     DbHeadersStore,
     MTRelationsService<DbRelationsStore>,
     DbUmcCascadeStore,
@@ -149,7 +150,7 @@ impl ConsensusServices {
         let dagknight_counters = Arc::<crate::processes::dagknight::DagknightCounters>::default();
         let dagknight_executor = DagknightExecutor {
             genesis_hash: params.genesis.hash,
-            dagknight_store: storage.dagknight_store.clone(),
+            coloring_store: storage.coloring_store.clone(),
             rank_store: storage.dagknight_rank_store.clone(),
             headers_store: storage.headers_store.clone(),
             relations_store: Arc::new(RwLock::new(relations_service.clone())),
