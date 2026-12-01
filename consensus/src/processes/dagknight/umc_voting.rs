@@ -44,14 +44,16 @@ pub struct UmcVotingContext<'a> {
 /// executor for testability. Mirrors the `TieBreaker` trait in `tie_breaking.rs`.
 pub trait UmcVoter {
     /// Runs UMC voting for the zone described by `ctx`.
-    fn vote(&self, ctx: &UmcVotingContext<'_>) -> CascadeResult;
+    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult;
 }
 
-/// Voting result including effort statistics for performance monitoring.
+/// Outcome of one UMC vote: the decision, the working tree's root minimum,
+/// and effort statistics for performance monitoring.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CascadeResult {
+pub struct VoteResult {
     /// The working tree's root minimum over the voted zone.
     pub virtual_score: SignedWork,
+    /// Whether the zone passed the UMC test at the deficit.
     pub accepted: bool,
     /// Arrivals applied by this vote: the hole replay plus the virtual mergeset.
     pub voting_blocks: u64,

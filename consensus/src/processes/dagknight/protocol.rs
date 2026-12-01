@@ -27,7 +27,7 @@ use crate::{
             tie_breaking::{DagknightTieBreaker, TieBreakContext, TieBreaker},
             umc_tree::UmcTreeStores,
             umc_tree_voter::{TreeUmcVoter, umc_deficit_work},
-            umc_voting::CascadeResult,
+            umc_voting::VoteResult,
         },
         ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
@@ -237,7 +237,7 @@ impl<
         virtual_cd: &ColoringData,
         k: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
-    ) -> CascadeResult {
+    ) -> VoteResult {
         let voter = TreeUmcVoter::new(
             self.headers_store.clone(),
             self.reachability_service.clone(),

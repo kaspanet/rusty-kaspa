@@ -12,7 +12,7 @@ use crate::{
     processes::{
         dagknight::{
             Bucket,
-            umc_voting::{CascadeResult, SignedWork, UmcVoter, UmcVotingContext},
+            umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult},
         },
         difficulty::calc_work,
         ghostdag::ordering::SortableBlock,
@@ -38,7 +38,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> Baselin
 }
 
 impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVoter for BaselineUmcVoter<O, R> {
-    fn vote(&self, ctx: &UmcVotingContext<'_>) -> CascadeResult {
+    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
         let conflict_genesis = ctx.conflict_genesis;
         let subgroup = ctx.subgroup;
         let virtual_cd = ctx.virtual_cd;
@@ -79,7 +79,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         let helper = BaselineCascadeHelper::new(blues, reds, deficit_work, &is_ancestor, conflict_genesis);
         let (total_vote, virtual_score, _per_blue_buckets) = helper.compute_all_votes();
 
-        CascadeResult {
+        VoteResult {
             virtual_score,
             accepted: total_vote >= SignedWork::zero(),
             voting_blocks,

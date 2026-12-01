@@ -17,7 +17,7 @@ use crate::{
     processes::{
         dagknight::{
             umc_tree::{AncestryProbe, Arrival, OpenTree, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores},
-            umc_voting::{CascadeResult, SignedWork, UmcVoter, UmcVotingContext},
+            umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult},
         },
         difficulty::calc_work,
     },
@@ -62,7 +62,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 }
 
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for TreeUmcVoter<O, R> {
-    fn vote(&self, ctx: &UmcVotingContext<'_>) -> CascadeResult {
+    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
         let k = ctx.k;
         let conflict_genesis = ctx.conflict_genesis;
         let reader = ctx.coloring_reader;
@@ -159,7 +159,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
             estimated_effort_saved + applied_blues
         );
 
-        CascadeResult {
+        VoteResult {
             virtual_score,
             accepted,
             voting_blocks,
