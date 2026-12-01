@@ -16,7 +16,7 @@ use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreError, StoreResu
 use kaspa_database::registry::DatabaseStorePrefixes;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-use super::keys::{NodeKey, VersionKey};
+use super::keys::{NodeKey, RecordIndexKey, VersionKey};
 use super::records::{
     NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata, VersionedNode, decode_metadata, decode_node,
     encode_metadata, encode_node,
@@ -38,6 +38,8 @@ pub struct DbUmcTreeStore<T, S> {
     pub(crate) node_prefix: u8,
     /// Key prefix byte of the version-metadata namespace.
     pub(crate) version_prefix: u8,
+    /// Key prefix byte of the published-record index namespace.
+    pub(crate) index_prefix: u8,
     /// Anchor map this store reads registrations from and reserves transient
     /// vote ids against. Two live images over these namespaces must never
     /// both reserve.
@@ -57,6 +59,7 @@ impl<T, S> DbUmcTreeStore<T, S> {
             anchors,
             node_prefix: DatabaseStorePrefixes::DagKnightUmcNodes.into(),
             version_prefix: DatabaseStorePrefixes::DagKnightUmcVersions.into(),
+            index_prefix: DatabaseStorePrefixes::DagKnightUmcRecordIndex.into(),
             marker: PhantomData,
         }
     }
@@ -70,10 +73,10 @@ impl<T, S> DbUmcTreeStore<T, S> {
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
-    /// Commit one publication atomically: node puts and the metadata put,
-    /// keyed by the state's `version`, in a single `WriteBatch`. An id that
-    /// already names a published state of this `k` is `KeyAlreadyExists` with
-    /// nothing written.
+    /// Commit one publication atomically: node puts, one record-index put per
+    /// record, and the metadata put, keyed by the state's `version`, in a
+    /// single `WriteBatch`. An id that already names a published state of this
+    /// `k` is `KeyAlreadyExists` with nothing written.
     pub(crate) fn commit_publish(&self, k: KType, publish: &PublishedVersion<T, S>) -> StoreResult<u64> {
         if self.metadata(k, publish.version)?.is_some() {
             return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", publish.version)));
@@ -84,6 +87,9 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
             for (coord, record) in publish.records.iter() {
                 let key = NodeKey::new(self.node_prefix, k, coord.h, coord.j, publish.version);
                 writer.put(key, encode_node(record).as_bytes()).map_err(StoreError::DbError)?;
+                writer
+                    .put(RecordIndexKey::new(self.index_prefix, publish.version, k, coord.h, coord.j), [].as_slice())
+                    .map_err(StoreError::DbError)?;
             }
             let vkey = VersionKey::new(self.version_prefix, k, publish.version);
             writer.put(vkey, encode_metadata(&publish.metadata).as_bytes()).map_err(StoreError::DbError)?;
@@ -448,5 +454,42 @@ mod tests {
         // A fresh store bypasses the registering instance's cache.
         let error = Store::new(db.clone(), version_map(db, 0)).resolve_anchor(&key).unwrap_err();
         assert!(matches!(error, StoreError::DataInconsistency(ref message) if message.contains("8 big-endian bytes")));
+    }
+
+    /// Publication writes one empty-valued record-index key per record, keyed
+    /// by the published version: `84 | be(version) | k | h | j`.
+    #[test]
+    fn publish_writes_the_record_index() {
+        let (_lt, store) = make_store();
+        let version = store.allocate().unwrap();
+        store.publish(0, sample_version(version, 42)).unwrap();
+        let sample = sample_version(version, 42);
+
+        let prefix: u8 = DatabaseStorePrefixes::DagKnightUmcRecordIndex.into();
+        for coord in sample.records.keys() {
+            let mut key = vec![prefix];
+            key.extend_from_slice(&version.to_be_bytes());
+            key.extend_from_slice(&0u16.to_be_bytes());
+            key.extend_from_slice(&coord.h.to_be_bytes());
+            key.extend_from_slice(&coord.j.to_be_bytes());
+            assert_eq!(store.db.get(&key).unwrap(), Some(vec![]), "index key of (h {}, j {})", coord.h, coord.j);
+        }
+
+        // The index prefix holds exactly one key per published record.
+        let mut expected: Vec<Vec<u8>> =
+            sample.records.keys().map(|coord| RecordIndexKey::new(prefix, version, 0, coord.h, coord.j).as_bytes().to_vec()).collect();
+        expected.sort();
+        let mut actual = Vec::new();
+        let mut iter = store.db.raw_iterator();
+        iter.seek(vec![prefix]);
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
+            if !key.starts_with(&[prefix]) {
+                break;
+            }
+            actual.push(key.to_vec());
+            iter.next();
+        }
+        assert_eq!(actual, expected);
     }
 }
