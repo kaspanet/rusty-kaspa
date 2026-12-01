@@ -64,7 +64,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
                     reds.push((red_block, red_work, header_work));
                 }
             }
-            curr_cd = coloring_reader.get_coloring_data(curr_cd.coloring_progenitor);
+            curr_cd = coloring_reader.get_coloring_data(curr_cd.coloring_progenitor, curr_cd.progenitor_kind);
         }
 
         let cg_block_work = calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
