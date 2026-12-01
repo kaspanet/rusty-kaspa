@@ -322,7 +322,7 @@ impl<
                 .iter()
                 .filter_map(|(curr_conflict_genesis, subgroup)| {
                     // `subgroup` is an `&Arc<Vec<Hash>>` here; pass a `&[Hash]` to the colouring function
-                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, k, &conflict_zone_manager).map(
+                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, &conflict_zone_manager).map(
                         |selected_parent| {
                             (
                                 (*curr_conflict_genesis, subgroup.clone()),
@@ -360,12 +360,12 @@ impl<
         conflict_genesis: Hash,
         subgroup: &[Hash],
         all_tips: &[Hash],
-        k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
+        let k_to_check = conflict_zone_manager.k();
         // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
         let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied(), ColoringKind::Committed);
-        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, k_to_check, ColoringKind::Committed, Some(subgroup_virtual_sp));
+        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Committed, Some(subgroup_virtual_sp));
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);

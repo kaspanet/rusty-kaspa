@@ -128,6 +128,10 @@ impl<
         Self { k, root, coloring_store, headers_store, reachability_service, relations_store }
     }
 
+    pub(super) fn k(&self) -> KType {
+        self.k
+    }
+
     fn has_coloring(&self, block: Hash, kind: ColoringKind) -> bool {
         self.coloring_store.has(self.key(block, kind)).unwrap()
     }
@@ -164,13 +168,7 @@ impl<
         self.has_coloring(block, ColoringKind::Free) && self.has_coloring(block, ColoringKind::Committed)
     }
 
-    pub fn k_colouring(
-        &self,
-        parents: &[Hash],
-        k: KType,
-        progenitor_kind: ColoringKind,
-        custom_selected_parent: Option<Hash>,
-    ) -> ColoringData {
+    pub fn k_colouring(&self, parents: &[Hash], progenitor_kind: ColoringKind, custom_selected_parent: Option<Hash>) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
         // Run the GHOSTDAG parent selection algorithm
@@ -182,12 +180,12 @@ impl<
             return ColoringData::new_with_coloring_progenitor(selected_parent, progenitor_kind, 1);
         }
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = ColoringData::new_with_coloring_progenitor(selected_parent, progenitor_kind, k);
+        let mut new_block_data = ColoringData::new_with_coloring_progenitor(selected_parent, progenitor_kind, self.k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
         for blue_candidate in ordered_mergeset.iter().cloned() {
-            let coloring = self.check_blue_candidate(&new_block_data, blue_candidate, k);
+            let coloring = self.check_blue_candidate(&new_block_data, blue_candidate, self.k);
 
             if let ColoringOutput::Blue(blue_anticone_size, blues_anticone_sizes) = coloring {
                 // No k-cluster violation found, we can now set the candidate block as blue
@@ -401,7 +399,7 @@ impl<
             for block in self.blocks_missing_colorings(tips) {
                 let parents = self.relations_store.get_parents(block).unwrap();
                 let free = self.get_data(block, ColoringKind::Free).optional().unwrap().unwrap_or_else(|| {
-                    let data = Arc::new(self.k_colouring(&parents, self.k, ColoringKind::Free, None));
+                    let data = Arc::new(self.k_colouring(&parents, ColoringKind::Free, None));
                     self.insert_coloring(block, ColoringKind::Free, data.clone()).idempotent().unwrap();
                     data
                 });
@@ -463,7 +461,7 @@ impl<
             .unwrap_or_else(|| panic!("Expected at least one agreeing parent for block {block}"))
             .hash;
 
-        Arc::new(self.k_colouring(parents, self.k, ColoringKind::Committed, Some(committed_parent)))
+        Arc::new(self.k_colouring(parents, ColoringKind::Committed, Some(committed_parent)))
     }
     // END Copied from GD Manager
 }
