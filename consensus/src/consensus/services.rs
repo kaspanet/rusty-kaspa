@@ -4,8 +4,8 @@ use crate::{
     model::{
         services::{reachability::MTReachabilityService, relations::MTRelationsService, statuses::MTStatusesService},
         stores::{
-            DB, block_window_cache::BlockWindowCacheStore, daa::DbDaaStore, dagknight::DbDagknightStore, dagknight_rank::DbRankStore, depth::DbDepthStore,
-            ghostdag::DbGhostdagStore, headers::DbHeadersStore, headers_selected_tip::DbHeadersSelectedTipStore,
+            DB, block_window_cache::BlockWindowCacheStore, daa::DbDaaStore, dagknight::DbDagknightStore, dagknight_rank::DbRankStore,
+            depth::DbDepthStore, ghostdag::DbGhostdagStore, headers::DbHeadersStore, headers_selected_tip::DbHeadersSelectedTipStore,
             past_pruning_points::DbPastPruningPointsStore, pruning::DbPruningStore, pruning_samples::DbPruningSamplesStore,
             reachability::DbReachabilityStore, relations::DbRelationsStore, selected_chain::DbSelectedChainStore,
             statuses::DbStatusesStore,
@@ -51,8 +51,14 @@ pub type DbPruningPointManager = PruningPointManager<
 >;
 pub type DbBlockDepthManager = BlockDepthManager<DbDepthStore, DbReachabilityStore, DbGhostdagStore, DbHeadersStore>;
 pub type DbParentsManager = ParentsManager<DbHeadersStore, DbReachabilityStore, MTRelationsService<DbRelationsStore>>;
-pub type DbDagknightExecutor =
-    DagknightExecutor<DbDagknightStore, DbHeadersStore, MTRelationsService<DbRelationsStore>, DbUmcCascadeStore, DbReachabilityStore, DbRankStore>;
+pub type DbDagknightExecutor = DagknightExecutor<
+    DbDagknightStore,
+    DbHeadersStore,
+    MTRelationsService<DbRelationsStore>,
+    DbUmcCascadeStore,
+    DbReachabilityStore,
+    DbRankStore,
+>;
 
 pub struct ConsensusServices {
     // Underlying storage

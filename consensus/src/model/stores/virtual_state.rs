@@ -101,7 +101,11 @@ impl VirtualState {
     }
 
     pub fn to_virtual_state_approx_id(&self) -> VirtualStateApproxId {
-        VirtualStateApproxId::new(self.daa_score, self.topology_ghostdag_data.blue_work, self.coloring_ghostdag_data.coloring_progenitor)
+        VirtualStateApproxId::new(
+            self.daa_score,
+            self.topology_ghostdag_data.blue_work,
+            self.coloring_ghostdag_data.coloring_progenitor,
+        )
     }
 }
 

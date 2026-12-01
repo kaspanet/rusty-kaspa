@@ -340,19 +340,12 @@ impl<
                 .iter()
                 .filter_map(|(curr_conflict_genesis, subgroup)| {
                     // `subgroup` is an `&Arc<Vec<Hash>>` here; pass a `&[Hash]` to the colouring function
-                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, &zone).map(
-                        |selected_parent| {
-                            (
-                                (*curr_conflict_genesis, subgroup.clone()),
-                                GroupMetadata {
-                                    conflict_genesis: *curr_conflict_genesis,
-                                    subgroup: subgroup.clone(),
-                                    k,
-                                    selected_parent,
-                                },
-                            )
-                        },
-                    )
+                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, &zone).map(|selected_parent| {
+                        (
+                            (*curr_conflict_genesis, subgroup.clone()),
+                            GroupMetadata { conflict_genesis: *curr_conflict_genesis, subgroup: subgroup.clone(), k, selected_parent },
+                        )
+                    })
                 })
                 .unzip();
 

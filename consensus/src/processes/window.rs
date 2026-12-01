@@ -166,7 +166,8 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
             WindowType::VaryingWindow(_) => None,
         };
 
-        let selected_parent_blue_work = self.topology_ghostdag_store.get_blue_work(coloring_ghostdag_data.coloring_progenitor).unwrap();
+        let selected_parent_blue_work =
+            self.topology_ghostdag_store.get_blue_work(coloring_ghostdag_data.coloring_progenitor).unwrap();
 
         // Try to initialize the window from the cache directly
         if let Some(res) = self.try_init_from_cache(
@@ -211,9 +212,11 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
             }
 
             // Needed for blue_work
-            let parent_topology_ghostdag = self.topology_ghostdag_store.get_data(current_coloring_ghostdag.coloring_progenitor).unwrap();
+            let parent_topology_ghostdag =
+                self.topology_ghostdag_store.get_data(current_coloring_ghostdag.coloring_progenitor).unwrap();
             // Needed for selected parent
-            let parent_coloring_ghostdag = self.coloring_ghostdag_store.get_data(current_coloring_ghostdag.coloring_progenitor).unwrap();
+            let parent_coloring_ghostdag =
+                self.coloring_ghostdag_store.get_data(current_coloring_ghostdag.coloring_progenitor).unwrap();
 
             // No need to further iterate since past of selected parent has only lower blue work
             if !window_heap.can_push(current_coloring_ghostdag.coloring_progenitor, parent_topology_ghostdag.blue_work) {
@@ -365,7 +368,8 @@ impl<T: GhostdagStoreReader, U: BlockWindowCacheReader + BlockWindowCacheWriter,
 
     fn calc_past_median_time(&self, coloring_ghostdag_data: &GhostdagData) -> Result<(u64, Arc<BlockWindowHeap>), RuleError> {
         let window = self.block_window(coloring_ghostdag_data, WindowType::MedianTimeWindow)?;
-        let past_median_time = self.past_median_time_manager.calc_past_median_time(&window, coloring_ghostdag_data.coloring_progenitor)?;
+        let past_median_time =
+            self.past_median_time_manager.calc_past_median_time(&window, coloring_ghostdag_data.coloring_progenitor)?;
         Ok((past_median_time, window))
     }
 

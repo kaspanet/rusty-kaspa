@@ -257,7 +257,12 @@ impl CascadeMaintainer {
     }
 
     /// Serialize and save the checkpoint state for the given coloring node.
-    pub fn save_state(&mut self, key: UmcCascadeKey, voting_blocks: u64, cascade_store: Arc<dyn UmcCascadeStore>) -> Result<(), StoreError> {
+    pub fn save_state(
+        &mut self,
+        key: UmcCascadeKey,
+        voting_blocks: u64,
+        cascade_store: Arc<dyn UmcCascadeStore>,
+    ) -> Result<(), StoreError> {
         let persisted_state = self.to_persisted_state(voting_blocks);
         cascade_store.insert_checkpoint(key, persisted_state)
     }
@@ -514,11 +519,7 @@ mod checkpoint_tests {
 
         // Stack: Virtual → Chain4 → CG
         let stack: Vec<Mergeset> = vec![
-            Mergeset {
-                coloring_source: None,
-                mergeset_blues: vec![(Hash::from_u64_word(5), work())],
-                mergeset_reds: vec![],
-            },
+            Mergeset { coloring_source: None, mergeset_blues: vec![(Hash::from_u64_word(5), work())], mergeset_reds: vec![] },
             Mergeset {
                 coloring_source: Some((Hash::from_u64_word(4), ColoringKind::Committed)),
                 mergeset_blues: vec![(Hash::from_u64_word(4), work())],
@@ -576,11 +577,7 @@ mod checkpoint_tests {
 
         // Stack with gray block
         let stack: Vec<Mergeset> = vec![
-            Mergeset {
-                coloring_source: None,
-                mergeset_blues: vec![(Hash::from_u64_word(4), work())],
-                mergeset_reds: vec![],
-            },
+            Mergeset { coloring_source: None, mergeset_blues: vec![(Hash::from_u64_word(4), work())], mergeset_reds: vec![] },
             Mergeset {
                 coloring_source: Some((Hash::from_u64_word(3), ColoringKind::Free)),
                 mergeset_blues: vec![(Hash::from_u64_word(3), work())],
@@ -627,11 +624,7 @@ mod checkpoint_tests {
         // First subgroup: NCA = 2
         let nca_1 = Hash::from_u64_word(2);
         let stack_1: Vec<Mergeset> = vec![
-            Mergeset {
-                coloring_source: None,
-                mergeset_blues: vec![],
-                mergeset_reds: vec![],
-            },
+            Mergeset { coloring_source: None, mergeset_blues: vec![], mergeset_reds: vec![] },
             Mergeset {
                 coloring_source: Some((Hash::from_u64_word(2), ColoringKind::Committed)),
                 mergeset_blues: vec![(Hash::from_u64_word(2), work())],
@@ -644,11 +637,7 @@ mod checkpoint_tests {
         // Second subgroup: NCA = 3 (different key, should not reuse checkpoint)
         let nca_2 = Hash::from_u64_word(3);
         let stack_2: Vec<Mergeset> = vec![
-            Mergeset {
-                coloring_source: None,
-                mergeset_blues: vec![],
-                mergeset_reds: vec![],
-            },
+            Mergeset { coloring_source: None, mergeset_blues: vec![], mergeset_reds: vec![] },
             Mergeset {
                 coloring_source: Some((Hash::from_u64_word(3), ColoringKind::Committed)),
                 mergeset_blues: vec![(Hash::from_u64_word(3), work())],

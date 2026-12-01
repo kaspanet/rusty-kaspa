@@ -100,15 +100,7 @@ impl GhostdagData {
         mergeset_reds: BlockHashes,
         blues_anticone_sizes: HashKTypeMap,
     ) -> Self {
-        Self {
-            blue_score,
-            blue_work,
-            coloring_progenitor,
-            progenitor_kind,
-            mergeset_blues,
-            mergeset_reds,
-            blues_anticone_sizes,
-        }
+        Self { blue_score, blue_work, coloring_progenitor, progenitor_kind, mergeset_blues, mergeset_reds, blues_anticone_sizes }
     }
 
     pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, progenitor_kind: ColoringKind, k: KType) -> Self {
