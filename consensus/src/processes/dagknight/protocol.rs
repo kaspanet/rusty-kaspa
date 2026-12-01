@@ -16,6 +16,7 @@ use crate::{
         stores::{
             children::ChildrenStore,
             conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::{MemoryReachabilityStore, ReachabilityStore, ReachabilityStoreReader},
             relations::{MemoryRelationsStore, RelationsStore, RelationsStoreReader},
@@ -366,8 +367,8 @@ impl<
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
         // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
-        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied());
-        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, k_to_check, Some(subgroup_virtual_sp));
+        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied(), ColoringKind::Committed);
+        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, k_to_check, ColoringKind::Committed, Some(subgroup_virtual_sp));
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
