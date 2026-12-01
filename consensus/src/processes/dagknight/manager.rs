@@ -211,19 +211,25 @@ impl<
         self.coloring_store.get_data(ConflictZoneColoringKey::new(self.root, pov_hash, self.k, kind))
     }
 
-    pub fn k_colouring(&self, parents: &[Hash], k: KType, custom_selected_parent: Option<Hash>) -> ColoringData {
+    pub fn k_colouring(
+        &self,
+        parents: &[Hash],
+        k: KType,
+        progenitor_kind: ColoringKind,
+        custom_selected_parent: Option<Hash>,
+    ) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
         // Run the GHOSTDAG parent selection algorithm
-        let selected_parent = custom_selected_parent.unwrap_or(self.find_selected_parent(parents.iter().copied()));
+        let selected_parent = custom_selected_parent.unwrap_or(self.find_selected_parent(parents.iter().copied(), progenitor_kind));
         // Handle the special case of origin children first
         if selected_parent.is_origin() {
             // ORIGIN is always a single parent so both blue score and work should remain zero
             // Reserve space for the single entry in the blue anticone map.
-            return ColoringData::new_with_coloring_progenitor(selected_parent, self.coloring_kind(), 1);
+            return ColoringData::new_with_coloring_progenitor(selected_parent, progenitor_kind, 1);
         }
         // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = ColoringData::new_with_coloring_progenitor(selected_parent, self.coloring_kind(), k);
+        let mut new_block_data = ColoringData::new_with_coloring_progenitor(selected_parent, progenitor_kind, k);
         // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
         let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
@@ -238,11 +244,12 @@ impl<
             }
         }
 
-        let blue_score = self.get_blue_score(selected_parent).unwrap() + new_block_data.mergeset_blues.len() as u64;
+        let progenitor = self.get_data_for_kind(selected_parent, progenitor_kind).unwrap();
+        let blue_score = progenitor.blue_score + new_block_data.mergeset_blues.len() as u64;
 
         let added_blue_work: BlueWorkType =
             new_block_data.mergeset_blues.iter().cloned().map(|hash| calc_work(self.headers_store.get_bits(hash).unwrap())).sum();
-        let blue_work: BlueWorkType = self.get_blue_work(selected_parent).unwrap() + added_blue_work;
+        let blue_work: BlueWorkType = progenitor.blue_work + added_blue_work;
 
         new_block_data.finalize_coloring_data(blue_score, blue_work);
 
@@ -394,15 +401,17 @@ impl<
         self.free_search
     }
 
-    pub fn find_selected_parent(&self, parents: impl IntoIterator<Item = Hash>) -> Hash {
+    pub fn find_selected_parent(&self, parents: impl IntoIterator<Item = Hash>, kind: ColoringKind) -> Hash {
         let selected_parent = parents
             .into_iter()
-            .filter_map(|parent| self.get_blue_work(parent).map(|blue_work| SortableBlock { hash: parent, blue_work }).ok())
+            .filter_map(|parent| {
+                self.get_data_for_kind(parent, kind).ok().map(|coloring| SortableBlock { hash: parent, blue_work: coloring.blue_work })
+            })
             .max()
             .unwrap()
             .hash;
 
-        if !self.free_search {
+        if kind == ColoringKind::Committed {
             assert!(
                 self.reachability_service.is_chain_ancestor_of(self.root, selected_parent),
                 "conflict genesis {} not a chain ancestor of selected parent {}",
@@ -501,7 +510,7 @@ impl<
 
                 // For free_search, select from all parents; for committed search, only from agreeing parents
                 let selected_parent = if self.free_search {
-                    self.find_selected_parent(parents.iter().copied())
+                    self.find_selected_parent(parents.iter().copied(), ColoringKind::Free)
                 } else {
                     // The block's own next chain ancestor above the root bounds its
                     // agreeing-parent set (per-block NCA).
@@ -517,10 +526,10 @@ impl<
 
                     self.committed_coloring_sanity_check(current_hash, parents, &agreeing_parents, tips, &last_known_tips);
 
-                    self.find_selected_parent(agreeing_parents.iter().copied())
+                    self.find_selected_parent(agreeing_parents.iter().copied(), ColoringKind::Committed)
                 };
 
-                let current_gd = self.k_colouring(parents, self.k, Some(selected_parent));
+                let current_gd = self.k_colouring(parents, self.k, self.coloring_kind(), Some(selected_parent));
 
                 self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
             });
