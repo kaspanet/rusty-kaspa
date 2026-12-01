@@ -590,15 +590,20 @@ mod tests {
         let id_newer = store.register_version(key_newer.clone()).unwrap();
         let first = {
             let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: None, publishes_at: id_older });
+            // Four leaves: leaf (0, 3) has no h 3 counterpart, so a record set
+            // this wide is not closed under an h/j swap and a mis-decoded
+            // suffix leaves a survivor behind.
             b.append_leaf(10);
             b.append_leaf(11);
+            b.append_leaf(12);
+            b.append_leaf(13);
             b.publish().unwrap()
         };
         assert_eq!(first, id_older, "the first state publishes at its resolved id");
         let second = {
             let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(first), publishes_at: id_newer });
-            b.append_leaf(12);
-            b.correct_holes(&[0, 1, 2], 1);
+            b.append_leaf(14);
+            b.correct_holes(&[0, 1, 2, 3, 4], 1);
             b.publish().unwrap()
         };
         assert_eq!(second, id_newer, "the second state publishes at its resolved id");
@@ -606,7 +611,7 @@ mod tests {
         let index: u8 = DatabaseStorePrefixes::DagKnightUmcRecordIndex.into();
         let older_index = key_prefix(index, &id_older.to_be_bytes());
         let older_records = count_prefixed(&db, &older_index);
-        assert_eq!(older_records, 3, "the older state owns three records");
+        assert_eq!(older_records, 7, "the older state owns seven records");
         let before = tree_counts(&db);
 
         let mut batch = WriteBatch::default();
@@ -625,7 +630,7 @@ mod tests {
 
         // The newer state answers through a fresh store over the same database.
         let fresh = Store::new(db.clone(), version_map(db.clone(), 0));
-        assert_eq!(fresh.scores(0, second).unwrap(), leaf_scores(&[(10, 1), (11, 1), (12, 1)]));
+        assert_eq!(fresh.scores(0, second).unwrap(), leaf_scores(&[(10, 1), (11, 1), (12, 1), (13, 1), (14, 1)]));
         assert_eq!(fresh.minimum_score(0, second).unwrap(), Some(1));
         assert_eq!(fresh.latest_version(0).unwrap(), Some(second));
         assert!(fresh.metadata(0, id_older).unwrap().is_none(), "the older state's metadata is gone");
