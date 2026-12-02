@@ -20,6 +20,7 @@ use crate::{
             conflict_zone_coloring::{
                 ColoringData, ConflictZoneColoringKey, ConflictZoneColoringStore, ConflictZoneColoringStoreReader,
             },
+            dagknight_rank::RankStoreReader,
             ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
@@ -117,10 +118,11 @@ impl<
     R: ReachabilityStoreReader + Clone,
 > ConflictZoneManager<C, O, D, R>
 {
-    pub fn new(
+    pub fn new<P: RankStoreReader>(
         k: KType,
         root: Hash,
         coloring_store: Arc<C>,
+        _rank_store: Arc<P>,
         headers_store: Arc<O>,
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
@@ -472,8 +474,8 @@ impl<
 mod tests {
     use super::*;
     use crate::model::stores::{
-        conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
-        relations::MemoryRelationsStore,
+        conflict_zone_coloring::MemoryConflictZoneColoringStore, dagknight_rank::MemoryRankStore, headers::MemoryHeaderStore,
+        reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
     };
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
@@ -569,6 +571,7 @@ mod tests {
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let rank_store = Arc::new(MemoryRankStore::new());
 
         let headers_store = Arc::new(MemoryHeaderStore::new());
 
@@ -609,7 +612,8 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), hash_a);
 
-        let manager = ConflictZoneManager::new(0, hash_a, coloring_store, headers_store, relations_service, reachability_service);
+        let manager =
+            ConflictZoneManager::new(0, hash_a, coloring_store, rank_store, headers_store, relations_service, reachability_service);
 
         let tips = [hash_x, hash_d];
         manager.fill_zone_data(&tips);
@@ -637,6 +641,7 @@ mod tests {
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map.clone()));
+        let rank_store = Arc::new(MemoryRankStore::new());
 
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
         builder.init();
@@ -697,8 +702,15 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
-        let czm =
-            ConflictZoneManager::new(1, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
+        let czm = ConflictZoneManager::new(
+            1,
+            conflict_genesis,
+            coloring_store,
+            rank_store,
+            headers_store.clone(),
+            fir_relations,
+            reachability_service,
+        );
 
         println!("missing colorings before fill: {:?}", czm.blocks_missing_colorings(&tips));
         czm.fill_zone_data(&tips);
@@ -715,6 +727,7 @@ mod tests {
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map.clone()));
+        let rank_store = Arc::new(MemoryRankStore::new());
 
         let json_filename = "test_captured_k5.json";
         let file = File::open(json_filename).expect("Unable to open JSON file");
@@ -801,8 +814,15 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
-        let czm =
-            ConflictZoneManager::new(5, conflict_genesis, coloring_store, headers_store.clone(), fir_relations, reachability_service);
+        let czm = ConflictZoneManager::new(
+            5,
+            conflict_genesis,
+            coloring_store,
+            rank_store,
+            headers_store.clone(),
+            fir_relations,
+            reachability_service,
+        );
 
         let first_tip = tips[0];
         czm.fill_zone_data(&[first_tip]);
@@ -846,6 +866,7 @@ mod tests {
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let rank_store = Arc::new(MemoryRankStore::new());
         let headers_store = Arc::new(MemoryHeaderStore::new());
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
@@ -868,7 +889,7 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
 
-        let czm = ConflictZoneManager::new(0, r, coloring_store, headers_store, relations_service, reachability_service);
+        let czm = ConflictZoneManager::new(0, r, coloring_store, rank_store, headers_store, relations_service, reachability_service);
 
         // One fill over all tips colors both sides (an NCA-scoped fill would have left
         // the other side's blocks uncolored).

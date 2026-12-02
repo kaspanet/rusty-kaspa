@@ -292,6 +292,7 @@ impl<
 
         let winning_index = DagknightTieBreaker::new(
             self.coloring_store.clone(),
+            self.rank_store.clone(),
             self.headers_store.clone(),
             self.relations_store.clone(),
             self.reachability_service.clone(),
@@ -330,6 +331,7 @@ impl<
                 k,
                 conflict_genesis,
                 self.coloring_store.clone(),
+                self.rank_store.clone(),
                 self.headers_store.clone(),
                 relations_service,
                 reachability_service.clone(),
