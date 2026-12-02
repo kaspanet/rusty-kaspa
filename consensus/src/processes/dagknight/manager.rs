@@ -102,10 +102,12 @@ pub struct ConflictZoneManager<
     O: HeaderStoreReader,
     D: RelationsStoreReader,
     R: ReachabilityStoreReader + Clone,
+    P: RankStoreReader,
 > {
     k: KType,
     root: Hash,
     coloring_store: Arc<C>,
+    rank_store: Arc<P>,
     headers_store: Arc<O>,
     relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
     reachability_service: MTReachabilityService<R>,
@@ -116,18 +118,19 @@ impl<
     O: HeaderStoreReader,
     D: RelationsStoreReader,
     R: ReachabilityStoreReader + Clone,
-> ConflictZoneManager<C, O, D, R>
+    P: RankStoreReader,
+> ConflictZoneManager<C, O, D, R, P>
 {
-    pub fn new<P: RankStoreReader>(
+    pub fn new(
         k: KType,
         root: Hash,
         coloring_store: Arc<C>,
-        _rank_store: Arc<P>,
+        rank_store: Arc<P>,
         headers_store: Arc<O>,
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
     ) -> Self {
-        Self { k, root, coloring_store, headers_store, reachability_service, relations_store }
+        Self { k, root, coloring_store, rank_store, headers_store, reachability_service, relations_store }
     }
 
     pub(super) fn k(&self) -> KType {
@@ -430,6 +433,13 @@ impl<
             return free.clone();
         }
 
+        // TODO[DK]: Review this deviation from vanilla DK.
+        // When reroute is active, every parent in the zone competes using its free coloring.
+        // TODO: Compute and store missing ranks before evaluating reroute.
+        if self.rank_store.get_rank(block, self.root).optional().unwrap().is_some_and(|rank| self.k > rank) {
+            return free.clone();
+        }
+
         let nca = self.reachability_service.get_next_chain_ancestor(block, self.root);
         let agreeing_parents = parents.iter().copied().filter(|&parent| {
             // When block == nca, the root is the only parent in the zone.
@@ -462,7 +472,8 @@ impl<
     O: HeaderStoreReader,
     D: RelationsStoreReader,
     R: ReachabilityStoreReader + Clone,
-> ColoringReader for ConflictZoneManager<C, O, D, R>
+    P: RankStoreReader,
+> ColoringReader for ConflictZoneManager<C, O, D, R, P>
 {
     fn get_coloring_data(&self, hash: Hash, kind: ColoringKind) -> Arc<ColoringData> {
         self.get_data(hash, kind).expect("zone coloring data missing for a chain block that was filled")

@@ -260,7 +260,7 @@ impl<
         subgroup: &[Hash],
         virtual_cd: ColoringData,
         k: KType,
-        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R, P>,
     ) -> CascadeResult {
         let voter = BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone());
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd: &virtual_cd, k, coloring_reader: conflict_zone_manager };
@@ -274,7 +274,7 @@ impl<
         subgroup: &[Hash],
         virtual_cd: ColoringData,
         k: KType,
-        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R, P>,
     ) -> CascadeResult {
         let voter = SegmentTreeUmcVoter::new(
             self.headers_store.clone(),
@@ -382,7 +382,7 @@ impl<
         conflict_genesis: Hash,
         subgroup: &[Hash],
         all_tips: &[Hash],
-        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R, P>,
     ) -> Option<SortableBlock> {
         let k_to_check = conflict_zone_manager.k();
         // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
