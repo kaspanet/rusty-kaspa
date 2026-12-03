@@ -93,6 +93,9 @@ pub struct VersionMetadata {
     /// Height of the root; `0` while the tree has at most one leaf.
     pub root_height: u16,
     /// Number of leaves, inherited ones included.
+    // TODO: the voter's resume read feeds only the effort-saved metrics;
+    // consider dropping it. The field itself is load-bearing: opening a
+    // builder over the state seeds the working tree's leaf count from it.
     pub blue_count: u64,
 }
 

@@ -1636,7 +1636,7 @@ mod tests {
 
             let unit_work = SignedWork::from(calc_work(0x207fffff));
             let tree = &stores.tree_store;
-            assert_states_match_oracle(&manager, &reachability_service, &tree, zone.g, k, &blocks, unit_work);
+            assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, k, &blocks, unit_work);
         }
     }
 
@@ -1731,7 +1731,7 @@ mod tests {
 
         let unit_work = SignedWork::from(calc_work(0x207fffff));
         let tree = &stores.tree_store;
-        assert_states_match_oracle(&manager, &reachability_service, &tree, zone.g, 0, &blocks, unit_work);
+        assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &blocks, unit_work);
 
         // The own-side red is nowhere in the merged state: not leafed, and
         // its work absent from every score.
@@ -1939,7 +1939,7 @@ mod tests {
 
         let unit_work = SignedWork::from(calc_work(0x207fffff));
         let tree = &stores.tree_store;
-        assert_states_match_oracle(&manager, &reachability_service, &tree, zone.g, 0, &[zone.g, zone.x], unit_work);
+        assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &[zone.g, zone.x], unit_work);
     }
 
     /// A transient reservation consumes an id off the shared image: two

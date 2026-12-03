@@ -79,25 +79,20 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
         let mut skipped: Vec<Hash> = Vec::new();
         let mut current = ctx.virtual_cd.selected_parent;
         // The resumed state, or `None` for a from-scratch replay.
-        let mut resumed: Option<ResumedState> = None;
-        loop {
-            let state = tree.resolve_anchor(&reader.anchor_key(current)).expect("anchor resolution failed").and_then(|id| {
-                tree.metadata(k, id)
-                    .expect("state metadata read failed")
-                    .map(|metadata| ResumedState { id, blue_count: metadata.blue_count })
-            });
-            if let Some(state) = state {
-                resumed = Some(state);
-                break;
+        let resumed = loop {
+            if let Some(id) = tree.resolve_anchor(&reader.anchor_key(current)).expect("anchor resolution failed")
+                && let Some(metadata) = tree.metadata(k, id).expect("state metadata read failed")
+            {
+                break Some(ResumedState { id, blue_count: metadata.blue_count });
             }
             // A registration without a published state is a crash hole: step
             // over the block; its arrivals replay below.
             skipped.push(current);
             if current == conflict_genesis {
-                break;
+                break None;
             }
             current = reader.get_coloring_data(current).selected_parent;
-        }
+        };
 
         // Replay of the skipped blocks, oldest first: each block's arrivals
         // extend the state its selected parent left, so the down-walk's

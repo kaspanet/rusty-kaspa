@@ -66,6 +66,7 @@ pub struct VoteResult {
 }
 
 #[cfg(test)]
+#[allow(clippy::arc_with_non_send_sync)]
 pub mod test_fixtures {
     use std::{collections::HashMap, sync::Arc};
 
@@ -413,6 +414,7 @@ pub mod test_fixtures {
 
 /// Tree-vote tests over the fixture zone: `TreeUmcVoter` and `umc_deficit_work`.
 #[cfg(test)]
+#[allow(clippy::arc_with_non_send_sync)]
 mod tree_voter_tests {
     use std::sync::Arc;
 

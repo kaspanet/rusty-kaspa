@@ -385,11 +385,11 @@ mod tests {
     /// publishes at that id.
     #[test]
     fn publish_registers_anchor() {
-        let mut store = MemoryUmcTreeStore::<u64, i64>::new();
+        let store = MemoryUmcTreeStore::<u64, i64>::new();
         let key = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
         assert_eq!(store.resolve_anchor(&key).unwrap(), None);
 
-        let registered = register(&mut store, 0, key.clone()).unwrap();
+        let registered = register(&store, 0, key.clone()).unwrap();
         assert_eq!(store.resolve_anchor(&key).unwrap(), Some(registered));
         assert_eq!(store.minimum_score(0, registered).unwrap(), Some(0), "the key resolves to the state published at its id");
         assert_eq!(store.register_version(key.clone()).unwrap(), registered, "re-registering burns no id");
