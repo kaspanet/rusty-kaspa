@@ -22,12 +22,8 @@ pub enum KaspadMessagePayloadType {
     PruningPointUtxoSetChunk,
     RequestIbdBlocks,
     UnexpectedPruningPoint,
-    IbdBlockLocator,
-    IbdBlockLocatorHighestHash,
     RequestNextPruningPointUtxoSetChunk,
     DonePruningPointUtxoSetChunks,
-    IbdBlockLocatorHighestHashNotFound,
-    BlockWithTrustedData,
     DoneBlocksWithTrustedData,
     RequestPruningPointAndItsAnticone,
     BlockHeaders,
@@ -80,16 +76,10 @@ impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
             KaspadMessagePayload::PruningPointUtxoSetChunk(_) => KaspadMessagePayloadType::PruningPointUtxoSetChunk,
             KaspadMessagePayload::RequestIbdBlocks(_) => KaspadMessagePayloadType::RequestIbdBlocks,
             KaspadMessagePayload::UnexpectedPruningPoint(_) => KaspadMessagePayloadType::UnexpectedPruningPoint,
-            KaspadMessagePayload::IbdBlockLocator(_) => KaspadMessagePayloadType::IbdBlockLocator,
-            KaspadMessagePayload::IbdBlockLocatorHighestHash(_) => KaspadMessagePayloadType::IbdBlockLocatorHighestHash,
             KaspadMessagePayload::RequestNextPruningPointUtxoSetChunk(_) => {
                 KaspadMessagePayloadType::RequestNextPruningPointUtxoSetChunk
             }
             KaspadMessagePayload::DonePruningPointUtxoSetChunks(_) => KaspadMessagePayloadType::DonePruningPointUtxoSetChunks,
-            KaspadMessagePayload::IbdBlockLocatorHighestHashNotFound(_) => {
-                KaspadMessagePayloadType::IbdBlockLocatorHighestHashNotFound
-            }
-            KaspadMessagePayload::BlockWithTrustedData(_) => KaspadMessagePayloadType::BlockWithTrustedData,
             KaspadMessagePayload::DoneBlocksWithTrustedData(_) => KaspadMessagePayloadType::DoneBlocksWithTrustedData,
             KaspadMessagePayload::RequestPruningPointAndItsAnticone(_) => KaspadMessagePayloadType::RequestPruningPointAndItsAnticone,
             KaspadMessagePayload::BlockHeaders(_) => KaspadMessagePayloadType::BlockHeaders,

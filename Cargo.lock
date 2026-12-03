@@ -3823,9 +3823,11 @@ name = "kaspa-p2p-lib"
 version = "2.1.0"
 dependencies = [
  "borsh",
+ "bytes",
  "ctrlc",
  "futures",
  "h2",
+ "heck",
  "hex",
  "itertools 0.13.0",
  "kaspa-consensus-core",
@@ -3838,6 +3840,7 @@ dependencies = [
  "log",
  "parking_lot",
  "prost",
+ "prost-types",
  "rand 0.8.6",
  "seqlock",
  "serde",

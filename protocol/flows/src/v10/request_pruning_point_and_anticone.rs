@@ -185,6 +185,7 @@ fn trusted_data_chunks(
 mod tests {
     use super::*;
     use crate::ibd::trusted_data::receive_trusted_data;
+    use crate::queued_test_message;
     use kaspa_consensus_core::{header::Header, trusted::ExternalGhostdagData};
     use kaspa_hashes::Hash;
     use kaspa_p2p_lib::{convert::model::trusted::TrustedDataEntry, make_message, pb};
@@ -262,9 +263,9 @@ mod tests {
         let mut route = IncomingRoute::new(rx);
         let send = async move {
             for (chunk, _) in chunks {
-                tx.send(make_message!(Payload::TrustedDataChunk, chunk)).await.unwrap();
+                tx.send(queued_test_message(make_message!(Payload::TrustedDataChunk, chunk))).await.unwrap();
             }
-            tx.send(make_message!(Payload::TrustedDataChunksEnd, TrustedDataChunksEndMessage {})).await.unwrap();
+            tx.send(queued_test_message(make_message!(Payload::TrustedDataChunksEnd, TrustedDataChunksEndMessage {}))).await.unwrap();
         };
         let (_, received) = tokio::join!(send, receive_trusted_data(&mut route, true));
         let received = received.unwrap();
