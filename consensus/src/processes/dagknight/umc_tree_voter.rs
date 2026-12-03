@@ -16,7 +16,7 @@ use crate::{
     },
     processes::{
         dagknight::{
-            umc_tree::{AncestryProbe, Arrival, OpenTree, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores},
+            umc_tree::{AncestryProbe, Arrival, DeltaOutcome, OpenTree, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores},
             umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult},
         },
         difficulty::calc_work,
@@ -140,8 +140,8 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
         // is dropped after the decision: no state is published, no durable id burned.
         let publishes_at = tree.reserve_transient_id().expect("transient id reservation failed");
         let mut builder = tree.begin(k, OpenTree { extends: resumed.map(|state| state.id), publishes_at });
-        let accepted = builder.apply_delta(events, self.deficit, &is_ancestor);
-        let root_minimum = builder.minimum_score().unwrap_or_else(SignedWork::zero);
+        let DeltaOutcome { accepted, minimum } = builder.apply_delta(events, self.deficit, &is_ancestor);
+        let root_minimum = minimum.unwrap_or_else(SignedWork::zero);
 
         debug!(
             "umc tree vote: k={} | deficit={} | accepted={} | resumed_from_tip={} | voting_blocks={} | effort_saved={} | effort_total={}",

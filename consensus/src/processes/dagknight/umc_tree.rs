@@ -29,7 +29,7 @@ mod records;
 mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-pub use builder::{AncestryProbe, Arrival, OpenTree, TreeBuilder};
+pub use builder::{AncestryProbe, Arrival, DeltaOutcome, OpenTree, TreeBuilder};
 pub(crate) use db::ANCHOR_CACHE_ENTRIES;
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, RevVersion, VersionKey};

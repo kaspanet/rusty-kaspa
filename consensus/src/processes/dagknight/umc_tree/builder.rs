@@ -72,6 +72,15 @@ pub struct Arrival<T, S> {
     pub work: S,
 }
 
+/// Result of applying a run of arrivals: whether the final state passes the
+/// UMC test at the applied `deficit`, and the root minimum the test rests on.
+pub struct DeltaOutcome<S> {
+    /// Whether the state after the run passes the UMC test at `deficit`.
+    pub accepted: bool,
+    /// Root minimum of the state after the run, or `None` when it has no leaves.
+    pub minimum: Option<S>,
+}
+
 impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
     /// Open a builder over `store` in partition `k`: from scratch, or
     /// extending the published state named by `open.extends`, publishing at
@@ -194,6 +203,10 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
             self.correct_holes(&holes, -arrival.work);
             self.append_leaf(arrival.block);
         } else if let Some(p) = self.latest_blue_ancestor(&arrival.block, is_ancestor) {
+            // A red votes against exactly its blue ancestors: subtract its
+            // work from the prefix through `p`, then re-credit the
+            // non-ancestor holes scanned strictly below it (`p` itself is
+            // an ancestor, so it stays penalized).
             let holes = self.holes_before(p, &arrival.block, is_ancestor);
             self.range_add(0, p + 1, -arrival.work);
             self.correct_holes(&holes, arrival.work);
@@ -201,8 +214,9 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
         self.qualifies(deficit)
     }
 
-    /// Apply a run of arrivals in order and return whether the final state
-    /// passes the UMC test at `deficit`.
+    /// Apply a run of arrivals in order and return the final state's
+    /// [`DeltaOutcome`]: its qualification at `deficit` and the root minimum
+    /// the test rests on.
     ///
     /// The run must be topologically ordered: each block already queryable
     /// through `is_ancestor` when it is applied.
@@ -211,17 +225,23 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
         events: impl IntoIterator<Item = Arrival<T, S>>,
         deficit: S,
         is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool,
-    ) -> bool {
+    ) -> DeltaOutcome<S> {
         for arrival in events {
             self.process_block(arrival, deficit, is_ancestor);
         }
-        self.qualifies(deficit)
+        let minimum = self.minimum_score();
+        DeltaOutcome { accepted: Self::meets_deficit(minimum, deficit), minimum }
     }
 
     /// Whether the working state passes the UMC test at `deficit`: the root
     /// minimum is at least `-deficit`; a tree with no leaves qualifies vacuously.
     pub fn qualifies(&self, deficit: S) -> bool {
-        self.minimum_score().is_none_or(|m| m >= -deficit)
+        Self::meets_deficit(self.minimum_score(), deficit)
+    }
+
+    /// The UMC test at `deficit` over an already-read root minimum.
+    fn meets_deficit(minimum: Option<S>, deficit: S) -> bool {
+        minimum.is_none_or(|m| m >= -deficit)
     }
 
     /// Publish buffered records, close the builder, and return the version id,
@@ -1172,7 +1192,7 @@ mod tests {
         let mut events = Vec::new();
         let mut b = begin_fresh(&store, 0, None);
         check_builder(&b, &oracle, &events);
-        assert!(b.apply_delta(std::iter::empty(), 0, &oracle.probe()));
+        assert!(b.apply_delta(std::iter::empty(), 0, &oracle.probe()).accepted);
         let empty = b.publish().unwrap();
         check_published(&store, 0, empty, &oracle, &events);
         assert_eq!(store.metadata(0, empty).unwrap().expect("empty metadata").root_version, None);
@@ -1478,9 +1498,10 @@ mod tests {
         };
         let batch_version = {
             let mut b = begin_fresh(&store, 1, None);
-            assert!(b.apply_delta(run.iter().copied(), 0, &oracle.probe()));
+            let outcome = b.apply_delta(run.iter().copied(), 0, &oracle.probe());
+            assert!(outcome.accepted);
             assert_eq!(b.scores(), stepwise_scores);
-            assert_eq!(b.minimum_score(), stepwise_minimum);
+            assert_eq!(outcome.minimum, stepwise_minimum);
             for deficit in [0, 1, 7] {
                 assert_eq!(b.qualifies(deficit), stepwise_minimum.is_none_or(|m| m >= -deficit), "deficit {deficit}");
             }

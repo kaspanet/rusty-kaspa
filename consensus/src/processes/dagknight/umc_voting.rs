@@ -478,7 +478,7 @@ mod tree_voter_tests {
         let probe = fixture.ancestry_probe();
         let publishes_at = store.allocate().unwrap();
         let mut builder = store.begin(fixture.k, OpenTree { extends: None, publishes_at });
-        assert!(builder.apply_delta(fixture.zone_events(), deficit, &probe), "the replayed zone qualifies at the deficit");
+        assert!(builder.apply_delta(fixture.zone_events(), deficit, &probe).accepted, "the replayed zone qualifies at the deficit");
         let minimum = builder.minimum_score().expect("the replayed zone has leaves");
         assert_eq!(minimum, SignedWork::zero(), "hand-derived: the tip leaf sits at zero and no leaf below it");
 
@@ -559,7 +559,10 @@ mod tree_voter_tests {
         let probe = fixture.ancestry_probe();
         let publishes_at = store.allocate().unwrap();
         let mut builder = store.begin(fixture.k, OpenTree { extends: None, publishes_at });
-        assert!(builder.apply_delta(fixture.zone_events(), SignedWork::zero(), &probe), "the replayed zone qualifies at the deficit");
+        assert!(
+            builder.apply_delta(fixture.zone_events(), SignedWork::zero(), &probe).accepted,
+            "the replayed zone qualifies at the deficit"
+        );
         let minimum = builder.minimum_score().expect("the replayed zone has leaves");
         assert_eq!(result.root_minimum, minimum, "the vote's root minimum equals the from-scratch replay's");
         assert_eq!(result.accepted, builder.qualifies(SignedWork::zero()), "the vote decides like the replay at the same deficit");
