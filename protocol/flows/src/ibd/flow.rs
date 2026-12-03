@@ -721,7 +721,21 @@ impl IbdFlow {
 
         let pp_header = consensus.async_get_header(pruning_point).await.unwrap();
 
-        consensus.async_clear_pruning_smt_stores().await;
+        // The current IBD flow has no per-attempt cancellation path: peer errors
+        // return from the flow. The async clear helper still starts a blocking
+        // task and awaits it, so keep the guard in that task in case a future
+        // caller introduces cancellation. Otherwise cancelling the await would
+        // drop the guard while the clear could still be running, letting a later
+        // attempt start its own clear too early. Return the guard afterward to
+        // hold it through the import and the stable-flag update.
+        let smt_import_guard = self.ctx.smt_import_lock.clone().lock_owned().await;
+        let smt_import_guard = consensus
+            .clone()
+            .spawn_blocking(move |c| {
+                c.clear_pruning_smt_stores();
+                smt_import_guard
+            })
+            .await;
 
         info!("downloading the pruning point SMT state from {}", self.router);
 
@@ -768,16 +782,31 @@ impl IbdFlow {
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<kaspa_consensus_core::api::ImportLane>>(2);
 
         let consensus_for_import = consensus.clone();
-        let builder_handle =
-            tokio::task::spawn_blocking(move || consensus_for_import.import_pruning_point_smt(pruning_point, md, shortcut_block, rx));
+        let builder_handle = tokio::task::spawn_blocking(move || {
+            let result = consensus_for_import.import_pruning_point_smt(pruning_point, md, shortcut_block, rx);
+            (smt_import_guard, result)
+        });
 
-        while let Some(chunk) = stream.next_chunk().await? {
-            tx.send(chunk).await.map_err(|_| ProtocolError::Other("streaming SMT builder stopped unexpectedly"))?;
+        let stream_result = async {
+            while let Some(chunk) = stream.next_chunk().await? {
+                tx.send(chunk).await.map_err(|_| ProtocolError::Other("streaming SMT builder stopped unexpectedly"))?;
+            }
+            Ok::<(), ProtocolError>(())
         }
+        .await;
         drop(tx);
 
-        builder_handle.await.map_err(|e| ProtocolError::OtherOwned(format!("SMT builder task panicked: {e}")))??;
-        consensus.async_set_pruning_smt_stable().await;
+        let builder_result = builder_handle.await.map_err(|e| ProtocolError::OtherOwned(format!("SMT builder task panicked: {e}")));
+        stream_result?;
+        let (smt_import_guard, import_result) = builder_result?;
+        import_result?;
+        consensus
+            .clone()
+            .spawn_blocking(move |c| {
+                c.set_pruning_smt_stable_flag(true);
+                drop(smt_import_guard);
+            })
+            .await;
 
         info!("SMT state synced: {} lanes", stream.lane_count());
         Ok(())
