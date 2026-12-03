@@ -617,8 +617,8 @@ impl DagPlan {
 #[allow(clippy::arc_with_non_send_sync)]
 mod tests {
     use std::collections::HashMap;
+    use std::fs::File;
     use std::str::FromStr;
-    use std::{cell::RefCell, fs::File};
 
     use kaspa_consensus_core::HashMapCustomHasher;
     use kaspa_consensus_core::blockhash::ORIGIN;
@@ -627,16 +627,14 @@ mod tests {
     use parking_lot::lock_api::RwLock;
 
     use super::*;
+    use crate::model::stores::conflict_zone_coloring::DbConflictZoneColoringStore;
     use crate::model::stores::ghostdag::{GhostdagStore, GhostdagStoreReader};
     use crate::model::stores::headers::MemoryHeaderStore;
-    use crate::processes::dagknight::umc_tree::test_support::test_facade;
+    use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::processes::ghostdag::protocol::GhostdagManager;
     use crate::processes::reachability::tests::r#gen::generate_complex_dag;
     use crate::{
-        model::stores::{
-            conflict_zone_coloring::MemoryConflictZoneColoringStore, ghostdag::MemoryGhostdagStore,
-            reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
-        },
+        model::stores::{ghostdag::MemoryGhostdagStore, reachability::MemoryReachabilityStore, relations::MemoryRelationsStore},
         processes::reachability::tests::{DagBlock, DagBuilder},
         test_helpers::generate_dot_with_chain,
     };
@@ -662,8 +660,6 @@ mod tests {
     #[allow(clippy::arc_with_non_send_sync)]
     fn run_dagknight_test(k_max: KType, plan: DagPlan, base_name: &str) {
         let genesis_hash = plan.genesis.into();
-
-        let dk_map = RefCell::new(HashMap::new());
 
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
@@ -697,9 +693,7 @@ mod tests {
 
         coloring_ghostdag_store.insert(genesis_hash, Arc::new(coloring_gd_manager.genesis_ghostdag_data())).unwrap();
 
-        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-
-        let (_lt, tree_store) = test_facade();
+        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -880,8 +874,6 @@ mod tests {
         // SETUP:
         let genesis_hash = 1.into();
 
-        let dk_map = RefCell::new(HashMap::new());
-
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
 
@@ -903,9 +895,7 @@ mod tests {
 
         topology_ghostdag_store.insert(genesis_hash, Arc::new(topology_gd_manager.genesis_ghostdag_data())).unwrap();
 
-        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-
-        let (_lt, tree_store) = test_facade();
+        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -983,11 +973,7 @@ mod tests {
         let mut relations = MemoryRelationsStore::new();
         let headers_store = Arc::new(MemoryHeaderStore::new());
 
-        let dk_map = RefCell::new(HashMap::new());
-
-        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-
-        let (_lt, tree_store) = test_facade();
+        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -1103,9 +1089,7 @@ mod tests {
         t1_header.daa_score = 1;
         headers_store.insert(Arc::new(t1_header));
 
-        let dk_map = RefCell::new(HashMap::new());
-        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-        let (_lt, tree_store) = test_facade();
+        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
@@ -1155,9 +1139,7 @@ mod tests {
         t2_header.daa_score = 1;
         headers_store.insert(Arc::new(t2_header));
 
-        let dk_map = RefCell::new(HashMap::new());
-        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-        let (_lt, tree_store) = test_facade();
+        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
@@ -1184,7 +1166,7 @@ mod tests {
 
     /// Executor over competing linear chain sides above a shared conflict genesis, with unit blue work per block: a side of length p opposite length q ranks max(0, q-p).
     struct RankDag {
-        executor: DagknightExecutor<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
+        executor: DagknightExecutor<DbConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
         genesis: Hash,
         side1: Vec<Hash>,
         side2: Vec<Hash>,
@@ -1219,7 +1201,6 @@ mod tests {
     impl RankDag {
         fn new(side1_len: usize, side2_len: usize) -> Self {
             let genesis: Hash = 1_u64.into();
-            let dk_map = RefCell::new(HashMap::new());
             let mut reachability = MemoryReachabilityStore::new();
             let mut relations_store = MemoryRelationsStore::new();
             let headers_store = Arc::new(MemoryHeaderStore::new());
@@ -1239,10 +1220,10 @@ mod tests {
                 side2 = add_chain_side(&mut builder, &headers_store, genesis, side2_len, &mut next_id);
             }
 
-            let (db_lifetime, tree_store) = test_facade();
+            let (db_lifetime, tree_store, coloring_store) = test_facade_with_coloring();
             let executor = DagknightExecutor {
                 genesis_hash: genesis,
-                coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(dk_map)),
+                coloring_store,
                 headers_store,
                 reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
                 relations_store: Arc::new(RwLock::new(relations_store)),

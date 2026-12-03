@@ -117,7 +117,8 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
 pub struct MemoryUmcTreeStore<T, S> {
     /// Version-id allocator image; ids are handed out monotonically and never
     /// reused: registrations, allocations and transient reservations all draw
-    /// from it.
+    /// from it. Only the test-only reservation path reads it directly.
+    #[cfg_attr(not(test), allow(dead_code))]
     next_version_id: Cell<u64>,
     /// Published node records keyed exactly as the DB level keys them.
     nodes: RefCell<BoundedCache<NodeKey, NodeRecord<T, S>>>,
@@ -202,6 +203,7 @@ impl<T: Clone, S: Score> UmcTreeStore<T, S> for MemoryUmcTreeStore<T, S> {
         Ok(version)
     }
 
+    #[cfg(test)]
     fn reserve_transient_id(&self) -> StoreResult<u64> {
         let version = self.next_version_id.get();
         self.next_version_id.set(version + 1);

@@ -104,6 +104,8 @@ pub enum DatabaseStorePrefixes {
     DagKnightConflictZoneVersions = 85,
     // Conflict-zone version-id markers: `prefix(1) | id (u64 BE)` per reserved id, empty value
     DagKnightConflictZoneCounter = 86,
+    // Speculative vote states: `prefix(1) | root_hash | k (u16 BE) | side_root_hash`
+    DagKnightUmcSpeculative = 87,
 
     // ---- Separator ----
     /// Reserved as a separator

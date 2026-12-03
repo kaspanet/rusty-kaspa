@@ -62,7 +62,7 @@ pub struct AncestryProbe<'a, T> {
 
 /// One supplied block arrival: the block itself, its color, and the work-weighted
 /// vote it contributes to every blue ancestor's score.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Arrival<T, S> {
     /// The arriving block; a blue arrival appends it as the new leaf value.
     pub block: T,

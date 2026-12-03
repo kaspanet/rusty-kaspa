@@ -26,6 +26,7 @@ mod db;
 mod keys;
 mod mem;
 mod records;
+mod speculative;
 mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
@@ -38,6 +39,7 @@ pub use records::{
     LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata, VersionedNode,
     collect_scores,
 };
+pub use speculative::{SpeculativeEntry, SpeculativeKey};
 pub use stores::{Capacities, UmcTreeStores};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the
@@ -48,10 +50,12 @@ pub(crate) mod test_support {
 
     use kaspa_consensus_core::KType;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{ConnBuilder, StoreResult, VersionMap, VersionNamespaces};
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, StoreResult, VersionMap, VersionNamespaces};
     use kaspa_database::registry::DatabaseStorePrefixes;
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
+
+    use crate::model::stores::conflict_zone_coloring::DbConflictZoneColoringStore;
 
     use super::{Capacities, OpenTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
     use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
@@ -98,5 +102,23 @@ pub(crate) mod test_support {
             16,
         );
         (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })))
+    }
+
+    /// The facade of [`test_facade`] plus a committed coloring store over the
+    /// same database and version map: the production id-image sharing, for
+    /// rigs that both insert colorings and vote. Two separate images over one
+    /// tree hand out colliding ids.
+    pub(crate) fn test_facade_with_coloring() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>, Arc<DbConflictZoneColoringStore>) {
+        let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let versions = VersionMap::new(
+            db.clone(),
+            VersionNamespaces {
+                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
+                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
+            },
+            16,
+        );
+        let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })), coloring)
     }
 }

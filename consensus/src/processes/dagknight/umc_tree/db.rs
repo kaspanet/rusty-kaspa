@@ -111,43 +111,46 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
     pub(crate) fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<usize> {
         let mut deleted = 0usize;
         for reg in pruned {
-            let version = reg.version;
-            let mut records = 0usize;
-            {
-                let mut writer = BatchDbWriter::new(batch);
-                let seek = RecordIndexKey::seek_version(self.index_prefix, version);
-                let mut iter = self.db.raw_iterator();
-                iter.seek(seek);
-                while iter.valid() {
-                    let Some(key_bytes) = iter.key() else { break };
-                    if !key_bytes.starts_with(&seek.as_bytes()[..RecordIndexKey::VERSION_PREFIX_LEN]) {
-                        break;
-                    }
-                    let key = RecordIndexKey::ref_from_bytes(key_bytes)
-                        .map_err(|e| StoreError::DataInconsistency(format!("umc record-index key: {e}")))?;
-                    // The node key's coordinates come from the index key; the
-                    // batch delete never disturbs the live iterator.
-                    writer.delete(NodeKey::new(self.node_prefix, key.k(), key.h(), key.j(), version)).map_err(StoreError::DbError)?;
-                    records += 1;
-                    iter.next();
-                }
-                iter.status().map_err(StoreError::DbError)?;
-            }
-            debug_assert!(version < u64::MAX, "the exclusive range end must not wrap");
-            let mut range_start = Vec::with_capacity(RecordIndexKey::VERSION_PREFIX_LEN);
-            range_start.push(self.index_prefix);
-            range_start.extend_from_slice(&version.to_be_bytes());
-            let mut range_end = Vec::with_capacity(RecordIndexKey::VERSION_PREFIX_LEN);
-            range_end.push(self.index_prefix);
-            range_end.extend_from_slice(&(version + 1).to_be_bytes());
-            // The version's whole index slice leaves as one range delete.
-            batch.delete_range(range_start, range_end);
-            // The metadata's k comes from the registration: the state published
-            // into its anchor's k.
-            BatchDbWriter::new(batch).delete(VersionKey::new(self.version_prefix, reg.key.k, version)).map_err(StoreError::DbError)?;
-            deleted += records;
+            deleted += self.prune_version_into(batch, reg.key.k, reg.version)?;
         }
         Ok(deleted)
+    }
+
+    /// Delete one version's records, index slice and metadata from `batch`.
+    /// `k` is the partition the state published into.
+    pub(crate) fn prune_version_into(&self, batch: &mut WriteBatch, k: KType, version: u64) -> StoreResult<usize> {
+        let mut records = 0usize;
+        {
+            let mut writer = BatchDbWriter::new(batch);
+            let seek = RecordIndexKey::seek_version(self.index_prefix, version);
+            let mut iter = self.db.raw_iterator();
+            iter.seek(seek);
+            while iter.valid() {
+                let Some(key_bytes) = iter.key() else { break };
+                if !key_bytes.starts_with(&seek.as_bytes()[..RecordIndexKey::VERSION_PREFIX_LEN]) {
+                    break;
+                }
+                let key = RecordIndexKey::ref_from_bytes(key_bytes)
+                    .map_err(|e| StoreError::DataInconsistency(format!("umc record-index key: {e}")))?;
+                // The node key's coordinates come from the index key; the
+                // batch delete never disturbs the live iterator.
+                writer.delete(NodeKey::new(self.node_prefix, key.k(), key.h(), key.j(), version)).map_err(StoreError::DbError)?;
+                records += 1;
+                iter.next();
+            }
+            iter.status().map_err(StoreError::DbError)?;
+        }
+        debug_assert!(version < u64::MAX, "the exclusive range end must not wrap");
+        let mut range_start = Vec::with_capacity(RecordIndexKey::VERSION_PREFIX_LEN);
+        range_start.push(self.index_prefix);
+        range_start.extend_from_slice(&version.to_be_bytes());
+        let mut range_end = Vec::with_capacity(RecordIndexKey::VERSION_PREFIX_LEN);
+        range_end.push(self.index_prefix);
+        range_end.extend_from_slice(&(version + 1).to_be_bytes());
+        // The version's whole index slice leaves as one range delete.
+        batch.delete_range(range_start, range_end);
+        BatchDbWriter::new(batch).delete(VersionKey::new(self.version_prefix, k, version)).map_err(StoreError::DbError)?;
+        Ok(records)
     }
 }
 
@@ -235,6 +238,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
         self.anchors.allocate()
     }
 
+    #[cfg(test)]
     fn reserve_transient_id(&self) -> StoreResult<u64> {
         self.anchors.reserve()
     }

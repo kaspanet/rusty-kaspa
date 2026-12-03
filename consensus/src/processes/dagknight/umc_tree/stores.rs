@@ -22,7 +22,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{DB, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, StoreResult, VersionMap};
+use kaspa_hashes::Hash;
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
@@ -32,6 +33,7 @@ use super::db::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
 use super::mem::BoundedCache;
 use super::records::{NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata, VersionedNode};
+use super::speculative::{SpeculativeEntry, SpeculativeKey, SpeculativeStore};
 use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};
 
 /// Entry-count capacities of the facade's caches.
@@ -54,6 +56,8 @@ pub struct UmcTreeStores<T, S> {
     /// Both bounded caches under one lock, so a publish's commit and
     /// write-through are atomic against every probe.
     caches: Mutex<Caches<T, S>>,
+    /// One row per conflict-zone side: the side's latest speculative vote state.
+    speculative_store: SpeculativeStore,
 }
 
 /// The facade's node-record and version-metadata caches, locked together.
@@ -69,11 +73,12 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// reading registrations from `anchors`.
     pub fn new(db: Arc<DB>, anchors: VersionMap<ConflictZoneColoringKey>, capacities: Capacities) -> Self {
         Self {
-            db: DbUmcTreeStore::new(db, anchors),
+            db: DbUmcTreeStore::new(db.clone(), anchors),
             caches: Mutex::new(Caches {
                 nodes: BoundedCache::new(capacities.nodes),
                 versions: BoundedCache::new(capacities.metadata),
             }),
+            speculative_store: SpeculativeStore::new(db),
         }
     }
 
@@ -83,6 +88,70 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
     /// captures `k` and routes every query through it.
     pub fn begin(&self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
         TreeBuilder::begin(self, k, open)
+    }
+
+    /// The side's latest speculative vote state, or `None` when it has none.
+    pub fn speculative_entry(&self, key: &SpeculativeKey) -> StoreResult<Option<SpeculativeEntry<S>>> {
+        self.speculative_store.get(key)
+    }
+
+    /// Replace the side's speculative entry.
+    pub fn put_speculative_entry(&self, key: &SpeculativeKey, entry: &SpeculativeEntry<S>) -> StoreResult<()> {
+        self.speculative_store.put(key, entry)
+    }
+
+    /// Reserve the next id off the shared image with a durable marker, for a
+    /// speculative state no anchor names: reclaimed through the speculative
+    /// entry that holds it, never through a registration.
+    pub fn allocate_speculative_id(&self) -> StoreResult<u64> {
+        self.db.anchors.allocate()
+    }
+
+    /// Delete every speculative entry rooted at `root`, plus the records,
+    /// metadata and id markers of the publish chains they head, from `batch`;
+    /// returns the pruned ids. Nothing becomes durable until the batch commits;
+    /// call `forget_speculative` with the returned ids after it committed.
+    pub fn prune_speculative_into(&self, batch: &mut WriteBatch, root: Hash) -> StoreResult<Vec<u64>> {
+        let pruned = self.speculative_store.delete_rooted_into::<S>(batch, root)?;
+        // Walk the publish chains before taking the cache lock: every metadata
+        // read along the walk locks the caches itself.
+        let chain: Vec<(KType, u64)> =
+            pruned.into_iter().flat_map(|(k, entry)| self.speculative_chain(k, entry.id).into_iter().map(move |id| (k, id))).collect();
+        // The caches stay locked across the deletes so no publish interleaves
+        // its commit and write-through with the reclaim.
+        let _caches = self.caches.lock();
+        let mut ids = Vec::new();
+        for (k, id) in chain {
+            self.db.prune_version_into(batch, k, id)?;
+            self.db.anchors.delete_marker_into(&mut BatchDbWriter::new(batch), id)?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    /// The publish chain below `head`: `head` and every state its
+    /// `anchor_version` descends through. Ids descend strictly along the
+    /// chain, so the walk terminates; it may reach into the zone's committed
+    /// states, which the same zone prune deletes anyway.
+    fn speculative_chain(&self, k: KType, head: u64) -> Vec<u64> {
+        let mut chain = vec![head];
+        let mut current = head;
+        while let Some(metadata) = self.metadata(k, current).expect("speculative metadata read failed") {
+            let Some(next) = metadata.anchor_version else { break };
+            chain.push(next);
+            current = next;
+        }
+        chain
+    }
+
+    /// Drop the pruned speculative ids from both facade caches. Only valid
+    /// after the pruning batch committed: called earlier, a concurrent read
+    /// could refill a cache with rows the database still serves.
+    pub fn forget_speculative(&self, ids: &[u64]) {
+        let dead: HashSet<u64> = ids.iter().copied().collect();
+        let mut caches = self.caches.lock();
+        caches.nodes.remove_versions(|v| dead.contains(&v));
+        caches.versions.remove_versions(|v| dead.contains(&v));
     }
 
     /// Delete the pruned registrations' records, metadata and index entries from
@@ -174,6 +243,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
         self.db.allocate()
     }
 
+    #[cfg(test)]
     fn reserve_transient_id(&self) -> StoreResult<u64> {
         self.db.anchors.reserve()
     }
@@ -202,6 +272,7 @@ mod tests {
     use kaspa_hashes::Hash;
 
     use super::super::ANCHOR_CACHE_ENTRIES;
+    use super::super::builder::Arrival;
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
     use super::super::test_support::{AnchorInput, anchor_key, register};
@@ -211,6 +282,54 @@ mod tests {
 
     fn leaf_scores(pairs: &[(u64, i64)]) -> Vec<LeafScore<u64, i64>> {
         pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
+    }
+
+    /// The zone's rooted prune reclaims the speculative publish chain whole:
+    /// the sidecar row, the head state and every state its `anchor_version`
+    /// descends through leave in one batch, and the entry's wire form
+    /// round-trips through the store. Kills the unanchored leak: a speculative
+    /// id no registration names must still die with the zone.
+    #[test]
+    fn speculative_states_leave_with_the_zone() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let root = Hash::from_u64_word(11);
+        let key = SpeculativeKey::new(root, 0, Hash::from_u64_word(22));
+
+        // A two-state chain: the head extends an earlier speculative state.
+        let first = stores.allocate_speculative_id().unwrap();
+        let mut builder = stores.begin(0, OpenTree { extends: None, publishes_at: first });
+        builder.append_leaf(0);
+        builder.publish().unwrap();
+        let head = stores.allocate_speculative_id().unwrap();
+        let mut builder = stores.begin(0, OpenTree { extends: Some(first), publishes_at: head });
+        builder.append_leaf(1);
+        builder.publish().unwrap();
+
+        let entry = SpeculativeEntry {
+            id: head,
+            sp: Hash::from_u64_word(33),
+            events: vec![
+                Arrival { block: Hash::from_u64_word(44), blue: true, work: 7 },
+                Arrival { block: Hash::from_u64_word(45), blue: false, work: -2 },
+            ],
+        };
+        stores.put_speculative_entry(&key, &entry).unwrap();
+        let round_tripped = stores.speculative_entry(&key).unwrap().expect("the entry is stored");
+        assert_eq!(round_tripped.id, entry.id, "the head id round-trips");
+        assert_eq!(round_tripped.sp, entry.sp, "the selected parent round-trips");
+        assert_eq!(round_tripped.events, entry.events, "the event run round-trips through the wire form");
+
+        let mut batch = WriteBatch::default();
+        let mut pruned = stores.prune_speculative_into(&mut batch, root).unwrap();
+        pruned.sort_unstable();
+        assert_eq!(pruned, vec![first, head], "the walk from the head reclaimed the whole chain");
+        db.write(batch).unwrap();
+        stores.forget_speculative(&pruned);
+
+        assert!(stores.speculative_entry(&key).unwrap().is_none(), "the sidecar row left with the zone");
+        assert!(stores.metadata(0, head).unwrap().is_none(), "the head state left with the zone");
+        assert!(stores.metadata(0, first).unwrap().is_none(), "the chain's earlier state left with the zone");
     }
 
     /// Facade over `db` with the conflict-zone namespaces' version map (the

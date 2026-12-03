@@ -1994,9 +1994,12 @@ mod tests {
         assert_eq!(dk_pruned.len(), 6, "every registration of the zone's root is pruned");
         let umc_deleted = tree.prune_versions_into(&mut batch, &dk_pruned).unwrap();
         assert!(umc_deleted > 0, "the zone's states owned records");
+        let spec_deleted = tree.prune_speculative_into(&mut batch, zone.g).unwrap();
+        assert!(spec_deleted.is_empty(), "this zone published no speculative states");
         stores.db.write(batch).unwrap();
         stores.coloring_store.forget_rooted(&dk_pruned);
         tree.forget_versions(&dk_pruned);
+        tree.forget_speculative(&spec_deleted);
 
         assert!(!manager.has(pov), "the pruned pov is gone");
         assert_eq!(tree.resolve_anchor(&key).unwrap(), None, "the pruned key resolves to nothing");

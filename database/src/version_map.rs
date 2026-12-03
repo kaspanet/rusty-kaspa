@@ -29,8 +29,8 @@ const UNLOADED: u64 = u64::MAX;
 /// marker per reserved id) and the insert carrying the id puts its marker into
 /// the caller's batch, so a registration commits atomically with the records of
 /// the version it names, and is taken into the cache only once that batch
-/// committed. Markers are additive — no commit order can remove or lower
-/// another batch's marker — so concurrent writers over one database never
+/// committed. Markers are additive (no commit order can remove or lower
+/// another batch's marker), so concurrent writers over one database never
 /// regress each other's catch-up. An entry never changes afterwards, so a
 /// cached entry always equals the stored one, and a version read from the
 /// database enters the cache as well. A clone is the same storage as its
@@ -195,6 +195,12 @@ where
     /// Put the id marker `counter | version` with an empty value into `writer`.
     fn put_marker(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
         writer.put(self.marker_key(version), [0u8; 0]).map_err(StoreError::DbError)
+    }
+
+    /// Delete the id marker of `version` into `writer`, for ids whose states a
+    /// reclaim removed; an already-absent marker is a no-op.
+    pub fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        writer.delete(self.marker_key(version)).map_err(StoreError::DbError)
     }
 
     /// Key of the id marker `counter | version (u64 BE)`.
