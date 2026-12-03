@@ -31,6 +31,12 @@ pub enum PruningImportError {
     #[error("the proof header {0} has parent {1} with equal or greater blue work")]
     PruningProofNonTopologicalParent(Hash, Hash),
 
+    #[error("the proof header {0} has related or duplicate parents {1} and {2} at level {3}")]
+    PruningProofInvalidParentsRelation(Hash, Hash, Hash, BlockLevel),
+
+    #[error("reachability failed for proof header {0} at level {1}: {2}")]
+    PruningProofReachabilityError(Hash, BlockLevel, String),
+
     #[error("proof level {0} is missing the block at depth m in level {1}")]
     PruningProofMissingBlockAtDepthMFromNextLevel(BlockLevel, BlockLevel),
 

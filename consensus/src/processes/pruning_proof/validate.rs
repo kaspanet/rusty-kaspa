@@ -41,6 +41,24 @@ use crate::{
 
 use super::{PruningProofManager, validate_header_scores};
 
+pub(super) fn check_proof_parents_antichain(
+    header: Hash,
+    level: BlockLevel,
+    parents: &[Hash],
+    reachability_store: &(impl ReachabilityStoreReader + ?Sized),
+) -> PruningImportResult<()> {
+    let is_ancestor = |ancestor: Hash, descendant: Hash| {
+        reachability::is_dag_ancestor_of(reachability_store, ancestor, descendant)
+            .map_err(|err| PruningImportError::PruningProofReachabilityError(header, level, err.to_string()))
+    };
+    for (parent_a, parent_b) in parents.iter().copied().tuple_combinations() {
+        if is_ancestor(parent_a, parent_b)? || is_ancestor(parent_b, parent_a)? {
+            return Err(PruningImportError::PruningProofInvalidParentsRelation(header, parent_a, parent_b, level));
+        }
+    }
+    Ok(())
+}
+
 struct ProofContext {
     _headers_store: Arc<DbHeadersStore>,
     ghostdag_stores: Vec<Arc<DbGhostdagStore>>,
@@ -193,9 +211,7 @@ impl ProofContext {
             let mut selected_tip =
                 proof[level_idx].first().map(|header| header.hash).ok_or(PruningImportError::PruningProofNotEnoughHeaders)?;
             for (i, header) in proof[level_idx].iter().enumerate() {
-                if header.parents_by_level.is_empty() && header.hash != ppm.genesis_hash {
-                    return Err(PruningImportError::NonGenesisParentlessHeader(header.hash));
-                }
+                ppm.check_header_direct_parents(header)?;
                 let (header_level, pow_passes) = calc_block_level_check_pow(header, ppm.max_block_level);
                 if header_level < level {
                     return Err(PruningImportError::PruningProofWrongBlockLevel(header.hash, header_level, level));
@@ -219,6 +235,10 @@ impl ProofContext {
                 if parents.is_empty() && i != 0 {
                     return Err(PruningImportError::PruningProofHeaderWithNoKnownParents(header.hash, level));
                 }
+
+                // Proof headers bypass ordinary header validation. Ensure the known parents
+                // still form an antichain before GHOSTDAG builds their merge set.
+                check_proof_parents_antichain(header.hash, level, &parents, &*reachability_stores[level_idx].read())?;
 
                 for &parent in parents.iter() {
                     if headers_store.get_header(parent).unwrap().blue_work >= header.blue_work {
@@ -252,10 +272,11 @@ impl ProofContext {
                     ghostdag_data.selected_parent,
                     &mut reachability_mergeset,
                 )
-                .unwrap();
+                .map_err(|err| PruningImportError::PruningProofReachabilityError(header.hash, level, err.to_string()))?;
 
                 if selected_tip == header.hash {
-                    reachability::hint_virtual_selected_parent(level_reachability.deref_mut(), header.hash).unwrap();
+                    reachability::hint_virtual_selected_parent(level_reachability.deref_mut(), header.hash)
+                        .map_err(|err| PruningImportError::PruningProofReachabilityError(header.hash, level, err.to_string()))?;
                 }
                 drop(level_reachability);
             }

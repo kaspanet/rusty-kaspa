@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-use super::{IMPORT_SCORE_LIMIT, PruningProofManager, validate_header_scores};
+use super::{IMPORT_SCORE_LIMIT, PruningProofManager, validate::check_proof_parents_antichain, validate_header_scores};
 
 impl PruningProofManager {
     pub fn apply_proof(
@@ -67,6 +67,12 @@ impl PruningProofManager {
         }
         for header in header_only_chain_segment {
             validate_header_scores(header)?;
+        }
+
+        for header in
+            proof.iter().flatten().chain(trusted_set.iter().map(|tb| &tb.block.header)).chain(header_only_chain_segment.iter())
+        {
+            self.check_header_direct_parents(header)?;
         }
 
         // trusted headers and the chain segment are supplied separately from the validated proof, so they need origin validation here
@@ -163,6 +169,10 @@ impl PruningProofManager {
                     .collect_vec()
                     .push_if_empty(ORIGIN),
             );
+
+            // Trusted headers can expand this list beyond the parents checked during proof
+            // validation. Check the actual import parents before GHOSTDAG uses them.
+            check_proof_parents_antichain(header.hash, 0, &parents, &*self.reachability_store.read())?;
 
             self.relations_store.write().insert(header.hash, parents.clone()).unwrap();
             let gd = if let Some(gd) = trusted_gd_map.get(&header.hash) {

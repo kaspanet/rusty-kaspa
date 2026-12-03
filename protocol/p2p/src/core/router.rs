@@ -468,7 +468,7 @@ impl Router {
         timeout: Duration,
         retry_interval: Duration,
     ) -> Result<(), QueueSendError> {
-        let deadline = TokioInstant::now() + timeout;
+        let deadline = TokioInstant::now().checked_add(timeout).ok_or(QueueSendError::TimedOut)?;
         loop {
             match sender.try_reserve() {
                 Ok(slot) => {
@@ -488,7 +488,7 @@ impl Router {
             if now >= deadline {
                 return Err(QueueSendError::TimedOut);
             }
-            sleep_until((now + retry_interval).min(deadline)).await;
+            sleep_until(now.checked_add(retry_interval).unwrap_or(deadline).min(deadline)).await;
         }
     }
 

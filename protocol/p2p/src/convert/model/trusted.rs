@@ -4,7 +4,7 @@
 //!
 
 use kaspa_consensus_core::{
-    BlockHashMap, BlockHashSet, HashMapCustomHasher,
+    BlockHashMap, HashMapCustomHasher,
     block::Block,
     blockhash::ORIGIN,
     trusted::{TrustedBlock, TrustedGhostdagData, TrustedHeader},

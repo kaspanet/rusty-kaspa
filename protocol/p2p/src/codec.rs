@@ -211,7 +211,7 @@ impl Schemas {
                             }
                             Kind::Fixed(size) if field.repeated => {
                                 // Each packed fixed-width value occupies exactly `size` bytes.
-                                if value.len() % size != 0 {
+                                if value.len().checked_rem(size) != Some(0) {
                                     return Err(ScanError::Malformed("invalid packed P2P field length"));
                                 }
                                 charge(&mut estimate, value.len())?;
@@ -275,13 +275,13 @@ fn charge(estimate: &mut usize, bytes: usize) -> Result<(), ScanError> {
 /// Read one protobuf varint, advancing the offset and rejecting truncation or overflow.
 fn read_varint(bytes: &[u8], offset: &mut usize) -> Result<u64, ScanError> {
     let mut value = 0;
-    for index in 0..10 {
+    for shift in (0u32..=63).step_by(7) {
         let byte = *bytes.get(*offset).ok_or(ScanError::Malformed("truncated P2P varint"))?;
-        *offset += 1;
-        if index == 9 && byte > 1 {
+        *offset = (*offset).checked_add(1).ok_or(ScanError::Malformed("P2P varint offset overflow"))?;
+        if shift == 63 && byte > 1 {
             return Err(ScanError::Malformed("P2P varint overflow"));
         }
-        value |= u64::from(byte & 0x7f) << (index * 7);
+        value |= u64::from(byte & 0x7f) << shift;
         if byte < 0x80 {
             return Ok(value);
         }
@@ -357,7 +357,7 @@ fn skip_unknown_group(bytes: &[u8], offset: &mut usize, number: u32, estimate: &
 
 /// Tonic codec that keeps prost encoding and checks the allocation estimate before decoding.
 #[derive(Default)]
-pub(crate) struct P2pCodec;
+pub(crate) struct P2pCodec {}
 
 impl Codec for P2pCodec {
     type Encode = KaspadMessage;

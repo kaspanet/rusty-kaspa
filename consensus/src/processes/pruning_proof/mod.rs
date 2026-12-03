@@ -16,6 +16,7 @@ use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, BlockLevel, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashExtensions},
     errors::{
+        block::RuleError,
         consensus::{ConsensusError, ConsensusResult},
         pruning::{PruningImportError, PruningImportResult},
     },
@@ -127,12 +128,24 @@ pub struct PruningProofManager {
     anticone_finalization_depth: u64,
     finality_depth: u64,
     ghostdag_k: KType,
+    max_block_parents: u8,
     skip_proof_of_work: bool,
 
     is_consensus_exiting: Arc<AtomicBool>,
 }
 
 impl PruningProofManager {
+    fn check_header_direct_parents(&self, header: &Header) -> PruningImportResult<()> {
+        let count = header.direct_parents().len();
+        if count == 0 && header.hash != self.genesis_hash {
+            return Err(PruningImportError::NonGenesisParentlessHeader(header.hash));
+        }
+        if count > self.max_block_parents as usize {
+            return Err(RuleError::TooManyParents(count, self.max_block_parents as usize).into());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<DB>,
@@ -148,6 +161,7 @@ impl PruningProofManager {
         anticone_finalization_depth: u64,
         finality_depth: u64,
         ghostdag_k: KType,
+        max_block_parents: u8,
         skip_proof_of_work: bool,
         is_consensus_exiting: Arc<AtomicBool>,
     ) -> Self {
@@ -183,6 +197,7 @@ impl PruningProofManager {
             anticone_finalization_depth,
             finality_depth,
             ghostdag_k,
+            max_block_parents,
             skip_proof_of_work,
 
             is_consensus_exiting,
