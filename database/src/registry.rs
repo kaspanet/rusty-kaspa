@@ -90,6 +90,23 @@ pub enum DatabaseStorePrefixes {
     DagKnight = 80,
     DagKnightUMC = 81,
 
+    // ---- DagKnight UMC tree ----
+    // Node records: `prefix(1) | k(2 BE) | h(2 BE) | j(8 BE) | rev_version(8 BE)`
+    DagKnightUmcNodes = 82,
+    // Published-state metadata: `prefix(1) | k(2 BE) | rev_version(8 BE)`
+    DagKnightUmcVersions = 83,
+    // Record index of one published version:
+    // `prefix(1) | version (8 BE, ascending) | k (2 BE) | h (2 BE) | j (8 BE)`, empty value
+    DagKnightUmcRecordIndex = 84,
+
+    // `prefix(1) | ConflictZoneColoringKey` (root_hash | k | pov_hash | free_search),
+    // value `u64` BE version
+    DagKnightConflictZoneVersions = 85,
+    // Conflict-zone version-id markers: `prefix(1) | id (u64 BE)` per reserved id, empty value
+    DagKnightConflictZoneCounter = 86,
+    // Speculative vote states: `prefix(1) | root_hash | k (u16 BE) | side_root_hash`
+    DagKnightUmcSpeculative = 87,
+
     // ---- Separator ----
     /// Reserved as a separator
     Separator = SEPARATOR,

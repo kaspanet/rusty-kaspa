@@ -13,10 +13,9 @@ use crate::{
     },
     processes::{
         block_depth::BlockDepthManager, coinbase::CoinbaseManager, dagknight::DagknightCounters,
-        dagknight::protocol::DagknightExecutor, dagknight::umc_cascade_persistence::DbUmcCascadeStore,
-        ghostdag::protocol::GhostdagManager, parents_builder::ParentsManager, pruning::PruningPointManager,
-        pruning_proof::PruningProofManager, sync::SyncManager, transaction_validator::TransactionValidator,
-        traversal_manager::DagTraversalManager, window::SampledWindowManager,
+        dagknight::protocol::DagknightExecutor, ghostdag::protocol::GhostdagManager, parents_builder::ParentsManager,
+        pruning::PruningPointManager, pruning_proof::PruningProofManager, sync::SyncManager,
+        transaction_validator::TransactionValidator, traversal_manager::DagTraversalManager, window::SampledWindowManager,
     },
 };
 use kaspa_consensus_core::mass::MassCalculator;
@@ -51,13 +50,8 @@ pub type DbPruningPointManager = PruningPointManager<
 >;
 pub type DbBlockDepthManager = BlockDepthManager<DbDepthStore, DbReachabilityStore, DbGhostdagStore, DbHeadersStore>;
 pub type DbParentsManager = ParentsManager<DbHeadersStore, DbReachabilityStore, MTRelationsService<DbRelationsStore>>;
-pub type DbDagknightExecutor = DagknightExecutor<
-    DbConflictZoneColoringStore,
-    DbHeadersStore,
-    MTRelationsService<DbRelationsStore>,
-    DbUmcCascadeStore,
-    DbReachabilityStore,
->;
+pub type DbDagknightExecutor =
+    DagknightExecutor<DbConflictZoneColoringStore, DbHeadersStore, MTRelationsService<DbRelationsStore>, DbReachabilityStore>;
 
 pub struct ConsensusServices {
     // Underlying storage
@@ -153,7 +147,7 @@ impl ConsensusServices {
             relations_store: Arc::new(RwLock::new(relations_service.clone())),
             reachability_service: reachability_service.clone(),
             counters: dagknight_counters.clone(),
-            umc_persistence_store: storage.umc_persistence_store.clone(),
+            umc_tree_store: storage.umc_tree_store.clone(),
         };
 
         let coinbase_manager = CoinbaseManager::new(

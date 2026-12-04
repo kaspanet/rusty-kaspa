@@ -17,7 +17,10 @@ use crate::{
         },
     },
     processes::{
-        dagknight::{GroupMetadata, chain_coloring_iterator::ChainColoringIterator, manager::ConflictZoneManager},
+        dagknight::{
+            GroupMetadata, chain_coloring_iterator::ChainColoringIterator, manager::ConflictZoneManager, umc_tree::UmcTreeStores,
+            umc_voting::SignedWork,
+        },
         reachability::relations::FutureIntersectRelations,
     },
 };
@@ -70,6 +73,8 @@ pub struct DagknightTieBreaker<
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub reachability_service: MTReachabilityService<R>,
+    /// The consensus-wide UMC tree facade.
+    pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 }
 
 impl<
@@ -94,8 +99,9 @@ impl<
         headers_store: Arc<O>,
         relations_store: Arc<RwLock<D>>,
         reachability_service: MTReachabilityService<R>,
+        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     ) -> Self {
-        Self { coloring_store, headers_store, relations_store, reachability_service }
+        Self { coloring_store, headers_store, relations_store, reachability_service, tree_store }
     }
 
     /// Free-search k-colouring over the conflict zone: fills the zone below
@@ -123,6 +129,7 @@ impl<
             relations_service,
             self.reachability_service.clone(),
             true, // free_search = true
+            self.tree_store.clone(),
         );
 
         zone.fill_zone_data(all_tips);
@@ -250,11 +257,13 @@ mod tests {
             reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
         },
         processes::{
+            dagknight::umc_tree::test_support::test_facade,
             ghostdag::ordering::SortableBlock,
             reachability::tests::{DagBlock, DagBuilder},
         },
         test_helpers::insert_header,
     };
+    use kaspa_database::utils::DbLifetime;
 
     /// Shared test DAG used by all tie_breaking tests.
     ///
@@ -284,6 +293,9 @@ mod tests {
         pub hash_x: Hash,
         pub tie_breaker:
             DagknightTieBreaker<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
+        /// Keeps the tree facade's database alive for the fixture's lifetime;
+        /// declared last so it drops after the tie breaker.
+        pub _lt: DbLifetime,
     }
 
     impl TestDag {
@@ -330,10 +342,16 @@ mod tests {
             }
 
             let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-            let tie_breaker =
-                DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+            let (lt, tree_store) = test_facade();
+            let tie_breaker = DagknightTieBreaker::new(
+                coloring_store,
+                headers_store,
+                Arc::new(RwLock::new(relations_store)),
+                reachability_service,
+                tree_store,
+            );
 
-            Self { hash_a, hash_b, hash_c, hash_d, hash_z, hash_y, hash_x, tie_breaker }
+            Self { _lt: lt, hash_a, hash_b, hash_c, hash_d, hash_z, hash_y, hash_x, tie_breaker }
         }
     }
 
@@ -452,7 +470,7 @@ mod tests {
     /// Builds linear chain sides above a shared genesis with per-block (blue_score,
     /// blue_work), blue_work controlling the reference order; returns the tie breaker,
     /// the genesis and the per-side chains (anchor first)
-    fn chain_sides_dag(sides: &[&[(u64, u64)]]) -> (TestTieBreaker, Hash, Vec<Vec<Hash>>) {
+    fn chain_sides_dag(sides: &[&[(u64, u64)]]) -> (DbLifetime, TestTieBreaker, Hash, Vec<Vec<Hash>>) {
         let genesis: Hash = 1_u64.into();
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
@@ -488,9 +506,15 @@ mod tests {
             }
         }
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
-        (tie_breaker, genesis, chains)
+        let (lt, tree_store) = test_facade();
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+            tree_store,
+        );
+        (lt, tie_breaker, genesis, chains)
     }
 
     fn tips(chains: &[Vec<Hash>]) -> Vec<Hash> {
@@ -518,7 +542,7 @@ mod tests {
     /// starts one position further back than side 1's.
     #[test]
     fn test_tiebreak_walkthrough() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 1), (3, 3)], &[(2, 2), (4, 4)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 1), (3, 3)], &[(2, 2), (4, 4)]]);
         let all_tips = tips(&chains);
         let m: KType = 4;
         let g = m.isqrt() as KType;
@@ -573,7 +597,7 @@ mod tests {
     /// Z1 at 2, so side 0's B1 start beats side 1's Z1.
     #[test]
     fn test_tie_break_earliest_start_wins() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 1), (3, 3)], &[(2, 2), (4, 4)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 1), (3, 3)], &[(2, 2), (4, 4)]]);
         let all_tips = tips(&chains);
         // Order: [genesis, B1, Z1, B2, Z2]; at m=4 the window ell+2 = 4 covers both chains
         let subgroups = vec![group_metadata(chains[0][0], chains[0][1], 4, 1), group_metadata(chains[1][0], chains[1][1], 4, 1)];
@@ -601,7 +625,7 @@ mod tests {
     /// Z side agrees at Z2@1 and Z1@2 with gap 1 and witnesses from Z1 (start 2).
     #[test]
     fn test_witness_start_respects_gap_limit() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2), (5, 5)], &[(3, 3), (4, 4)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2), (5, 5)], &[(3, 3), (4, 4)]]);
         // Future-to-past reference by blue work: [B2, Z2, Z1, B1, genesis]; at ell=0 the window is 2
         let ordered = [chains[0][1], chains[1][1], chains[1][0], chains[0][0], genesis];
         let starts =
@@ -625,7 +649,7 @@ mod tests {
     /// witnesses from Y1 (start 3).
     #[test]
     fn test_witness_without_witness_returns_endpoint_position() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2)], &[(3, 3)], &[(4, 4), (5, 5), (6, 6), (7, 7)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2)], &[(3, 3)], &[(4, 4), (5, 5), (6, 6), (7, 7)]]);
         // Future-to-past reference by blue work: [Y4, Y3, Y2, Y1, Z, B, genesis]
         let ordered = [chains[2][3], chains[2][2], chains[2][1], chains[2][0], chains[1][0], chains[0][0], genesis];
         let starts =
@@ -683,22 +707,28 @@ mod tests {
                 insert(hash_c2, c2_parents, 4);
             }
             let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-            let tie_breaker =
-                DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
-            (tie_breaker, hash_a, hash_b)
+            let (lt, tree_store) = test_facade();
+            let tie_breaker = DagknightTieBreaker::new(
+                coloring_store,
+                headers_store,
+                Arc::new(RwLock::new(relations_store)),
+                reachability_service,
+                tree_store,
+            );
+            (lt, tie_breaker, hash_a, hash_b)
         };
 
         // Future-to-past reference by blue work: [C2, Z, C1, B, A]; at ell=0 the window is 2
         let ordered = [5_u64.into(), 4_u64.into(), 3_u64.into(), 2_u64.into(), 1_u64.into()];
 
-        let (tie_breaker, hash_a, hash_b) = build(vec![2_u64.into()]);
+        let (_lt, tie_breaker, hash_a, hash_b) = build(vec![2_u64.into()]);
         assert_eq!(
             tie_breaker.suffix_witness_starts(ordered.iter().copied(), ordered.len(), hash_a, std::slice::from_ref(&hash_b), 0)[0],
             4,
             "concurrent C1 cannot chain into C2"
         );
 
-        let (tie_breaker, hash_a, hash_b) = build(vec![3_u64.into()]);
+        let (_lt, tie_breaker, hash_a, hash_b) = build(vec![3_u64.into()]);
         assert_eq!(
             tie_breaker.suffix_witness_starts(ordered.iter().copied(), ordered.len(), hash_a, std::slice::from_ref(&hash_b), 0)[0],
             1,
@@ -751,8 +781,14 @@ mod tests {
             insert(s3, vec![s2, x], 11);
         }
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+        let (_lt, tree_store) = test_facade();
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+            tree_store,
+        );
 
         let ordered = [s3, t2, s2, t, x];
         assert_eq!(
@@ -812,8 +848,14 @@ mod tests {
             insert(f, vec![l], 10);
         }
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+        let (_lt, tree_store) = test_facade();
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+            tree_store,
+        );
 
         let ordered = [f, l, m, t2, t, s, genesis];
         assert_eq!(
@@ -840,7 +882,7 @@ mod tests {
     /// the scan breaks at i=3 and the start is the full-list answer n-1 = 6.
     #[test]
     fn test_early_stop_never_fetches_past_the_gap() {
-        let (tie_breaker, genesis, chains) =
+        let (_lt, tie_breaker, genesis, chains) =
             chain_sides_dag(&[&[(2, 100), (3, 50)], &[(4, 1)], &[(5, 90), (6, 80), (7, 70), (8, 60)]]);
         let ordered = [chains[0][0], chains[2][0], chains[2][1], chains[2][2], chains[2][3], chains[0][1], chains[1][0]];
         let mut pulls = 0usize;
@@ -861,7 +903,7 @@ mod tests {
     /// returns the per-side starts [4, 2].
     #[test]
     fn test_all_sides_share_one_reference_pass() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2), (5, 5)], &[(3, 3), (4, 4)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2), (5, 5)], &[(3, 3), (4, 4)]]);
         let ordered = [chains[0][1], chains[1][1], chains[1][0], chains[0][0], genesis];
         let mut pulls = 0usize;
         let scanned = ordered.iter().copied().inspect(|_| pulls += 1);
@@ -875,7 +917,7 @@ mod tests {
     /// Reference [B2, Z2, Z1, B1, genesis] at ell=0 (window 2), truncated to 3: the Z side's deepest witness Z1@2 gives start 0 < 2 (live), the B side's B2@0 gives start 2 (dead); untruncated scores stay 4 and 2.
     #[test]
     fn test_horizon_cap_marks_live_sides() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2), (5, 5)], &[(3, 3), (4, 4)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 2), (5, 5)], &[(3, 3), (4, 4)]]);
         let ordered = [chains[0][1], chains[1][1], chains[1][0], chains[0][0], genesis];
         let (window, horizon) = (2_usize, 3_usize);
         let truncated = ordered.len() > horizon;
@@ -913,7 +955,7 @@ mod tests {
     /// End-to-end tie break under a binding horizon: at m=0 the free reference is B's max-work chain (6 blocks > horizon 4, truncated); B's witnesses are live at the cut and beat Z's no-witness score.
     #[test]
     fn test_tie_break_with_binding_horizon() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)], &[(6, 1)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)], &[(6, 1)]]);
         let all_tips = tips(&chains);
         let subgroups = vec![group_metadata(chains[0][0], chains[0][4], 0, 50), group_metadata(chains[1][0], chains[1][0], 0, 1)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 0 };
@@ -938,7 +980,7 @@ mod tests {
     /// wins in either input order.
     #[test]
     fn test_tie_break_fallback_on_equal_starts() {
-        let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 1)], &[(3, 1)], &[(4, 9), (5, 9), (6, 9), (7, 9)]]);
+        let (_lt, tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 1)], &[(3, 1)], &[(4, 9), (5, 9), (6, 9), (7, 9)]]);
         let all_tips = tips(&chains);
         let subgroups = vec![group_metadata(chains[0][0], chains[0][0], 0, 1), group_metadata(chains[1][0], chains[1][0], 0, 1)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 0 };
