@@ -21,17 +21,17 @@ use super::records::{Score, ScoreWire};
 #[repr(C)]
 pub struct SpeculativeKey {
     /// Zone root hash.
-    root: [u8; kaspa_hashes::HASH_SIZE],
+    root: Hash,
     /// K-partition, big-endian.
     k: U16,
     /// The side's NCA under the zone root.
-    nca: [u8; kaspa_hashes::HASH_SIZE],
+    nca: Hash,
 }
 
 impl SpeculativeKey {
     /// Key of the side whose NCA under the zone `root` is `nca`.
     pub fn new(root: Hash, k: KType, nca: Hash) -> Self {
-        Self { root: root.as_bytes(), k: U16::new(k), nca: nca.as_bytes() }
+        Self { root, k: U16::new(k), nca }
     }
 }
 

@@ -774,6 +774,150 @@ mod tree_voter_tests {
         );
     }
 
+    /// The contested-zone streak, end to end: the selected parent stands while
+    /// arrival after arrival lands in the virtual mergeset, so every re-vote
+    /// extends the previous run's published state by its suffix alone. The root
+    /// minimum slips one work unit per arriving red until the zone fails the
+    /// deficit mid-streak (the failing run still chains), and a selected-parent
+    /// advance finally ends the streak with a rebuild from that parent's
+    /// committed state. The streak's last answer equals a from-scratch voter
+    /// that only ever saw the final mergeset.
+    /// Kills the streak reuse: a voter that rebuilds per arrival re-applies the
+    /// whole run at every evaluation and never chains heads, so a contested
+    /// zone pays quadratically and loses its failing runs' work.
+    #[test]
+    fn tree_vote_streak_of_arrivals_chains_suffixes_until_the_parent_moves() {
+        let fixture = Fixture::new();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let unit = SignedWork::from(calc_work(0x207fffff));
+        let tip = fixture.virtual_cd.selected_parent;
+        let rig = fixture.tree_rig();
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+
+        // The opening vote: the tip's committed state plus the six foreign
+        // reds. Its published head is the streak's first link. The root
+        // minimum sits at the newest leaf (zero); the red load lands on the
+        // genesis leaf, the observable the streak steps below.
+        let first = voter.vote(&fixture.context());
+        assert!(first.accepted, "the fixture zone qualifies at the zero deficit");
+        assert_eq!(first.root_minimum, SignedWork::zero(), "the newest leaf pins the root minimum");
+        assert_eq!(first.voting_blocks, 6, "the virtual mergeset only: the six foreign reds");
+        let genesis_leaf = |id: u64| {
+            rig.tree_store
+                .scores(fixture.k, id)
+                .unwrap()
+                .into_iter()
+                .find(|leaf| leaf.value == fixture.conflict_genesis)
+                .expect("the genesis leaf stands in every state")
+                .score
+        };
+        let mut head = rig.tree_store.speculative_entry(&key).unwrap().expect("the opening vote published").id;
+        assert_eq!(
+            anchor_version(&rig.tree_store, fixture.k, head),
+            Some(rig.state_ids[&tip]),
+            "the opening run extends the tip's committed state"
+        );
+        assert_eq!(
+            genesis_leaf(head),
+            fixture.expected_score() - unit,
+            "the oracle score less the leaf's own vote: nine chain blues minus the six reds"
+        );
+
+        // Five arrivals on the standing parent: each adds one foreign red to
+        // the mergeset beyond the tip, and the next vote applies only it.
+        let mut expected_genesis = fixture.expected_score() - unit;
+        // What a committed-only voter re-applies: the whole run, per evaluation.
+        let mut re_applied = first.voting_blocks;
+        let mut last = first;
+        for step in 0..5u64 {
+            let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            reds.extend((0..=step).map(|i| Hash::from(12 + i)));
+            let grown_virtual = Arc::new(make_cd(tip, vec![tip], reds, 0));
+            let grown_ctx = UmcVotingContext {
+                conflict_genesis: fixture.conflict_genesis,
+                subgroup: &fixture.subgroup,
+                virtual_cd: &grown_virtual,
+                k: fixture.k,
+                coloring_reader: &fixture.reader,
+            };
+            last = voter.vote(&grown_ctx);
+            expected_genesis = expected_genesis - unit;
+
+            let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the arrival's run published");
+            assert!(entry.id > head, "each arrival takes a fresh head");
+            assert_eq!(
+                anchor_version(&rig.tree_store, fixture.k, entry.id),
+                Some(head),
+                "the arrival's state extends the previous head, not a rebuild"
+            );
+            assert_eq!(entry.events.len() as u64, 7 + step, "the entry carries the grown run");
+            assert_eq!(last.voting_blocks, 7 + step, "the vote still reports the whole run");
+            assert_eq!(genesis_leaf(entry.id), expected_genesis, "each red lands exactly once: the suffixes compose");
+            // The root minimum sits at the newest leaf until the loaded
+            // genesis leaf sinks below zero and takes over as the minimum.
+            assert_eq!(
+                last.root_minimum,
+                std::cmp::min(SignedWork::zero(), expected_genesis),
+                "the root minimum follows the loaded genesis leaf down"
+            );
+            assert_eq!(
+                last.accepted,
+                expected_genesis >= SignedWork::zero(),
+                "the zone slips over the deficit once the genesis leaf goes negative, and the failing runs still chain"
+            );
+            head = entry.id;
+            re_applied += last.voting_blocks;
+        }
+        // The streak applied each arrival once (eleven events total); a
+        // committed-only voter re-applies the run per evaluation.
+        assert_eq!(re_applied, 6 + 7 + 8 + 9 + 10 + 11, "the re-applied total grows quadratically with the streak");
+
+        // A from-scratch voter that only ever saw the final mergeset answers
+        // identically: the chained extensions composed into the same state.
+        let fresh_rig = fixture.tree_rig();
+        let fresh_voter =
+            TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
+        let mut final_reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        final_reds.extend((0..5u64).map(|i| Hash::from(12 + i)));
+        let final_virtual = Arc::new(make_cd(tip, vec![tip], final_reds.clone(), 0));
+        let fresh_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &final_virtual,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        let fresh = fresh_voter.vote(&fresh_ctx);
+        assert_eq!(last.root_minimum, fresh.root_minimum, "the streak's final state equals the from-scratch rebuild");
+        assert_eq!(last.accepted, fresh.accepted, "the streak's final decision equals the from-scratch rebuild");
+        let fresh_entry = fresh_rig.tree_store.speculative_entry(&key).unwrap().expect("the fresh voter published");
+        assert_eq!(fresh_entry.events, rig.tree_store.speculative_entry(&key).unwrap().expect("the streak entry stands").events);
+        assert!(rig.tree_store.metadata(fixture.k, head).unwrap().is_some(), "the streak's states stay published");
+
+        // The parent finally moves: a heavier same-side block becomes the
+        // selected parent, the entry misses, and the vote rebuilds from that
+        // parent's committed state rather than the streak's head.
+        let sp: Hash = 10_u64.into();
+        let moved_virtual = Arc::new(make_cd(sp, vec![sp, tip], final_reds, 0));
+        let moved_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &moved_virtual,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        voter.vote(&moved_ctx);
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        assert_eq!(entry.sp, sp, "the entry names the new selected parent");
+        assert_eq!(
+            anchor_version(&rig.tree_store, fixture.k, entry.id),
+            Some(rig.state_ids[&sp]),
+            "the moved run rebuilds on the new parent's committed state, not on the streak's head"
+        );
+        assert_eq!(entry.events.len(), 12, "the tip's blue plus the eleven reds");
+    }
+
     /// The deficit boundary at k = 4: umc_deficit_work is isqrt(4) units of the genesis
     /// work, the zone's root minimum sits exactly at minus that, and one SignedWork unit
     /// of allowance either side flips the acceptance. The zone: a genesis leaf, the tip
