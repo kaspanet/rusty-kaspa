@@ -340,14 +340,14 @@ mod tests {
     /// Verifies that `free_coloring` overrides the reachability store's chain
     /// parents and follows the max blue work path.
     ///
-    /// Reachability chain from X: X → Y → Z → A (low-work side)
-    /// Free search chain from X: X → C → B → A (max blue work side)
+    /// Agreeing parent chain from X: X → Y → Z → A (low-work side)
+    /// Free selection chain from X: X → C → B → A (high-work, but non-agreeing side)
     #[test]
     fn test_free_coloring() {
         let dag = TestDag::new();
         let all_tips = vec![dag.hash_x];
 
-        let (zone, virtual_cd) = dag.tie_breaker.free_coloring(dag.hash_a, &all_tips, 2);
+        let (zone, virtual_cd) = dag.tie_breaker.free_coloring(dag.hash_a, &all_tips, 0);
 
         // Verify the exact free search chain: X → C → B → A
         assert_eq!(virtual_cd.selected_anchor, dag.hash_x, "virtual selected anchor must be X (max blue_work)");
@@ -359,14 +359,13 @@ mod tests {
         assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_anchor, dag.hash_b, "C's free-selected parent must be B");
         assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_anchor, dag.hash_a, "B's parent is genesis A");
 
-        // All 6 discovered blocks are blue within k=2 (D is dead-end, not discovered)
+        // All 4 discovered blocks are blue within k=0 (D is dead-end, not discovered)
         let blues: Vec<Hash> = ChainColoringIterator::new(&virtual_cd, dag.hash_a, &zone, &*dag.tie_breaker.headers_store).collect();
         assert_eq!(
             blues,
-            vec![dag.hash_x, dag.hash_c, dag.hash_y, dag.hash_z, dag.hash_b, dag.hash_a],
-            "6 zone blocks are blue, future-to-past"
+            vec![dag.hash_x, dag.hash_c, dag.hash_b, dag.hash_a],
+            "The exact blues X → C → B → A must be discovered by free search"
         );
-        assert!(!blues.contains(&dag.hash_d), "D is not discovered by zone traversal (dead-end)");
     }
 
     /// Verifies that `tie_break` is invariant to the order of subgroups in the
