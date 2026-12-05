@@ -353,7 +353,7 @@ impl<
             if tips_only {
                 continue;
             }
-            if self.get_data(a).unwrap().blue_work - self.block_work(a) + delta + own <= best_value {
+            if self.get_data(a).unwrap().blue_work + delta + own <= best_value {
                 continue;
             }
             // Enqueue a's parents (filtered by agreement in committed mode).
@@ -481,15 +481,12 @@ impl<
 
     pub fn init_root(&self) {
         if !self.has(self.root) {
-            // The root record carries the conflict genesis: F_k(CG) = {CG}, so CG's work is
-            // counted exactly once by the UMC voters (which read CG from the root's blues via
-            // the {anchor} ++ packet mapping at the root's chain child).
             let cg_work = self.block_work(self.root);
             self.insert(
                 self.root,
                 Arc::new(ColoringData::new(
-                    1,
-                    cg_work,
+                    0,
+                    BlueWorkType::ZERO,
                     blockhash::ORIGIN,
                     BlockHashes::new(vec![self.root]),
                     BlockHashes::new(Vec::new()),
