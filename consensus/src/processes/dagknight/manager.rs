@@ -29,7 +29,6 @@ use crate::{
     processes::{
         dagknight::{topology_iterator::TopologyIterator, umc_voting::ColoringReader},
         difficulty::calc_work,
-        ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
     },
 };
@@ -76,7 +75,7 @@ fn cleanup_k_colouring_locks() {
 
 /// `take_packet(a, b, q)`: the first `q` yields of the open diamond of `anchor`
 /// relative to `target` (or the whole zone below `tips` for a virtual endpoint). Emits in
-/// descending topology order per the [`SortableBlock`] rule (ties by larger hash first).
+/// descending topology order per the `SortableBlock` rule (ties by larger hash first).
 ///
 /// The open diamond is `Future(anchor) ∩ Past(endpoint)`. The endpoint's parents — the maximal
 /// parents of a real block, or the tips for a virtual endpoint — lie inside `Past(endpoint)`, so
@@ -392,21 +391,14 @@ impl<
     ) -> Hash {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
-        // Free search: SP = max blue_work over all parents (spec §6), no expansion to ancestors.
-        if self.free_search {
-            return parents
-                .iter()
-                .copied()
-                .filter_map(|parent| self.get_blue_work(parent).map(|blue_work| SortableBlock { hash: parent, blue_work }).ok())
-                .max()
-                .unwrap()
-                .hash;
-        }
-
         let q = (k + 1) as usize;
         let own = current_hash.map(|b| self.block_work(b)).unwrap_or_default();
 
         // The search is fully lazy (two-level heap); it needs no up-front past materialization.
+        // Free search (nca=None) considers every ancestor; committed search filters by agreement.
+        // Both run the same full anchor search — the free recurrence maximizes over all
+        // ancestor anchors, not just the max-work parent (the one-parent shortcut is handled
+        // inside `run_anchor_search`).
         let (best_anchor, _) = self.run_anchor_search(own, q, parents, nca, tips_only);
         best_anchor
     }
