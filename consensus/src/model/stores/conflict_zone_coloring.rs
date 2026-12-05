@@ -24,6 +24,10 @@ pub struct ColoringData {
     pub blues: BlockHashes,
     pub reds: BlockHashes,
     pub blues_anticone_sizes: HashKTypeMap,
+    /// The historical max work `H(x)`: the largest individual block work in this block's inclusive
+    /// past within the conflict context. Maintained per block so the guaranteed packet-work bound
+    /// `Δ = q · max H(p)` is a cheap lookup rather than a past scan.
+    pub historical_max_work: BlueWorkType,
 }
 
 impl ColoringData {
@@ -34,8 +38,9 @@ impl ColoringData {
         blues: BlockHashes,
         reds: BlockHashes,
         blues_anticone_sizes: HashKTypeMap,
+        historical_max_work: BlueWorkType,
     ) -> Self {
-        Self { blue_score, blue_work, selected_anchor, blues, reds, blues_anticone_sizes }
+        Self { blue_score, blue_work, selected_anchor, blues, reds, blues_anticone_sizes, historical_max_work }
     }
 
     pub fn new_with_selected_anchor(selected_anchor: Hash, k: KType) -> Self {
@@ -51,6 +56,7 @@ impl ColoringData {
             blues: BlockHashes::new(blues),
             reds: Default::default(),
             blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
+            historical_max_work: Default::default(),
         }
     }
 
@@ -394,6 +400,7 @@ mod tests {
             blues: Default::default(),
             reds: Default::default(),
             blues_anticone_sizes: Default::default(),
+            historical_max_work: Default::default(),
         };
         let cd2 = ColoringData {
             blue_score: 20,
@@ -402,6 +409,7 @@ mod tests {
             blues: Default::default(),
             reds: Default::default(),
             blues_anticone_sizes: Default::default(),
+            historical_max_work: Default::default(),
         };
 
         let key1 = ConflictZoneColoringKey::new(root, pov, k1, false);

@@ -412,6 +412,7 @@ impl<
                     BlockHashes::new(Vec::new()),
                     BlockHashes::new(Vec::new()),
                     HashKTypeMap::new(BlockHashMap::new()),
+                    Default::default(),
                 )),
             )
             .idempotent()

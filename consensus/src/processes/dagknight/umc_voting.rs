@@ -117,6 +117,7 @@ pub mod test_fixtures {
             BlockHashes::new(blues),
             BlockHashes::new(reds),
             HashKTypeMap::new(BlockHashMap::new()),
+            Default::default(),
         )
     }
 
