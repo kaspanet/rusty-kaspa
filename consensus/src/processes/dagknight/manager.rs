@@ -77,6 +77,10 @@ fn cleanup_k_colouring_locks() {
 /// `take_packet(a, b, q)`: the first `q` yields of the open diamond of `anchor`
 /// relative to `target` (or the whole zone below `tips` for a virtual endpoint). Emits in
 /// descending topology order per the [`SortableBlock`] rule (ties by larger hash first).
+///
+/// The open diamond is `Future(anchor) ∩ Past(endpoint)`. The endpoint's parents — the maximal
+/// parents of a real block, or the tips for a virtual endpoint — lie inside `Past(endpoint)`, so
+/// they belong to the open diamond in both cases. Only the anchor itself is excluded.
 fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService>(
     conflict_genesis: Hash,
     anchor: Hash,
@@ -86,19 +90,52 @@ fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilitySer
     relations_store: &L,
     reachability_service: &R,
 ) -> Vec<Hash> {
-    // The end blocks: the target itself, or the zone's tips for a virtual endpoint. For a virtual
-    // endpoint, keep only the tips that lie in `anchor`'s future — a tip outside it contributes
-    // nothing to the open diamond (every packet block is a descendant of `anchor`), and dropping it
-    // here keeps `TopologyIterator::new`'s ancestor assert honest.
-    let from = [conflict_genesis];
-    let to = tips;
+    assert!(
+        tips.iter().all(|&t| reachability_service.is_dag_ancestor_of(conflict_genesis, t)),
+        "take_packet requires every tip to have the conflict genesis as a DAG ancestor"
+    );
 
-    // Traverse from tips towards anchor:
-    let base = TopologyIterator::new(&from, &to, headers_store, relations_store, reachability_service)
-        .skip_traversal(|&hash| !reachability_service.is_dag_ancestor_of(anchor, hash))
-        .reverse();
-    // Drop the endpoints: the anchor itself and the end blocks.
-    base.filter(|x| *x != anchor).take(q).collect()
+    // Open diamond D(anchor, tips): the tips' past inside the conflict zone, minus the anchor.
+    // Emitted in descending blue work, ties by smallest hash (decreasing T, then increasing
+    // ID) — the same (BlueWorkType, Reverse<Hash>) max-heap as the outer anchor search.
+    let mut heap: BinaryHeap<(BlueWorkType, Reverse<Hash>)> = BinaryHeap::new();
+    let mut seen: BlockHashSet = BlockHashSet::new();
+
+    // Seed with the tips (the endpoint's maximal parents).
+    for &t in tips {
+        if seen.insert(t) {
+            let blue_work = headers_store.get_header(t).unwrap().blue_work;
+            heap.push((blue_work, Reverse(t)));
+        }
+    }
+
+    let mut packet = Vec::new();
+    while let Some((_, Reverse(curr))) = heap.pop() {
+        if packet.len() >= q {
+            break;
+        }
+        seen.remove(&curr);
+        // Zone gate: keep only blocks in the conflict zone (the conflict genesis's future).
+        if !reachability_service.is_dag_ancestor_of(anchor, curr) {
+            continue;
+        }
+        // Drop the anchor: it is the lower boundary of the open diamond, not a member of it.
+        if curr == anchor {
+            continue;
+        }
+        packet.push(curr);
+        // Enqueue curr's parents that lie in the anchor's future, pruning branches outside it.
+        for &p in relations_store.get_parents(curr).unwrap().iter() {
+            if p == blockhash::ORIGIN {
+                continue;
+            }
+            if reachability_service.is_dag_ancestor_of(anchor, p) && seen.insert(p) {
+                let blue_work = headers_store.get_header(p).unwrap().blue_work;
+                heap.push((blue_work, Reverse(p)));
+            }
+        }
+    }
+    packet
 }
 
 // START Copied from GD Manager
@@ -251,17 +288,25 @@ impl<
         nca: Option<Hash>,
         tips_only: bool,
     ) -> (Hash, Vec<Hash>) {
-        // Local difficulty estimate and Δ (spec's primary algorithm): u = max(w(b), max w(p) over
-        // the target's maximal parents). Every packet block lies in the past of a maximal parent,
-        // so u bounds every packet block's work up to the ρ slack.
-        let all_maximal = self.maximal_parents(parents);
-        let u = std::iter::once(own).chain(all_maximal.iter().copied().map(|p| self.block_work(p))).max().unwrap_or_default();
-        let delta = Self::delta(q, u);
-
         // Maximal parents, filtered by agreement in committed mode (free mode: all agree).
         // `all_maximal` is also passed to `take_packet` as the tips, so borrow rather than move.
+        let all_maximal = self.maximal_parents(parents);
         let maximal: Vec<Hash> = all_maximal.iter().copied().filter(|&a| self.agrees(a, nca)).collect();
         assert!(!maximal.is_empty(), "maximal parents non-empty: the target's parents are always candidates");
+
+        // Guaranteed packet-work bound: Δ = q · max H(p) over the target's *agreeing*
+        // maximal parents. H(p) is the max individual work in p's inclusive past within the zone,
+        // maintained per block, so this is a cheap lookup that bounds every packet block's work —
+        // no past scan, no envelope check, no ρ slack. In committed mode only agreeing parents
+        // have zone coloring data (a side-branch parent has none), so the bound is taken over the
+        // agreeing set; free mode / nca=None uses all maximal parents.
+        let u = maximal
+            .iter()
+            .copied()
+            .map(|p| self.get_data(p).map(|cd| cd.historical_max_work).unwrap_or_else(|_| self.block_work(p)))
+            .max()
+            .unwrap_or_default();
+        let delta = Self::delta(q, u);
 
         // Seed the incumbent with the highest-W maximal parent (ties by ID).
         let p = maximal
@@ -323,11 +368,11 @@ impl<
         (best_anchor, best_packet)
     }
 
-    /// The spec's search-cutoff bound `Δ = ceil(ρ·q·u)` with `ρ = 11/10`, computed with exact
-    /// rational arithmetic (no floats) for determinism.
+    /// The guaranteed search-cutoff bound `Δ = q · u`, where `u` is the max individual work
+    /// in the target's past (`max H(p)`). Every packet block lies in that past, so `q·u`
+    /// bounds every packet's work exactly — no ρ slack or envelope check required.
     fn delta(q: usize, u: BlueWorkType) -> BlueWorkType {
-        let num = 11u64 * q as u64;
-        (u * num + 9u64) / 10u64
+        u * q as u64
     }
 
     /// The diamond coloring's selected-anchor logic: runs the anchor search over the target's
@@ -370,8 +415,19 @@ impl<
     ///
     /// The anchor is fixed by the caller (via [`Self::find_selected_anchor`]); this only recomputes
     /// its packet and partitions the target's past into blues/reds. `current_hash` is the block
-    /// being colored — `None` for a virtual endpoint, which omits the target from the blue set.
-    pub fn diamond_coloring(&self, parents: &[Hash], k: KType, anchor: Hash) -> ColoringData {
+    /// being colored — `None` for a virtual endpoint, whose `H` is the max over its tips.
+    ///
+    /// In committed mode `nca` bounds the agreeing-parent set used for `historical_max_work`:
+    /// only agreeing maximal parents contribute (a side-branch parent outside the agreeing set has
+    /// no zone coloring data and must not be read). Free mode / `nca=None` uses all maximal parents.
+    pub fn diamond_coloring(
+        &self,
+        parents: &[Hash],
+        k: KType,
+        anchor: Hash,
+        current_hash: Option<Hash>,
+        nca: Option<Hash>,
+    ) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
         let q = (k + 1) as usize;
@@ -383,12 +439,14 @@ impl<
         // The target's past, in ascending topological order (preserves reds order). Bounded at
         // `self.root`: the pre-zone part cancels in the reds subtraction below.
         let from = [self.root];
-        let to: Vec<Hash> = tips;
+        let to: Vec<Hash> = tips.clone();
 
-        // Past(B) \ Past(anchor) \ {anchor}
+        // Past(B) \ Past(anchor) \ {anchor}. Traversed in reverse (tips-seeded) so that
+        // the anticone of anchor is included in the traversal
         let mergeset: Vec<Hash> =
             TopologyIterator::new(&from, &to, &*self.headers_store, &self.relations_store, &self.reachability_service)
                 .skip_traversal(|&hash| self.reachability_service.is_dag_ancestor_of(hash, anchor))
+                .reverse()
                 .collect();
         let blue_hashes = BlockHashes::new(packet.iter().copied().chain(std::iter::once(anchor)).collect());
 
@@ -403,6 +461,17 @@ impl<
         let blue_score = anchor_cd.blue_score + blues.len() as u64;
         let blue_work = anchor_cd.blue_work + blues.iter().copied().map(|x| self.block_work(x)).sum::<BlueWorkType>();
 
+        // H(x) = max(w(x), max H(p) over parents). A virtual endpoint has no own work,
+        // so its H is the max over its tips. In committed mode only agreeing maximal parents
+        // contribute (a side-branch parent outside the agreeing set has no zone coloring data);
+        // free mode / nca=None uses all maximal parents. A non-maximal parent is an ancestor of a
+        // maximal one, so its H is no larger.
+        let h_tips: Vec<Hash> = tips.iter().copied().filter(|&a| self.agrees(a, nca)).collect();
+        let historical_max_work = std::iter::once(current_hash.map(|x| self.block_work(x)).unwrap_or_default())
+            .chain(h_tips.iter().copied().map(|p| self.get_data(p).unwrap().historical_max_work))
+            .max()
+            .unwrap_or_default();
+
         ColoringData::new(
             blue_score,
             blue_work,
@@ -410,6 +479,7 @@ impl<
             BlockHashes::new(blues),
             BlockHashes::new(reds),
             HashKTypeMap::new(BlockHashMap::new()),
+            historical_max_work,
         )
     }
 
@@ -432,7 +502,7 @@ impl<
                     BlockHashes::new(vec![self.root]),
                     BlockHashes::new(Vec::new()),
                     HashKTypeMap::new(BlockHashMap::new()),
-                    Default::default(),
+                    cg_work, // H(root) = w(root): the conflict genesis initializes the running max
                 )),
             )
             .idempotent()
@@ -524,7 +594,7 @@ impl<
                 self.sanity_check(current_hash, parents, &candidates, tips, &last_known_tips);
 
                 let anchor = self.find_selected_anchor(parents, self.k, Some(current_hash), nca, false);
-                let current_gd = self.diamond_coloring(parents, self.k, anchor);
+                let current_gd = self.diamond_coloring(parents, self.k, anchor, Some(current_hash), nca);
 
                 self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
             });
@@ -1323,7 +1393,7 @@ mod tests {
             let packet = take_packet(
                 manager.root,
                 a,
-                &tips,
+                &parents,
                 q,
                 &*manager.headers_store,
                 &manager.relations_store,
@@ -1341,7 +1411,7 @@ mod tests {
         let expected_packet = take_packet(
             manager.root,
             anchor,
-            &tips,
+            &parents,
             q,
             &*manager.headers_store,
             &manager.relations_store,
@@ -1505,7 +1575,9 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), genesis);
 
         // D(2) = {3, 4, 6}; q = 1 keeps only the top by descending T = {6}.
-        let tips: Vec<Hash> = vec![b5];
+        // `tips` is the endpoint's maximal parents (b5's parents), matching production — not the
+        // endpoint itself, which would leak into the open diamond.
+        let tips: Vec<Hash> = vec![b4, b6];
         let packet = take_packet(genesis, b2, &tips, 1, &*headers_store, &relations_service, &reachability_service);
         assert_eq!(packet, vec![b6]);
     }

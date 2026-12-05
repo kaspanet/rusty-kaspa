@@ -399,7 +399,7 @@ impl<
         // tips_only: the virtual SP must be a tip so it bounds the later anchor search to a
         // non-empty region (a tip agrees with itself; an internal side-branch anchor would not).
         let subgroup_virtual_anchor = conflict_zone_manager.find_selected_anchor(subgroup, k_to_check, None, Some(nca), true);
-        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, k_to_check, subgroup_virtual_anchor);
+        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, k_to_check, subgroup_virtual_anchor, None, Some(nca));
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
