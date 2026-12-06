@@ -1398,7 +1398,9 @@ async fn daemon_virtual_chain_v2_subnetwork_filter_test() {
         assert_eq!(filtered.added_chain_block_hashes, all.added_chain_block_hashes);
         assert_eq!(filtered.removed_chain_block_hashes, all.removed_chain_block_hashes);
         assert_eq!(filtered.chain_block_accepted_transactions.len(), all.chain_block_accepted_transactions.len());
-        for (filtered_block, block) in filtered.chain_block_accepted_transactions.iter().zip(all.chain_block_accepted_transactions.iter()) {
+        for (filtered_block, block) in
+            filtered.chain_block_accepted_transactions.iter().zip(all.chain_block_accepted_transactions.iter())
+        {
             assert_eq!(filtered_block.chain_block_header.hash, block.chain_block_header.hash);
         }
         let filtered_accepted = accepted(&filtered);
