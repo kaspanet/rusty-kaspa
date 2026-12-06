@@ -4419,6 +4419,7 @@ name = "kaspa-wallet-daemon"
 version = "2.1.0"
 dependencies = [
  "clap",
+ "crossterm",
  "kaspa-consensus-core",
  "kaspa-core",
  "kaspa-wallet-core",

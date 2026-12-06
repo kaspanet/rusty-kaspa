@@ -1,4 +1,5 @@
 mod args;
+mod password;
 
 use crate::args::Args;
 use kaspa_consensus_core::network::NetworkId;
@@ -28,9 +29,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     kaspa_core::log::init_logger(None, "");
     let args = Args::parse();
     let requested_network_id = args.network_id.as_deref().map(NetworkId::from_str).transpose()?;
+    let password = password::resolve_password(args.password)?;
 
     let wallet = Arc::new(Wallet::try_new(Wallet::local_store()?, Some(Resolver::default()), None)?);
-    wallet.clone().wallet_open(args.password.into(), args.name, false, false).await?;
+    wallet.clone().wallet_open(password.into(), args.name, false, false).await?;
     info!("Wallet path: {}", wallet.store().location()?);
 
     if let Some(wrpc_client) = wallet.try_wrpc_client().as_ref() {
