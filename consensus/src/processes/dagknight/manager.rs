@@ -1409,6 +1409,111 @@ mod tests {
         assert_eq!(packet, expected_packet, "two-heap packet does not match recompute for the chosen anchor");
     }
 
+    /// For any coloring, where B extends the coloring of A, the extended coloring must satisfy:
+    /// - {blues ∩ reds} = ∅
+    /// - {blues ∪ reds} = Past(B) \ Past(A) = Past(B) ∩ Antipast(A)
+    ///
+    /// This test exercises that required property. Random DAG is intentional to ensure the property
+    /// is respected on any topology.
+    #[test]
+    fn test_coloring_partition_property() {
+        use crate::processes::reachability::tests::r#gen::generate_complex_dag;
+
+        const K: KType = 5;
+        let (genesis, blocks) = generate_complex_dag(0.4, 10.0, 50);
+
+        let to_hash = |id: u64| Hash::from_u64_word(id);
+        let root = to_hash(genesis);
+
+        let all_hashes: Vec<Hash> = std::iter::once(root).chain(blocks.iter().map(|(id, _)| to_hash(*id))).collect();
+
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(root));
+            for (id, parents) in &blocks {
+                let hash = to_hash(*id);
+                let parents_h: Vec<Hash> = parents.iter().copied().map(to_hash).collect();
+                builder.add_block(DagBlock::new(hash, parents_h));
+            }
+        }
+        {
+            let mut root_header = Header::from_precomputed_hash(root, vec![]);
+            root_header.bits = 0x207fffff;
+            headers_store.insert(Arc::new(root_header));
+            for (id, parents) in &blocks {
+                let hash = to_hash(*id);
+                let parents_h: Vec<Hash> = parents.iter().copied().map(to_hash).collect();
+                let mut header = Header::from_precomputed_hash(hash, parents_h);
+                header.bits = 0x207fffff;
+                headers_store.insert(Arc::new(header));
+            }
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), root);
+
+        let manager = ConflictZoneManager::with_free_search(
+            K,
+            root,
+            coloring_store,
+            headers_store,
+            relations_service,
+            reachability_service.clone(),
+            true,
+        );
+
+        // Tips = the zone blocks that are no other block's parent.
+        let tips: Vec<Hash> = all_hashes
+            .iter()
+            .copied()
+            .filter(|hash| !blocks.iter().any(|(_, parents)| parents.iter().copied().map(to_hash).any(|p| p == *hash)))
+            .collect();
+        assert!(!tips.is_empty(), "zone must have at least one tip");
+
+        manager.fill_zone_data(&tips);
+
+        // The zone: every block in the future of the root (inclusive).
+        let zone: BlockHashSet = all_hashes.iter().copied().filter(|&x| reachability_service.is_dag_ancestor_of(root, x)).collect();
+        assert_eq!(zone.len(), all_hashes.len(), "every generated block must lie in the zone");
+
+        // Strict past of x, restricted to the zone.
+        let past_of = |x: Hash| -> BlockHashSet {
+            zone.iter().copied().filter(|&y| y != x && reachability_service.is_dag_ancestor_of(y, x)).collect()
+        };
+
+        for &b in &all_hashes {
+            if b == root {
+                continue; // The conflict genesis extends no coloring; it is the base case.
+            }
+            let cd = manager.get_data(b).unwrap_or_else(|e| panic!("block {b:?} must be colored: {e}"));
+            let blues: BlockHashSet = cd.blues.iter().copied().collect();
+            let reds: BlockHashSet = cd.reds.iter().copied().collect();
+            let a = cd.selected_anchor;
+
+            // 1. Disjointness: blues and reds never overlap.
+            let overlap = &blues & &reds;
+            assert!(overlap.is_empty(), "block {b:?} (anchor {a:?}): blues ∩ reds = {overlap:?}");
+
+            // 2. Coverage: blues ∪ reds == Past(b) \ Past(a)  (= Past(b) ∩ Antipast(a)).
+            let expected = &past_of(b) - &past_of(a);
+            let actual = &blues | &reds;
+            assert_eq!(
+                actual,
+                expected,
+                "block {b:?} (anchor {a:?}): blues ∪ reds ≠ Past(b) \\ Past(a); missing {:?}, extra {:?}",
+                &expected - &actual,
+                &actual - &expected
+            );
+        }
+    }
+
     /// The `OpenDiamondIterator` yields the open diamond of `anchor` relative to the target in
     /// descending topology order, pruning branches outside the anchor's future. Worked example:
     /// 1<-2<-3<-4<-5, 2<-6<-5; anchor 2, target 5.
