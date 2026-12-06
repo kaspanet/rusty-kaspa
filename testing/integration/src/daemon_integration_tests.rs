@@ -26,8 +26,8 @@ use kaspa_notify::{
     scope::{BlockAddedScope, UtxosChangedScope, VirtualDaaScoreChangedScope},
 };
 use kaspa_rpc_core::{
-    Notification, RpcTransaction, RpcTransactionId, api::rpc::RpcApi, model::BanRequest, model::GetPeerAddressesRequest,
-    model::UnbanRequest,
+    GetVirtualChainFromBlockV2Request, GetVirtualChainFromBlockV2Response, Notification, RpcDataVerbosityLevel, RpcTransaction,
+    RpcTransactionId, api::rpc::RpcApi, model::BanRequest, model::GetPeerAddressesRequest, model::UnbanRequest,
 };
 use kaspa_txscript::{
     opcodes::codes, pay_to_address_script, pay_to_script_hash_script, pay_to_script_hash_signature_script,
@@ -1296,4 +1296,122 @@ async fn daemon_banned_ip_inbound_rejection_test() {
     rpc_client2.disconnect().await.unwrap();
     kaspad1.shutdown();
     kaspad2.shutdown();
+}
+
+// `getVirtualChainFromBlockV2` with a subnetwork filter returns, for the same chain blocks, only the accepted
+// transactions of the requested subnetworks (KIP-21 lanes), while chain block hashes and headers are unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_virtual_chain_v2_subnetwork_filter_test() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO");
+
+    let override_params_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/params/seqcommit_sync_test_params.json");
+    let params = load_override_params(&override_params_path);
+    let args = Args {
+        simnet: true,
+        unsafe_rpc: true,
+        enable_unsynced_mining: true,
+        disable_upnp: true,
+        utxoindex: true,
+        override_params_file: Some(override_params_path.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let rpc_client = kaspad.start().await;
+
+    let (miner_sk, miner_pk) = secp256k1::generate_keypair(&mut thread_rng());
+    let miner_address =
+        Address::new(kaspad.network.into(), kaspa_addresses::Version::PubKey, &miner_pk.x_only_public_key().0.serialize());
+    let miner_schnorr_key = secp256k1::Keypair::from_secret_key(secp256k1::SECP256K1, &miner_sk);
+
+    let coinbase_maturity = params.coinbase_maturity();
+    for _ in 0..coinbase_maturity as usize + 20 {
+        let template = rpc_client.get_block_template(miner_address.clone(), vec![]).await.unwrap();
+        rpc_client.submit_block(template.block, false).await.unwrap();
+    }
+    let start_hash = rpc_client.get_block_dag_info().await.unwrap().sink;
+
+    // Two transactions on lane A, one on lane B and one native transaction.
+    let lane = |n: u8| {
+        let mut bytes = [0u8; 20];
+        bytes[3] = n;
+        SubnetworkId::from_bytes(bytes)
+    };
+    let (lane_a, lane_b, lane_unused) = (lane(1), lane(2), lane(3));
+    let subnetworks = [lane_a, lane_a, lane_b, SUBNETWORK_ID_NATIVE];
+    let utxos = fetch_spendable_utxos(&rpc_client, miner_address.clone(), coinbase_maturity).await;
+    assert!(utxos.len() >= subnetworks.len());
+    let mut submitted = Vec::new();
+    for ((outpoint, entry), subnetwork_id) in utxos.iter().zip(subnetworks) {
+        let fee = fee::calc_for_plain_standard_tx(1, 1);
+        let unsigned_tx = Transaction::new(
+            TX_VERSION_TOCCATA,
+            vec![TransactionInput::new(*outpoint, vec![], 0, 1)],
+            vec![TransactionOutput {
+                value: entry.amount - fee,
+                script_public_key: pay_to_address_script(&miner_address),
+                covenant: None,
+            }],
+            0,
+            subnetwork_id,
+            0,
+            vec![],
+        );
+        let signed_tx = sign(MutableTransaction::with_entries(unsigned_tx, vec![entry.clone()]), miner_schnorr_key);
+        rpc_client.submit_transaction((&signed_tx.tx).into(), false).await.unwrap();
+        submitted.push((signed_tx.tx.id(), subnetwork_id));
+    }
+    for _ in 0..5 {
+        let template = rpc_client.get_block_template(miner_address.clone(), vec![]).await.unwrap();
+        rpc_client.submit_block(template.block, false).await.unwrap();
+    }
+
+    let chain_from = |subnetwork_ids: Option<Vec<SubnetworkId>>| {
+        let rpc_client = rpc_client.clone();
+        async move {
+            let mut request = GetVirtualChainFromBlockV2Request::new(start_hash, Some(RpcDataVerbosityLevel::Full), None);
+            request.subnetwork_ids = subnetwork_ids;
+            rpc_client.get_virtual_chain_from_block_v2_call(None, request).await.unwrap()
+        }
+    };
+    let accepted = |response: &GetVirtualChainFromBlockV2Response| {
+        response
+            .chain_block_accepted_transactions
+            .iter()
+            .flat_map(|block| block.accepted_transactions.iter())
+            .map(|tx| (tx.verbose_data.as_ref().unwrap().transaction_id.unwrap(), tx.subnetwork_id.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let expected = |filter: &[SubnetworkId]| {
+        let mut ids = submitted.iter().filter(|(_, s)| filter.contains(s)).map(|(id, _)| *id).collect::<Vec<_>>();
+        ids.sort();
+        ids
+    };
+
+    let all = chain_from(None).await;
+    let all_accepted = accepted(&all);
+    for (id, _) in &submitted {
+        assert!(all_accepted.iter().any(|(accepted_id, _)| accepted_id == id), "transaction {id} was not accepted");
+    }
+    for filter in [vec![lane_a], vec![lane_a, lane_b], vec![lane_unused], vec![SUBNETWORK_ID_NATIVE]] {
+        let filtered = chain_from(Some(filter.clone())).await;
+        assert_eq!(filtered.added_chain_block_hashes, all.added_chain_block_hashes);
+        assert_eq!(filtered.removed_chain_block_hashes, all.removed_chain_block_hashes);
+        assert_eq!(filtered.chain_block_accepted_transactions.len(), all.chain_block_accepted_transactions.len());
+        for (filtered_block, block) in filtered.chain_block_accepted_transactions.iter().zip(all.chain_block_accepted_transactions.iter()) {
+            assert_eq!(filtered_block.chain_block_header.hash, block.chain_block_header.hash);
+        }
+        let filtered_accepted = accepted(&filtered);
+        assert!(filtered_accepted.iter().all(|(_, s)| filter.contains(s)), "a transaction outside the filter was returned");
+        let expected_ids = expected(&filter);
+        let mut submitted_returned =
+            filtered_accepted.iter().map(|(id, _)| *id).filter(|id| submitted.iter().any(|(s, _)| s == id)).collect::<Vec<_>>();
+        submitted_returned.sort();
+        assert_eq!(submitted_returned, expected_ids);
+        // Coinbase transactions have their own subnetwork, so nothing else is returned
+        assert_eq!(filtered_accepted.len(), expected_ids.len());
+    }
+
+    rpc_client.disconnect().await.unwrap();
+    kaspad.shutdown();
 }

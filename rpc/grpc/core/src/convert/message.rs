@@ -590,7 +590,8 @@ from!(item: &kaspa_rpc_core::GetVirtualChainFromBlockV2Request, protowire::GetVi
     Self {
         start_hash: item.start_hash.to_string(),
         data_verbosity_level: item.data_verbosity_level.map(|v| v as i32),
-        min_confirmation_count: item.min_confirmation_count
+        min_confirmation_count: item.min_confirmation_count,
+        subnetwork_ids: item.subnetwork_ids.iter().flatten().map(|x| x.to_string()).collect(),
     }
 });
 
@@ -893,7 +894,12 @@ try_from!(item: &protowire::GetVirtualChainFromBlockV2RequestMessage, kaspa_rpc_
     Self {
         start_hash: RpcHash::from_str(&item.start_hash)?,
         data_verbosity_level: item.data_verbosity_level.map(RpcDataVerbosityLevel::try_from).transpose()?,
-        min_confirmation_count: item.min_confirmation_count
+        min_confirmation_count: item.min_confirmation_count,
+        subnetwork_ids: if item.subnetwork_ids.is_empty() {
+            None
+        } else {
+            Some(item.subnetwork_ids.iter().map(|x| kaspa_rpc_core::RpcSubnetworkId::from_str(x)).collect::<Result<Vec<_>, _>>()?)
+        },
     }
 });
 try_from!(item: &protowire::GetVirtualChainFromBlockV2ResponseMessage, RpcResult<kaspa_rpc_core::GetVirtualChainFromBlockV2Response>, {
