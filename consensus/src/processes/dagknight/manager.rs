@@ -412,14 +412,10 @@ impl<
                 .skip_traversal(|&hash| self.reachability_service.is_dag_ancestor_of(hash, anchor))
                 .reverse()
                 .collect();
-        let blue_hashes = BlockHashes::new(packet.iter().copied().chain(std::iter::once(anchor)).collect());
+        // Preserve consensus order of blues and reds. Packet and mergeset are assumed to beconstructed using reverse topological iteration.
+        let blues = BlockHashes::new(std::iter::once(anchor).chain(packet.iter().rev().copied()).collect());
 
-        let reds: Vec<Hash> = mergeset.iter().copied().filter(|x| x != &anchor && !blue_hashes.contains(x)).collect();
-
-        // The record's blues = {anchor} ++ packet. A block's own ColoringData never includes the
-        // block itself in its blues, so blue_score / blue_work are derived from this same set.
-        let mut blues: Vec<Hash> = vec![anchor];
-        blues.extend_from_slice(&packet);
+        let reds: Vec<Hash> = mergeset.iter().rev().copied().filter(|x| x != &anchor && !blues.contains(x)).collect();
 
         let anchor_cd = self.get_data(anchor).unwrap();
         let blue_score = anchor_cd.blue_score + blues.len() as u64;
@@ -440,7 +436,7 @@ impl<
             blue_score,
             blue_work,
             anchor,
-            BlockHashes::new(blues),
+            BlockHashes::new(blues.to_vec()),
             BlockHashes::new(reds),
             HashKTypeMap::new(BlockHashMap::new()),
             historical_max_work,
@@ -628,6 +624,7 @@ mod tests {
         relations::MemoryRelationsStore,
     };
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
+    use itertools::Itertools;
     use kaspa_consensus_core::blockhash::{BlockHashExtensions, ORIGIN};
     use kaspa_consensus_core::header::Header;
     use kaspa_math::Uint192;
@@ -1383,6 +1380,7 @@ mod tests {
     /// For any coloring, where B extends the coloring of A, the extended coloring must satisfy:
     /// - {blues ∩ reds} = ∅
     /// - {blues ∪ reds} = Past(B) \ Past(A) = Past(B) ∩ Antipast(A)
+    /// - blues and reds are in consensus order
     ///
     /// This test exercises that required property. Random DAG is intentional to ensure the property
     /// is respected on any topology.
@@ -1417,12 +1415,14 @@ mod tests {
         {
             let mut root_header = Header::from_precomputed_hash(root, vec![]);
             root_header.bits = 0x207fffff;
+            root_header.blue_work = BlueWorkType::from_u64(genesis);
             headers_store.insert(Arc::new(root_header));
             for (id, parents) in &blocks {
                 let hash = to_hash(*id);
                 let parents_h: Vec<Hash> = parents.iter().copied().map(to_hash).collect();
                 let mut header = Header::from_precomputed_hash(hash, parents_h);
                 header.bits = 0x207fffff;
+                header.blue_work = BlueWorkType::from_u64(*id);
                 headers_store.insert(Arc::new(header));
             }
         }
@@ -1482,6 +1482,20 @@ mod tests {
                 &expected - &actual,
                 &actual - &expected
             );
+
+            // 3. Consensus Order: blues and reds are in consensus order
+            cd.blues.iter().tuple_windows().for_each(|(&i, &j)| {
+                assert!(
+                    !reachability_service.is_dag_ancestor_of(j, i),
+                    "BLUES | {j} is an unexpected ancestor of {i} | not in consensus order"
+                );
+            });
+            cd.reds.iter().tuple_windows().for_each(|(&i, &j)| {
+                assert!(
+                    !reachability_service.is_dag_ancestor_of(j, i),
+                    "REDS | {j} is an unexpected ancestor of {i} | not in consensus order"
+                );
+            });
         }
     }
 
