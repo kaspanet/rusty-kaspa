@@ -282,6 +282,7 @@ mod tests {
         pub hash_c: Hash,
         pub hash_d: Hash,
         pub hash_z: Hash,
+        #[allow(dead_code)]
         pub hash_y: Hash,
         pub hash_x: Hash,
         pub tie_breaker:
