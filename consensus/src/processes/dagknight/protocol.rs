@@ -395,11 +395,10 @@ impl<
         k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
-        // selected an anchor in this subgroup => Conditioned upon virtual agreeing with this subgroup.
-        // tips_only: the virtual SP must be a tip so it bounds the later anchor search to a
-        // non-empty region (a tip agrees with itself; an internal side-branch anchor would not).
-        let subgroup_virtual_anchor = conflict_zone_manager.find_selected_anchor(subgroup, k_to_check, None, Some(nca), true);
-        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, k_to_check, subgroup_virtual_anchor, None, Some(nca));
+        // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
+        // group's NCA, so the anchor is constrained to the agreeing ancestors.
+        let (subgroup_virtual_anchor, packet) = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(nca));
+        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, subgroup_virtual_anchor, packet, None, Some(nca));
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);

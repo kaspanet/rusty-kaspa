@@ -128,8 +128,8 @@ impl<
         zone.fill_zone_data(all_tips);
 
         // Free search: no NCA is passed, so the anchor is freely selected from all parents.
-        let anchor = zone.find_selected_anchor(all_tips, k, None, None, false);
-        let virtual_cd: ColoringData = zone.diamond_coloring(all_tips, k, anchor, None, None);
+        let (anchor, packet) = zone.find_selected_anchor(all_tips, k, None);
+        let virtual_cd: ColoringData = zone.diamond_coloring(all_tips, anchor, packet, None, None);
         (zone, virtual_cd)
     }
 

@@ -110,7 +110,7 @@ fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilitySer
 
     let mut packet = Vec::new();
     while let Some((_, Reverse(curr))) = heap.pop() {
-        if packet.len() >= q {
+        if packet.len() == q {
             break;
         }
         seen.remove(&curr);
@@ -134,6 +134,7 @@ fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilitySer
             }
         }
     }
+    assert!(packet.len() <= q, "take_packet must not exceed the requested packet size");
     packet
 }
 
@@ -239,7 +240,7 @@ impl<
     // reference clone). Unlike the GHOSTDAG-copy `k_colouring` above, this engine
     // seeds the incumbent from the highest-W maximal parent, runs a heap search
     // over the maximal parents expanding via parents, forms the open diamond + a
-    // bounded packet (top `q` by topology key), and scores `W(a) + Σ w(P) + w(b)`.
+    // bounded packet (top `q` by topology key), and scores `W(a) + Σ w(P)`.
     // Two work-based cutoffs prune the search with the guaranteed historical bound
     // `Δ = (k+1)·u(b)`.
     // ========================================================================
@@ -279,14 +280,7 @@ impl<
     /// heap's peak, and a per-anchor expansion gate bounding `a`'s proper ancestors by
     /// `W(a) − w(a)`. The local difficulty estimate `u = max(w(b), max w(p) over parents)`
     /// bounds every packet, so no full-past scan is needed up front.
-    fn run_anchor_search(
-        &self,
-        own: BlueWorkType,
-        q: usize,
-        parents: &[Hash],
-        nca: Option<Hash>,
-        tips_only: bool,
-    ) -> (Hash, Vec<Hash>) {
+    fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>) {
         // Maximal parents, filtered by agreement in committed mode (free mode: all agree).
         // `all_maximal` is also passed to `take_packet` as the tips, so borrow rather than move.
         let all_maximal = self.maximal_parents(parents);
@@ -315,7 +309,7 @@ impl<
             .unwrap();
         let mut best_anchor = p;
         let mut best_packet = Vec::new();
-        let mut best_value = self.get_data(p).unwrap().blue_work + own;
+        let mut best_value = self.get_data(p).unwrap().blue_work;
 
         // One maximal parent needs no search: direct inheritance is optimal.
         if maximal.len() == 1 {
@@ -333,27 +327,22 @@ impl<
 
         while let Some(&(peak_work, _)) = heap.peek() {
             // Global cutoff: even the best remaining candidate cannot beat the incumbent.
-            if peak_work + delta + own <= best_value {
+            if peak_work + delta <= best_value {
                 break;
             }
             let (_, Reverse(a)) = heap.pop().unwrap();
-            // Evaluate anchor a: form the packet from its open diamond, score W(a) + packet_work + own.
+            // Evaluate anchor a: form the packet from its open diamond, score W(a) + packet_work.
             let packet =
                 take_packet(self.root, a, &all_maximal, q, &*self.headers_store, &self.relations_store, &self.reachability_service);
             let packet_work: BlueWorkType = packet.iter().copied().map(|x| self.block_work(x)).sum();
-            let value = self.get_data(a).unwrap().blue_work + packet_work + own;
+            let value = self.get_data(a).unwrap().blue_work + packet_work;
             if value > best_value {
                 best_anchor = a;
                 best_packet = packet;
                 best_value = value;
             }
-            // Expansion gate: a's proper ancestors are bounded by W(a) − w(a); expand only if that
-            // bound plus Δ can still beat the incumbent. `tips_only` skips expansion entirely,
-            // restricting the candidates to the maximal parents (tips).
-            if tips_only {
-                continue;
-            }
-            if self.get_data(a).unwrap().blue_work + delta + own <= best_value {
+
+            if self.get_data(a).unwrap().blue_work + delta <= best_value {
                 continue;
             }
             // Enqueue a's parents (filtered by agreement in committed mode).
@@ -375,39 +364,26 @@ impl<
     }
 
     /// The diamond coloring's selected-anchor logic: runs the anchor search over the target's
-    /// maximal parents (filtered by agreement with `nca`) and returns the best anchor.
-    ///
-    /// `tips_only` restricts the candidates to the maximal parents (tips), skipping expansion to
-    /// ancestors. Use it when the result feeds back as an NCA that must bound a later search to a
-    /// non-empty region — a tip always agrees with itself, while an internal side-branch anchor
-    /// would agree with no tip and empty the filtered set.
-    pub fn find_selected_anchor(
-        &self,
-        parents: &[Hash],
-        k: KType,
-        current_hash: Option<Hash>,
-        nca: Option<Hash>,
-        tips_only: bool,
-    ) -> Hash {
+    /// maximal parents (filtered by agreement with `nca`) and returns the best anchor together
+    /// with its packet.
+    pub fn find_selected_anchor(&self, parents: &[Hash], k: KType, nca: Option<Hash>) -> (Hash, Vec<Hash>) {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
         let q = (k + 1) as usize;
-        let own = current_hash.map(|b| self.block_work(b)).unwrap_or_default();
 
         // The search is fully lazy (two-level heap); it needs no up-front past materialization.
         // Free search (nca=None) considers every ancestor; committed search filters by agreement.
         // Both run the same full anchor search — the free recurrence maximizes over all
         // ancestor anchors, not just the max-work parent (the one-parent shortcut is handled
         // inside `run_anchor_search`).
-        let (best_anchor, _) = self.run_anchor_search(own, q, parents, nca, tips_only);
-        best_anchor
+        self.run_anchor_search(q, parents, nca)
     }
 
     /// Applies the diamond coloring logic, producing a [`ColoringData`] record for the target.
     ///
-    /// The anchor is fixed by the caller (via [`Self::find_selected_anchor`]); this only recomputes
-    /// its packet and partitions the target's past into blues/reds. `current_hash` is the block
-    /// being colored — `None` for a virtual endpoint, whose `H` is the max over its tips.
+    /// The anchor and its packet are fixed by the caller (via [`Self::find_selected_anchor`]); this
+    /// partitions the target's past into blues/reds. `current_hash` is the block being colored —
+    /// `None` for a virtual endpoint, whose `H` is the max over its tips.
     ///
     /// In committed mode `nca` bounds the agreeing-parent set used for `historical_max_work`:
     /// only agreeing maximal parents contribute (a side-branch parent outside the agreeing set has
@@ -415,18 +391,14 @@ impl<
     pub fn diamond_coloring(
         &self,
         parents: &[Hash],
-        k: KType,
         anchor: Hash,
+        packet: Vec<Hash>,
         current_hash: Option<Hash>,
         nca: Option<Hash>,
     ) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
-        let q = (k + 1) as usize;
         let tips = self.maximal_parents(parents);
-
-        // The anchor is fixed; recompute its packet from the open diamond (inner queue only).
-        let packet = take_packet(self.root, anchor, &tips, q, &*self.headers_store, &self.relations_store, &self.reachability_service);
 
         // The target's past, in ascending topological order (preserves reds order). Bounded at
         // `self.root`: the pre-zone part cancels in the reds subtraction below.
@@ -582,8 +554,8 @@ impl<
 
                 self.sanity_check(current_hash, parents, &candidates, tips, &last_known_tips);
 
-                let anchor = self.find_selected_anchor(parents, self.k, Some(current_hash), nca, false);
-                let current_gd = self.diamond_coloring(parents, self.k, anchor, Some(current_hash), nca);
+                let (anchor, packet) = self.find_selected_anchor(parents, self.k, nca);
+                let current_gd = self.diamond_coloring(parents, anchor, packet, Some(current_hash), nca);
 
                 self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
             });
@@ -1295,7 +1267,7 @@ mod tests {
         (czm.find_last_known_tips(lkt_tips).0, czm.find_last_known_tips(zone_tips).0)
     }
 
-    /// The DFS anchor search must select an optimal anchor: its value `W(a) + packet_work + own`
+    /// The DFS anchor search must select an optimal anchor: its value `W(a) + packet_work`
     /// equals the maximum over every candidate in the past (brute force), and its packet matches
     /// the recompute for the chosen anchor. Free mode (`nca = None`) so every candidate agrees.
     #[test]
@@ -1364,7 +1336,6 @@ mod tests {
         let target = tips[0];
         let parents: Vec<Hash> = manager.relations_store.get_parents(target).unwrap().iter().copied().collect();
         let q = (K + 1) as usize;
-        let own = manager.block_work(target);
         // The target's past (bounded at the zone root), for the brute-force comparison.
         let from = [manager.root];
         let past: Vec<Hash> =
@@ -1373,7 +1344,7 @@ mod tests {
                 .collect();
 
         // Two-heap result (free mode: nca = None, so every candidate agrees).
-        let (anchor, packet) = manager.run_anchor_search(own, q, &parents, None, false);
+        let (anchor, packet) = manager.run_anchor_search(q, &parents, None);
 
         // Brute force: the best value over every candidate in the past.
         let mut best_value = BlueWorkType::default();
@@ -1389,13 +1360,13 @@ mod tests {
                 &manager.reachability_service,
             );
             let packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
-            best_value = best_value.max(wa + packet_work + own);
+            best_value = best_value.max(wa + packet_work);
         }
 
         // The two-heap anchor must achieve the brute-force best value, and its packet must match recompute.
         let anchor_wa = manager.get_data(anchor).unwrap().blue_work;
         let anchor_packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
-        assert_eq!(anchor_wa + anchor_packet_work + own, best_value, "two-heap anchor is not optimal");
+        assert_eq!(anchor_wa + anchor_packet_work, best_value, "two-heap anchor is not optimal");
 
         let expected_packet = take_packet(
             manager.root,
