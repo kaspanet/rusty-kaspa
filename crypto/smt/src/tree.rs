@@ -320,7 +320,10 @@ fn record_change(changes: &mut SmtNodeChanges, subtree_key: BranchKey, existing:
     }
 }
 
-fn expand_singleton(existing: Option<Node>, updates: SortedLeafUpdatesRef) -> (Option<Node>, SortedLeafUpdates) {
+/// Expand a stored `Collapsed` node into the update set so the subtree is
+/// recomputed as if its leaf had been touched. The stored node itself is left
+/// intact for change tracking.
+fn expand_singleton(existing: Option<Node>, updates: SortedLeafUpdatesRef) -> SortedLeafUpdates {
     match existing {
         Some(Node::Collapsed(cl)) => match updates.binary_search_by_key(&cl.lane_key) {
             Err(at) => {
@@ -328,11 +331,11 @@ fn expand_singleton(existing: Option<Node>, updates: SortedLeafUpdatesRef) -> (O
                 expanded.extend_from_slice(&updates.as_slice()[..at]);
                 expanded.push(LeafUpdate { key: cl.lane_key, leaf_hash: cl.leaf_hash });
                 expanded.extend_from_slice(&updates.as_slice()[at..]);
-                (None, SortedLeafUpdates::from_sorted_vec(expanded))
+                SortedLeafUpdates::from_sorted_vec(expanded)
             }
-            Ok(_) => (None, SortedLeafUpdates::from_sorted_vec(updates.as_slice().to_vec())),
+            Ok(_) => SortedLeafUpdates::from_sorted_vec(updates.as_slice().to_vec()),
         },
-        other => (other, SortedLeafUpdates::from_sorted_vec(updates.as_slice().to_vec())),
+        _ => SortedLeafUpdates::from_sorted_vec(updates.as_slice().to_vec()),
     }
 }
 
@@ -375,17 +378,30 @@ fn compute_subtree<H: SmtHasher, S: SmtStore>(
         return Ok(leaf_result(Some(u)));
     }
 
-    let (existing_for_write, updates) = expand_singleton(existing, updates);
+    let updates = expand_singleton(existing, updates);
 
-    // Leaf-parent level: resolve directly from updates, no child nodes.
-    // This early return guards `child_branch_key` and `read_sibling_result`
-    // below from being called at depth 255 (which would overflow depth+1).
+    // Leaf-parent level: resolve directly from updates and stored leaves,
+    // no child nodes. This early return guards `child_branch_key` and
+    // `read_sibling_result` below from being called at depth 255 (which
+    // would overflow depth+1).
     if depth == DEPTH - 1 {
         debug_assert!(updates.len() <= 2);
-        let left_result = leaf_result(updates.first_with_bit(depth, false));
-        let right_result = leaf_result(updates.first_with_bit(depth, true));
+        // A child slot absent from the update set is resolved from stored
+        // leaf data; the sibling slot key shares every bit above `depth`
+        // and differs only at `depth`, so it derives from any update key.
+        let mut sibling_bytes = updates.first().unwrap().key.as_bytes();
+        sibling_bytes[depth / 8] ^= 0x80 >> (depth % 8);
+        let sibling_key = Hash::from_bytes(sibling_bytes);
+        let left_result = match updates.first_with_bit(depth, false) {
+            Some(u) => leaf_result(Some(u)),
+            None => stored_leaf_result::<S>(store, &sibling_key)?,
+        };
+        let right_result = match updates.first_with_bit(depth, true) {
+            Some(u) => leaf_result(Some(u)),
+            None => stored_leaf_result::<S>(store, &sibling_key)?,
+        };
         let (result, new_node) = merged_node::<H>(&left_result, &right_result, DEPTH - 1);
-        record_change(changes, subtree_key, existing_for_write, new_node);
+        record_change(changes, subtree_key, existing, new_node);
         return Ok(result);
     }
 
@@ -435,10 +451,23 @@ fn compute_subtree<H: SmtHasher, S: SmtStore>(
         // (in which case `record_change`'s `existing == new_node` skip
         // would suppress the write, leaving the stale entry alive).
         changes.insert(child_key, None);
+        // The tombstone above must stay paired with a Collapsed record at
+        // this depth, so bypass the identical-value skip for the parent.
+        if existing == new_node {
+            changes.insert(subtree_key, new_node);
+        }
     }
 
-    record_change(changes, subtree_key, existing_for_write, new_node);
+    record_change(changes, subtree_key, existing, new_node);
     Ok(result)
+}
+
+/// Resolve a leaf slot at the leaf-parent level from stored leaf data.
+fn stored_leaf_result<S: SmtStore>(store: &S, key: &Hash) -> Result<NodeResult, S::Error> {
+    Ok(match store.get_leaf(key)? {
+        Some(leaf_hash) => NodeResult::Collapsed(CollapsedLeaf { lane_key: *key, leaf_hash }),
+        None => NodeResult::Empty,
+    })
 }
 
 /// Read an existing sibling node directly.
@@ -2191,6 +2220,192 @@ mod tests {
             let d_split = rng.gen_range(0..(DEPTH - 8));
             let d_resplit = d_split + 1 + rng.gen_range(0..7.min(DEPTH - 1 - d_split));
             run_promote_then_resplit(d_split, d_resplit);
+        }
+    }
+
+    // ========================================================================
+    // 15. Leaf-parent and tombstone edge cases
+    // ========================================================================
+
+    fn leaf(v: u8) -> Hash {
+        Hash::from_bytes([v; 32])
+    }
+
+    /// Keys differing only in bit 255 share a leaf-parent internal node.
+    fn key255(last: u8) -> Hash {
+        let mut b = [0x77u8; 32];
+        b[31] = last;
+        Hash::from_bytes(b)
+    }
+
+    /// Keys for the collapsed-node scenarios.
+    fn key2(first: u8, last: u8) -> Hash {
+        let mut b = [0u8; 32];
+        b[0] = first;
+        b[31] = last;
+        Hash::from_bytes(b)
+    }
+
+    /// Apply a batch of ops and persist both node changes and leaf state.
+    fn apply_ops(store: &mut BTreeSmtStore, root: &mut Hash, ops: &[(Hash, Hash)]) {
+        let (new_root, changes) = compute_root_update::<TestHasher, _>(store, *root, updates(ops.iter().copied())).unwrap();
+        for (bk, node) in &changes {
+            store.insert_node(*bk, *node);
+        }
+        for &(k, v) in ops {
+            store.insert_leaf(k, v);
+        }
+        *root = new_root;
+    }
+
+    /// Root of a freshly built tree holding exactly the given live entries.
+    fn fresh_root(entries: &[(Hash, Hash)]) -> Hash {
+        let store = BTreeSmtStore::new();
+        let (root, _) =
+            compute_root_update::<TestHasher, _>(&store, TestHasher::empty_root(), updates(entries.iter().copied())).unwrap();
+        root
+    }
+
+    #[test]
+    fn depth_255_delete_drops_surviving_sibling() {
+        let (a, b) = (key255(0x00), key255(0x01));
+        let (la, lb) = (leaf(0x11), leaf(0x22));
+
+        let mut store = BTreeSmtStore::new();
+        let mut root = TestHasher::empty_root();
+        apply_ops(&mut store, &mut root, &[(a, la), (b, lb)]);
+        apply_ops(&mut store, &mut root, &[(a, ZERO_HASH)]);
+
+        assert_eq!(root, fresh_root(&[(b, lb)]), "deleting one bit-255 pair member must keep the survivor");
+    }
+
+    #[test]
+    fn depth_255_update_drops_untouched_sibling() {
+        let (a, b) = (key255(0x00), key255(0x01));
+        let (la, lb, la2) = (leaf(0x11), leaf(0x22), leaf(0x33));
+
+        let mut store = BTreeSmtStore::new();
+        let mut root = TestHasher::empty_root();
+        apply_ops(&mut store, &mut root, &[(a, la), (b, lb)]);
+        apply_ops(&mut store, &mut root, &[(a, la2)]);
+
+        assert_eq!(root, fresh_root(&[(a, la2), (b, lb)]), "updating one bit-255 pair member must keep the sibling");
+    }
+
+    #[test]
+    fn depth_254_delete_keeps_surviving_sibling() {
+        // a and c diverge at bit 254, not bit 255.
+        let (a, c) = (key255(0x00), key255(0x02));
+        let (la, lc) = (leaf(0x11), leaf(0x44));
+
+        let mut store = BTreeSmtStore::new();
+        let mut root = TestHasher::empty_root();
+        apply_ops(&mut store, &mut root, &[(a, la), (c, lc)]);
+        apply_ops(&mut store, &mut root, &[(a, ZERO_HASH)]);
+
+        assert_eq!(root, fresh_root(&[(c, lc)]));
+    }
+
+    #[test]
+    fn emptying_batch_omits_collapsed_tombstone() {
+        let (x, y) = (key2(0x38, 0x8B), key2(0x25, 0x71)); // y is absent from the tree
+        let lx = leaf(0x11);
+
+        let mut store = BTreeSmtStore::new();
+        let mut root = TestHasher::empty_root();
+        apply_ops(&mut store, &mut root, &[(x, lx)]);
+
+        apply_ops(&mut store, &mut root, &[(x, ZERO_HASH), (y, ZERO_HASH)]);
+        assert_eq!(root, TestHasher::empty_root(), "emptying batch must return the empty root");
+
+        assert_eq!(store.get_node(&BranchKey::new(0, &x)).unwrap(), None, "emptied subtree must be tombstoned in the store");
+    }
+
+    #[test]
+    fn emptying_batch_zombie_resurrects_deleted_leaf() {
+        let (x, y, z) = (key2(0x38, 0x8B), key2(0x25, 0x71), key2(0x3B, 0x4A)); // y is absent from the tree
+        let (lx, lz) = (leaf(0x11), leaf(0x33));
+
+        let mut store = BTreeSmtStore::new();
+        let mut root = TestHasher::empty_root();
+        apply_ops(&mut store, &mut root, &[(x, lx)]);
+        apply_ops(&mut store, &mut root, &[(x, ZERO_HASH), (y, ZERO_HASH)]);
+        assert_eq!(root, TestHasher::empty_root());
+
+        apply_ops(&mut store, &mut root, &[(z, lz)]);
+        assert_eq!(root, fresh_root(&[(z, lz)]), "later batch under the same subtree must not resurrect the deleted leaf");
+    }
+
+    #[test]
+    fn lone_delete_tombstones_collapsed_node() {
+        let (x, z) = (key2(0x38, 0x8B), key2(0x3B, 0x4A));
+        let (lx, lz) = (leaf(0x11), leaf(0x33));
+
+        let mut store = BTreeSmtStore::new();
+        let mut root = TestHasher::empty_root();
+        apply_ops(&mut store, &mut root, &[(x, lx)]);
+        apply_ops(&mut store, &mut root, &[(x, ZERO_HASH)]);
+        assert_eq!(store.get_node(&BranchKey::new(0, &x)).unwrap(), None);
+
+        apply_ops(&mut store, &mut root, &[(z, lz)]);
+        assert_eq!(root, fresh_root(&[(z, lz)]));
+    }
+
+    /// Randomized equivalence: incremental batches mixing inserts, updates,
+    /// deletions, absent-key expirations, bit-255 pairs and full emptyings
+    /// must always match a from-scratch rebuild of the surviving key set.
+    /// Seeds are fixed for deterministic CI.
+    #[test]
+    fn randomized_batches_match_scratch_rebuild() {
+        for seed in [0xA11CE5, 0xB0B, 0x5EED, 0xC0FFEE, 0xD1CE, 0xF00D, 0x7EA, 0x1234] {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut store = BTreeSmtStore::new();
+            let mut root = TestHasher::empty_root();
+            let mut live: Vec<(Hash, Hash)> = Vec::new();
+
+            for batch in 0..60 {
+                let mut ops: Vec<(Hash, Hash)> = Vec::new();
+                for _ in 0..rng.gen_range(1..=6) {
+                    let pick = rng.gen_range(0..5);
+                    let op = match pick {
+                        // Insert a fresh random key.
+                        0 => (Hash::from_bytes(rng.r#gen()), leaf(rng.gen_range(1..=u8::MAX))),
+                        // Update or delete a live key.
+                        1 | 2 if !live.is_empty() => {
+                            let (k, _) = live[rng.gen_range(0..live.len())];
+                            if pick == 1 { (k, leaf(rng.gen_range(1..=u8::MAX))) } else { (k, ZERO_HASH) }
+                        }
+                        // Expire an absent key.
+                        3 => (Hash::from_bytes(rng.r#gen()), ZERO_HASH),
+                        // Insert the bit-255 partner of a live or fresh key.
+                        _ => {
+                            let base = if !live.is_empty() && rng.gen_bool(0.5) {
+                                live[rng.gen_range(0..live.len())].0
+                            } else {
+                                Hash::from_bytes(rng.r#gen())
+                            };
+                            let mut b = base.as_bytes();
+                            b[31] ^= 0x01;
+                            (Hash::from_bytes(b), leaf(rng.gen_range(1..=u8::MAX)))
+                        }
+                    };
+                    ops.push(op);
+                }
+                if rng.gen_bool(0.1) {
+                    for &(k, _) in &live {
+                        ops.push((k, ZERO_HASH));
+                    }
+                }
+
+                apply_ops(&mut store, &mut root, &ops);
+                for &(k, v) in &ops {
+                    live.retain(|&(lk, _)| lk != k);
+                    if v != ZERO_HASH {
+                        live.push((k, v));
+                    }
+                }
+                assert_eq!(root, fresh_root(&live), "seed {seed:#x}, batch {batch} diverged from the scratch rebuild");
+            }
         }
     }
 }

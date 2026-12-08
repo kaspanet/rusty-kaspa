@@ -237,12 +237,12 @@ pub trait SmtStore {
     /// Read a node (internal or collapsed) from the store.
     fn get_node(&self, key: &BranchKey) -> Result<Option<Node>, Self::Error>;
 
-    /// Read a leaf hash by its key. Used by `prove()` at the leaf-parent level
-    /// to get sibling leaf hashes that aren't stored as branch nodes.
-    /// Default returns `None` (suitable for consensus stores that don't need prove).
-    fn get_leaf(&self, _key: &Hash) -> Result<Option<Hash>, Self::Error> {
-        Ok(None)
-    }
+    /// Read a leaf hash by its key. Used at the leaf-parent level to resolve
+    /// sibling leaf hashes that aren't stored as branch nodes, both when
+    /// proving and when an update batch leaves one of a bit-255 key pair
+    /// untouched. Implementations must not stub this out: returning `None`
+    /// for a stored leaf silently drops it from the computed root.
+    fn get_leaf(&self, key: &Hash) -> Result<Option<Hash>, Self::Error>;
 }
 
 /// In-memory SMT store backed by `BTreeMap`s.
