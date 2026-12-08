@@ -94,46 +94,14 @@ fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilitySer
         "take_packet requires every tip to have the conflict genesis as a DAG ancestor"
     );
 
-    // Open diamond D(anchor, tips): the tips' past inside the conflict zone, minus the anchor.
-    // Emitted in descending blue work, ties by smallest hash (decreasing T, then increasing
-    // ID) — the same (BlueWorkType, Reverse<Hash>) max-heap as the outer anchor search.
-    let mut heap: BinaryHeap<(BlueWorkType, Reverse<Hash>)> = BinaryHeap::new();
-    let mut seen: BlockHashSet = BlockHashSet::new();
+    let from = [anchor];
+    let to = tips;
 
-    // Seed with the tips (the endpoint's maximal parents).
-    for &t in tips {
-        if seen.insert(t) {
-            let blue_work = headers_store.get_header(t).unwrap().blue_work;
-            heap.push((blue_work, Reverse(t)));
-        }
-    }
+    // The diamond is Future(anchor) ∩ Past(B). What we have available is tips, which are parents of B.
+    // The diamond is then Future(anchor) ∩ (Past(tips) u {tips})
+    let base = TopologyIterator::new(&from, to, headers_store, relations_store, reachability_service).reverse();
 
-    let mut packet = Vec::new();
-    while let Some((_, Reverse(curr))) = heap.pop() {
-        if packet.len() == q {
-            break;
-        }
-        seen.remove(&curr);
-        // Zone gate: keep only blocks in the conflict zone (the conflict genesis's future).
-        if !reachability_service.is_dag_ancestor_of(anchor, curr) {
-            continue;
-        }
-        // Drop the anchor: it is the lower boundary of the open diamond, not a member of it.
-        if curr == anchor {
-            continue;
-        }
-        packet.push(curr);
-        // Enqueue curr's parents that lie in the anchor's future, pruning branches outside it.
-        for &p in relations_store.get_parents(curr).unwrap().iter() {
-            if p == blockhash::ORIGIN {
-                continue;
-            }
-            if reachability_service.is_dag_ancestor_of(anchor, p) && seen.insert(p) {
-                let blue_work = headers_store.get_header(p).unwrap().blue_work;
-                heap.push((blue_work, Reverse(p)));
-            }
-        }
-    }
+    let packet: Vec<Hash> = base.filter(|x| *x != anchor).take(q).collect();
     assert!(packet.len() <= q, "take_packet must not exceed the requested packet size");
     packet
 }
@@ -1080,7 +1048,9 @@ mod tests {
         // parent B is no longer taken on faith — collecting the open diamond {B, Z}.
         let (anchor, packet) = manager.find_selected_anchor(&parents, 1, Some(nca));
         assert_eq!(anchor, a, "the search anchors C at the deeper ancestor A, not the single agreeing parent B");
-        assert_eq!(packet, vec![b, z], "the packet is C's open diamond to A: B and Z");
+        // Equal individual work, so the tie is broken by the reverse-topological (larger-hash-first)
+        // order: Z (5) precedes B (4).
+        assert_eq!(packet, vec![z, b], "the packet is C's open diamond to A: Z and B, ties broken larger-hash-first");
 
         // But anchoring at A — reachable through B — collects the open diamond {B, Z} and scores
         // strictly higher. value(a) = W(a) + packet_work(a), scored exactly as the search does.
