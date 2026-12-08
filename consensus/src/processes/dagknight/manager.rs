@@ -287,6 +287,15 @@ impl<
         let maximal: Vec<Hash> = all_maximal.iter().copied().filter(|&a| self.agrees(a, nca)).collect();
         assert!(!maximal.is_empty(), "maximal parents non-empty: the target's parents are always candidates");
 
+        // A single maximal parent needs no search: direct inheritance is optimal and the open
+        // diamond to the target is empty. Gate on `all_maximal` (the target's maximal parents),
+        // not the agreeing subset: a side-branch parent that does not agree still lies in the
+        // target's past and can contribute to a deeper anchor's packet, so the shortcut is only
+        // valid when the target truly has one maximal parent.
+        if all_maximal.len() == 1 {
+            return (all_maximal[0], vec![]);
+        }
+
         // Guaranteed packet-work bound: Δ = q · max H(p) over the target's *agreeing*
         // maximal parents. H(p) is the max individual work in p's inclusive past within the zone,
         // maintained per block, so this is a cheap lookup that bounds every packet block's work —
@@ -310,11 +319,6 @@ impl<
         let mut best_anchor = p;
         let mut best_packet = Vec::new();
         let mut best_value = self.get_data(p).unwrap().blue_work;
-
-        // One maximal parent needs no search: direct inheritance is optimal.
-        if maximal.len() == 1 {
-            return (best_anchor, best_packet);
-        }
 
         // Outer heap over candidate anchors, keyed by W_k(a), ties by smaller ID first.
         let mut heap: BinaryHeap<(BlueWorkType, Reverse<Hash>)> = BinaryHeap::new();
@@ -987,6 +991,115 @@ mod tests {
             free_anchor, hash_c,
             "In free search, X's anchor should be C (the diamond search finds C's open diamond to X scores higher than Y's)"
         );
+    }
+
+    /// Demonstrate how even when there is a single agreeing maximal parent, it's possible
+    /// to choose an ancestor of that single agreeing maximal parent that scores higher
+    /// than the agreeing parent itself.
+    ///
+    /// Topology (selected parents on the chain edges):
+    ///
+    /// ```text
+    ///        g            <- conflict genesis (root)
+    ///       / \
+    ///      a   y
+    ///     / \ /
+    ///    b   z            <- z's parents are [a, y], selected parent y
+    ///     \ /
+    ///      c              <- c's parents are [b, z], selected parent b
+    /// ```
+    ///
+    /// Chain: c -> b -> a -> g and z -> y -> g. C's NCA is therefore a, so only b agrees:
+    /// `maximal == [b]` (len 1, shortcut fires) while `all_maximal == [b, z]` (len 2).
+    #[test]
+    fn test_find_better_ancestor_when_one_agreeing_parent() {
+        let g: Hash = 1_u64.into(); // conflict genesis
+        let a: Hash = 2_u64.into();
+        let y: Hash = 3_u64.into();
+        let b: Hash = 4_u64.into();
+        let z: Hash = 5_u64.into();
+        let c: Hash = 6_u64.into();
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations_store = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations_store);
+            builder.init();
+            builder.add_block(DagBlock::new(g, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(a, vec![g]), g);
+            builder.add_block_with_selected_parent(DagBlock::new(y, vec![g]), g);
+            builder.add_block_with_selected_parent(DagBlock::new(b, vec![a]), a);
+            builder.add_block_with_selected_parent(DagBlock::new(z, vec![a, y]), y);
+            builder.add_block_with_selected_parent(DagBlock::new(c, vec![b, z]), b);
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        {
+            // Equal individual work for every block (same bits) so the comparison isolates the
+            // packet effect: A's open diamond {B, Z} adds two blocks of work that B's empty
+            // packet cannot match.
+            let set_header = |hash: Hash, parents: Vec<Hash>| {
+                let mut header = Header::from_precomputed_hash(hash, parents);
+                header.bits = 0x207fffff;
+                headers_store.insert(Arc::new(header));
+            };
+            set_header(g, vec![]);
+            set_header(a, vec![g]);
+            set_header(y, vec![g]);
+            set_header(b, vec![a]);
+            set_header(z, vec![a, y]);
+            set_header(c, vec![b, z]);
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations_store, reachability_service.clone(), g);
+
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+
+        // Committed manager rooted at the conflict genesis g, k = 1 (so q = k + 1 = 2).
+        let manager = ConflictZoneManager::new(
+            1,
+            g,
+            coloring_store,
+            headers_store.clone(),
+            relations_service.clone(),
+            reachability_service.clone(),
+        );
+        manager.init_root();
+        manager.fill_zone_data(&[c]);
+
+        // C's parents are B and Z; C's NCA is A, so only B agrees.
+        let parents: Vec<Hash> = manager.relations_store.get_parents(c).unwrap().iter().copied().collect();
+        assert_eq!(parents.len(), 2, "C must have two maximal parents");
+        let nca = manager.reachability_service.get_next_chain_ancestor(c, manager.root);
+        assert_eq!(nca, a, "C's NCA is A, the chain child of the conflict genesis on C's chain");
+
+        // C has two maximal parents, so the shortcut (gated on all_maximal.len() == 1) does not
+        // fire. The search runs and anchors C at the deeper ancestor A — the single agreeing
+        // parent B is no longer taken on faith — collecting the open diamond {B, Z}.
+        let (anchor, packet) = manager.find_selected_anchor(&parents, 1, Some(nca));
+        assert_eq!(anchor, a, "the search anchors C at the deeper ancestor A, not the single agreeing parent B");
+        assert_eq!(packet, vec![b, z], "the packet is C's open diamond to A: B and Z");
+
+        // But anchoring at A — reachable through B — collects the open diamond {B, Z} and scores
+        // strictly higher. value(a) = W(a) + packet_work(a), scored exactly as the search does.
+        let value_of = |anchor: Hash| -> BlueWorkType {
+            let packet = take_packet(
+                manager.root,
+                anchor,
+                &parents,
+                2,
+                &*manager.headers_store,
+                &manager.relations_store,
+                &manager.reachability_service,
+            );
+            let packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
+            manager.get_data(anchor).unwrap().blue_work + packet_work
+        };
+        let value_a = value_of(a);
+        let value_b = value_of(b);
+        assert!(value_a > value_b, "anchoring C at A (value {value_a}) must beat the shortcut's anchor B (value {value_b})");
     }
 
     /// (id, parents, blue_work, bits, blue_score, daa_score, selected_parent)
