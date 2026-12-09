@@ -4181,6 +4181,7 @@ dependencies = [
  "ark-relations 0.6.0",
  "ark-serialize 0.6.0",
  "ark-snark 0.6.0",
+ "blake2",
  "blake2b_simd",
  "blake3",
  "borsh",

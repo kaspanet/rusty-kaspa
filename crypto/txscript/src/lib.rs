@@ -7,6 +7,7 @@ mod data_stack;
 pub mod error;
 pub mod hex;
 pub mod opcodes;
+mod qm31;
 pub mod result;
 pub mod script_builder;
 pub mod script_class;
@@ -74,6 +75,8 @@ pub use engine_context::{EngineCtx, EngineCtxSync, EngineCtxUnsync};
 
 pub const MAX_SCRIPT_PUBLIC_KEY_VERSION: u16 = 0;
 pub const MAX_STACK_SIZE: usize = 244;
+pub const MAX_REPEAT_ITERATIONS: u32 = 1024;
+pub const MAX_REPEAT_DEPTH: usize = 4;
 pub const MAX_SCRIPTS_SIZE: usize = 1_000_000;
 pub const MAX_SCRIPT_ELEMENT_SIZE: usize = 1_000_000;
 pub const MAX_OPS_PER_SCRIPT: i32 = 1_000_000;
@@ -593,7 +596,11 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
     }
 
     pub fn execute_opcode(&mut self, opcode: DynOpcodeImplementation<T, Reused>) -> Result<(), TxScriptError> {
-        self.print_opcode_execution(&opcode);
+        self.execute_opcode_ref(opcode.as_ref())
+    }
+
+    fn execute_opcode_ref(&mut self, opcode: &dyn OpCodeImplementation<T, Reused>) -> Result<(), TxScriptError> {
+        self.print_opcode_execution(opcode);
 
         // Different from kaspad: Illegal and disabled opcode are checked on execute instead
         // Note that this includes OP_RESERVED which counts as a push operation.
@@ -616,7 +623,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         }
     }
 
-    fn print_opcode_execution(&mut self, opcode: &DynOpcodeImplementation<T, Reused>) {
+    fn print_opcode_execution(&mut self, opcode: &dyn OpCodeImplementation<T, Reused>) {
         let Some(buffer) = self.opcode_execution_log_buffer.as_mut() else {
             return;
         };
@@ -634,28 +641,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
     }
 
     fn execute_script(&mut self, script: &[u8], verify_only_push: bool) -> Result<(), TxScriptError> {
-        let script_result = parse_script(script).try_for_each(|opcode| {
-            let opcode = opcode?;
-            if opcode.is_disabled() {
-                return Err(TxScriptError::OpcodeDisabled(format!("{:?}", opcode)));
-            }
-
-            if opcode.always_illegal() {
-                return Err(TxScriptError::OpcodeReserved(format!("{:?}", opcode)));
-            }
-
-            if verify_only_push && !opcode.is_push_opcode() {
-                return Err(TxScriptError::SignatureScriptNotPushOnly);
-            }
-
-            self.execute_opcode(opcode)?;
-
-            let combined_size = self.astack.len() + self.dstack.len();
-            if combined_size > MAX_STACK_SIZE {
-                return Err(TxScriptError::StackSizeExceeded(combined_size, MAX_STACK_SIZE));
-            }
-            Ok(())
-        });
+        let script_result =
+            parse_script(script).collect::<Result<Vec<_>, _>>().and_then(|opcodes| self.run_opcodes(opcodes, verify_only_push));
 
         // Moving between scripts - we can't be inside an if
         if script_result.is_ok() && !self.cond_stack.is_empty() {
@@ -667,6 +654,100 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         self.num_ops = 0; // number of ops is per script.
 
         script_result
+    }
+
+    fn run_opcodes(&mut self, opcodes: Vec<DynOpcodeImplementation<T, Reused>>, verify_only_push: bool) -> Result<(), TxScriptError> {
+        struct Frame {
+            body_start: usize,
+            iterations: u32,
+            index: u32,
+            cond_depth: usize,
+            skipping: bool,
+        }
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut pc = 0;
+        while pc < opcodes.len() {
+            let opcode = &opcodes[pc];
+            if opcode.is_disabled() {
+                return Err(TxScriptError::OpcodeDisabled(format!("{:?}", opcode)));
+            }
+            if opcode.always_illegal() {
+                return Err(TxScriptError::OpcodeReserved(format!("{:?}", opcode)));
+            }
+            if verify_only_push && !opcode.is_push_opcode() {
+                return Err(TxScriptError::SignatureScriptNotPushOnly);
+            }
+
+            match opcode.value() {
+                codes::OpRepeat | codes::OpEndRepeat | codes::OpRepeatIndex => {
+                    self.num_ops += 1;
+                    if self.num_ops > MAX_OPS_PER_SCRIPT {
+                        return Err(TxScriptError::TooManyOperations(MAX_OPS_PER_SCRIPT));
+                    }
+                }
+                codes::OpElse | codes::OpEndIf if frames.last().is_some_and(|f| self.cond_stack.len() <= f.cond_depth) => {
+                    return Err(TxScriptError::ErrUnbalancedConditional);
+                }
+                _ => {}
+            }
+
+            match opcode.value() {
+                codes::OpRepeat => {
+                    if frames.len() >= MAX_REPEAT_DEPTH {
+                        return Err(TxScriptError::InvalidState(format!("loops nest deeper than {MAX_REPEAT_DEPTH}")));
+                    }
+                    let iterations = if self.is_executing() {
+                        let [n]: [i32; 1] = self.dstack.pop_items()?;
+                        u32::try_from(n).ok().filter(|n| *n <= MAX_REPEAT_ITERATIONS).ok_or_else(|| {
+                            TxScriptError::InvalidState(format!("repeat count {n} outside 0..={MAX_REPEAT_ITERATIONS}"))
+                        })?
+                    } else {
+                        0
+                    };
+                    let skipping = iterations == 0;
+                    if skipping {
+                        self.cond_stack.push(if self.is_executing() { OpCond::False } else { OpCond::Skip });
+                    }
+                    frames.push(Frame { body_start: pc + 1, iterations, index: 0, cond_depth: self.cond_stack.len(), skipping });
+                }
+                codes::OpEndRepeat => {
+                    let frame =
+                        frames.last_mut().ok_or_else(|| TxScriptError::InvalidState("OpEndRepeat without OpRepeat".to_string()))?;
+                    if self.cond_stack.len() != frame.cond_depth {
+                        return Err(TxScriptError::ErrUnbalancedConditional);
+                    }
+                    frame.index += 1;
+                    if !frame.skipping && frame.index < frame.iterations {
+                        pc = frame.body_start;
+                        continue;
+                    }
+                    if frame.skipping {
+                        self.cond_stack.pop();
+                    }
+                    frames.pop();
+                }
+                codes::OpRepeatIndex => {
+                    if self.is_executing() {
+                        let frame =
+                            frames.last().ok_or_else(|| TxScriptError::InvalidState("OpRepeatIndex outside a loop".to_string()))?;
+                        self.dstack.push_item(frame.index as i64)?;
+                        let pushed_bytes = self.pop_pushed_bytes();
+                        self.runtime_resource_meter.charge_newly_pushed_bytes(pushed_bytes)?;
+                    }
+                }
+                _ => self.execute_opcode_ref(opcode.as_ref())?,
+            }
+
+            let combined_size = self.astack.len() + self.dstack.len();
+            if combined_size > MAX_STACK_SIZE {
+                return Err(TxScriptError::StackSizeExceeded(combined_size, MAX_STACK_SIZE));
+            }
+            pc += 1;
+        }
+        if !frames.is_empty() {
+            return Err(TxScriptError::InvalidState("OpRepeat without OpEndRepeat".to_string()));
+        }
+        Ok(())
     }
 
     fn execute_inner(&mut self) -> Result<ScriptExecutionOutput, TxScriptError> {

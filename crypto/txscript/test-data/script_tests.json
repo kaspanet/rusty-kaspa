@@ -1280,6 +1280,174 @@
     "OpBlake3 errors on empty stack"
   ],
   [
+    "''",
+    "BLAKE2S 0x20 0x69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9 EQUAL",
+    "",
+    "OK",
+    "OpBlake2s hashes empty data"
+  ],
+  [
+    "'abc'",
+    "BLAKE2S 0x20 0x508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982 EQUAL",
+    "",
+    "OK",
+    "OpBlake2s matches the RFC 7693 test vector"
+  ],
+  [
+    "",
+    "BLAKE2S",
+    "",
+    "INVALID_STACK_OPERATION",
+    "OpBlake2s errors on empty stack"
+  ],
+  [
+    "",
+    "0 3 REPEAT REPEAT_INDEX ADD END_REPEAT 3 EQUAL",
+    "",
+    "OK",
+    "OpRepeat runs its body n times; OpRepeatIndex counts from 0"
+  ],
+  [
+    "",
+    "0 3 REPEAT 2 REPEAT 1ADD END_REPEAT END_REPEAT 6 EQUAL",
+    "",
+    "OK",
+    "Nested loops multiply"
+  ],
+  [
+    "",
+    "1 0 REPEAT DROP END_REPEAT",
+    "",
+    "OK",
+    "Zero iterations skip the body"
+  ],
+  [
+    "",
+    "0 IF 5 REPEAT 0 END_REPEAT ENDIF 1",
+    "",
+    "OK",
+    "A loop in an unexecuted branch is skipped"
+  ],
+  [
+    "",
+    "1 1 REPEAT IF 1 END_REPEAT ENDIF",
+    "",
+    "UNBALANCED_CONDITIONAL",
+    "A conditional may not span a loop boundary"
+  ],
+  [
+    "",
+    "1 IF 1 REPEAT ENDIF END_REPEAT",
+    "",
+    "UNBALANCED_CONDITIONAL",
+    "ENDIF may not close a branch opened outside the loop"
+  ],
+  [
+    "",
+    "1 1 REPEAT 1",
+    "",
+    "UNKNOWN_ERROR",
+    "OpRepeat needs a matching OpEndRepeat"
+  ],
+  [
+    "",
+    "0x02 0x0104 REPEAT END_REPEAT 1",
+    "",
+    "UNKNOWN_ERROR",
+    "Repeat count is capped at 1024"
+  ],
+  [
+    "",
+    "-1 REPEAT END_REPEAT 1",
+    "",
+    "UNKNOWN_ERROR",
+    "Negative repeat count"
+  ],
+  [
+    "",
+    "1 REPEAT 1 REPEAT 1 REPEAT 1 REPEAT 1 REPEAT END_REPEAT END_REPEAT END_REPEAT END_REPEAT END_REPEAT 1",
+    "",
+    "UNKNOWN_ERROR",
+    "Loops nest at most 4 deep"
+  ],
+  [
+    "",
+    "0x02 0x0004 REPEAT 0x02 0x0004 REPEAT NOP END_REPEAT END_REPEAT 1",
+    "",
+    "OP_COUNT",
+    "Every executed opcode counts towards the per-script operation limit"
+  ],
+  [
+    "0x10 0x00000000000000000100000000000000 0x10 0x00000000000000000100000000000000",
+    "QM31_MUL 0x10 0x02000000010000000000000000000000 EQUAL",
+    "",
+    "OK",
+    "OpQm31Mul: u^2 = 2 + i"
+  ],
+  [
+    "0x04 0xfeffff7f 0x04 0x02000000",
+    "QM31_ADD 0x04 0x01000000 EQUAL",
+    "",
+    "OK",
+    "OpQm31Add reduces mod 2^31 - 1 and keeps M31 width"
+  ],
+  [
+    "0x04 0x01000000 0x04 0x02000000",
+    "QM31_SUB 0x04 0xfeffff7f EQUAL",
+    "",
+    "OK",
+    "OpQm31Sub computes second-from-top minus top"
+  ],
+  [
+    "0x04 0x03000000 0x10 0x01000000020000000300000004000000",
+    "QM31_MUL 0x10 0x0300000006000000090000000c000000 EQUAL",
+    "",
+    "OK",
+    "OpQm31Mul widens an M31 scalar to QM31"
+  ],
+  [
+    "0x04 0xffffff7f 0x04 0x01000000",
+    "QM31_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "OpQm31Add rejects non-canonical limbs"
+  ],
+  [
+    "0x03 0x010000 0x04 0x01000000",
+    "QM31_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "OpQm31Add rejects operands that are not 4, 8 or 16 bytes"
+  ],
+  [
+    "0x04 0x02000000",
+    "QM31_INV 0x04 0x00000040 EQUAL",
+    "",
+    "OK",
+    "OpQm31Inv: 1/2 in M31 keeps M31 width"
+  ],
+  [
+    "0x10 0x00000000000000000100000000000000",
+    "QM31_INV 0x10 0x000000000000000066666666cccccc4c EQUAL",
+    "",
+    "OK",
+    "OpQm31Inv: 1/u = (2 - i)u / 5"
+  ],
+  [
+    "0x10 0x00000000000000000000000000000000",
+    "QM31_INV",
+    "",
+    "UNKNOWN_ERROR",
+    "OpQm31Inv rejects zero"
+  ],
+  [
+    "",
+    "QM31_INV",
+    "",
+    "INVALID_STACK_OPERATION",
+    "OpQm31Inv errors on empty stack"
+  ],
+  [
     "0x09 0x746573742064617461 0x20 0x4242424242424242424242424242424242424242424242424242424242424242",
     "BLAKE3_WITH_KEY 0x20 0x3f273d8cd6fbf7ccf9989dea311053c49a59914743acb835549ed6106f3c2554 EQUAL",
     "",
@@ -1522,13 +1690,13 @@
     "0",
     "IF 0xdf ELSE 1 ENDIF",
     "",
-    "OK"
+    "UNBALANCED_CONDITIONAL"
   ],
   [
     "0",
     "IF 0xe0 ELSE 1 ENDIF",
     "",
-    "OK"
+    "UNKNOWN_ERROR"
   ],
   [
     "0",
@@ -4464,49 +4632,49 @@
     "1",
     "IF 0xdb ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xdc ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xdd ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xde ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xdf ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xe0 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "UNKNOWN_ERROR"
   ],
   [
     "1",
     "IF 0xe1 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "UNKNOWN_ERROR"
   ],
   [
     "1",
     "IF 0xe2 ELSE 1 ENDIF",
     "",
-    "BAD_OPCODE"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",

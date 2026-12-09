@@ -23,6 +23,7 @@ ark-groth16.workspace = true
 ark-relations.workspace = true
 ark-serialize.workspace = true
 ark-snark.workspace = true
+blake2.workspace = true
 blake2b_simd.workspace = true
 blake3.workspace = true
 borsh.workspace = true

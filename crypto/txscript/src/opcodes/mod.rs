@@ -54,6 +54,7 @@ type OpCodeResult = Result<(), TxScriptError>;
 #[derive(Copy, Clone)]
 enum HashOpcodePricing {
     Blake2b,
+    Blake2s,
     Blake3,
     Sha256,
 }
@@ -62,6 +63,7 @@ impl HashOpcodePricing {
     const fn units_per_byte(self) -> u64 {
         match self {
             Self::Blake2b => 2,
+            Self::Blake2s => 2,
             Self::Blake3 => 1,
             Self::Sha256 => 1,
         }
@@ -1474,14 +1476,35 @@ opcode_list! {
 
     }
 
-    opcode OpUnknown219<0xdb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown220<0xdc, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown221<0xdd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown222<0xde, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown223<0xdf, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown224<0xe0, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown225<0xe1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown226<0xe2, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpBlake2s<0xdb, 1>(self, vm) {
+        let [data] = vm.dstack.pop_raw()?;
+        vm.consume_script_units(HashOpcodePricing::Blake2s.script_units_for_data(data.len()))?;
+        vm.dstack.push(<blake2::Blake2s256 as blake2::Digest>::digest(&data).as_slice().into())
+    }
+
+    opcode OpQm31Add<0xdc, 1>(self, vm) {
+        let [a, b] = vm.dstack.pop_raw()?;
+        vm.dstack.push(crate::qm31::qm31_add(&a, &b)?.into())
+    }
+
+    opcode OpQm31Sub<0xdd, 1>(self, vm) {
+        let [a, b] = vm.dstack.pop_raw()?;
+        vm.dstack.push(crate::qm31::qm31_sub(&a, &b)?.into())
+    }
+
+    opcode OpQm31Mul<0xde, 1>(self, vm) {
+        let [a, b] = vm.dstack.pop_raw()?;
+        vm.dstack.push(crate::qm31::qm31_mul(&a, &b)?.into())
+    }
+
+    opcode OpRepeat<0xdf, 1>(self, vm) Err(TxScriptError::InvalidState("OpRepeat outside the script engine".to_string()))
+    opcode OpEndRepeat<0xe0, 1>(self, vm) Err(TxScriptError::InvalidState("OpEndRepeat outside the script engine".to_string()))
+    opcode OpRepeatIndex<0xe1, 1>(self, vm) Err(TxScriptError::InvalidState("OpRepeatIndex outside the script engine".to_string()))
+    opcode OpQm31Inv<0xe2, 1>(self, vm) {
+        let [a] = vm.dstack.pop_raw()?;
+        vm.dstack.push(crate::qm31::qm31_inv(&a)?.into())
+    }
+
     opcode OpUnknown227<0xe3, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown228<0xe4, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown229<0xe5, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1647,14 +1670,6 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown219::empty().expect("Should accept empty"),
-            opcodes::OpUnknown220::empty().expect("Should accept empty"),
-            opcodes::OpUnknown221::empty().expect("Should accept empty"),
-            opcodes::OpUnknown222::empty().expect("Should accept empty"),
-            opcodes::OpUnknown223::empty().expect("Should accept empty"),
-            opcodes::OpUnknown224::empty().expect("Should accept empty"),
-            opcodes::OpUnknown225::empty().expect("Should accept empty"),
-            opcodes::OpUnknown226::empty().expect("Should accept empty"),
             opcodes::OpUnknown227::empty().expect("Should accept empty"),
             opcodes::OpUnknown228::empty().expect("Should accept empty"),
             opcodes::OpUnknown229::empty().expect("Should accept empty"),
