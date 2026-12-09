@@ -679,9 +679,9 @@ mod tests {
     use std::str::FromStr;
     use std::{cell::RefCell, fs::File};
 
-    use kaspa_consensus_core::HashMapCustomHasher;
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
+    use kaspa_consensus_core::{BlueWorkType, HashMapCustomHasher};
     use kaspa_math::Uint192;
     use parking_lot::lock_api::RwLock;
 
@@ -1260,13 +1260,16 @@ mod tests {
         let mut chain = Vec::with_capacity(len);
         let mut parent = parent;
         for _ in 0..len {
-            let hash: Hash = (*next_id).into();
+            let id_value = *next_id;
+            let hash: Hash = (id_value).into();
             *next_id += 1;
             builder.add_block_with_selected_parent(DagBlock::new(hash, vec![parent]), parent);
             let mut header = Header::from_precomputed_hash(hash, vec![parent]);
             header.bits = 0x207fffff;
-            header.daa_score = 1;
-            header.blue_work = 1.into();
+            header.daa_score = id_value;
+            // Blue work must respect topology. Important for tests. Requirement is that self.blue_work > parent.blue_work for all parents.
+            // Assumes id value is increasing towards descendant records and therefore automatically satisfies the above requirement.
+            header.blue_work = BlueWorkType::from_u64(id_value);
             headers_store.insert(Arc::new(header));
             chain.push(hash);
             parent = hash;
