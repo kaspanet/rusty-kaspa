@@ -1,5 +1,4 @@
 use std::{
-    cmp::Reverse,
     collections::{BinaryHeap, VecDeque},
     sync::{Arc, OnceLock},
 };
@@ -29,6 +28,7 @@ use crate::{
     processes::{
         dagknight::{topology_iterator::TopologyIterator, umc_voting::ColoringReader},
         difficulty::calc_work,
+        ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
     },
 };
@@ -242,12 +242,13 @@ impl<
     }
 
     /// Runs the diamond anchor search as a two-level heap: an outer `max_heap` over
-    /// candidate anchors keyed by inherited work `W_k(a)` (ties by smaller ID), and an inner
+    /// candidate anchors keyed by the weight `W_k(a)` — the anchor's stored inclusive
+    /// `ColoringData.blue_work`, ties by larger hash first (`SortableBlock`) — and an inner
     /// `SortableBlock` max-heap per anchor that emits the open-diamond packet in descending
-    /// topology order. Two work-based cutoffs prune the search: a global break on the outer
-    /// heap's peak, and a per-anchor expansion gate bounding `a`'s proper ancestors by
-    /// `W(a) − w(a)`. The local difficulty estimate `u = max(w(b), max w(p) over parents)`
-    /// bounds every packet, so no full-past scan is needed up front.
+    /// topology order. Two work-based cutoffs prune the search: a global break on the outer heap's
+    /// peak, and a per-anchor expansion gate bounding `a`'s proper ancestors by `W_k(a) − w(a)`.
+    /// The bound `u = max H(p)` over the target's agreeing maximal parents bounds every packet's
+    /// work, so no full-past scan is needed up front.
     fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>) {
         // Maximal parents, filtered by agreement in committed mode (free mode: all agree).
         // `all_maximal` is also passed to `take_packet` as the tips, so borrow rather than move.
@@ -278,49 +279,55 @@ impl<
             .unwrap_or_default();
         let delta = Self::delta(q, u);
 
-        // Seed the incumbent with the highest-W maximal parent (ties by ID).
+        // Seed the incumbent with the highest-weight maximal parent (ties by larger hash first).
+        // The candidate weight is W_k(a): the stored inclusive `blue_work` (own work
+        // included), read directly. The search maximizes W_k(a) + packet work — the candidate
+        // work at the target minus the constant w(b).
         let p = maximal
             .iter()
             .copied()
-            .max_by(|x, y| self.get_data(*y).unwrap().blue_work.cmp(&self.get_data(*x).unwrap().blue_work).then(y.cmp(x)))
+            .max_by_key(|x| SortableBlock { blue_work: self.get_data(*x).unwrap().blue_work, hash: *x })
             .unwrap();
         let mut best_anchor = p;
         let mut best_packet = Vec::new();
-        let mut best_value = self.get_data(p).unwrap().blue_work;
+        let mut best_value = self.get_blue_work(p).unwrap();
 
-        // Outer heap over candidate anchors, keyed by W_k(a), ties by smaller ID first.
-        let mut heap: BinaryHeap<(BlueWorkType, Reverse<Hash>)> = BinaryHeap::new();
+        // Outer heap over candidate anchors, keyed by W_k(a), ties by larger hash first.
+        let mut heap: BinaryHeap<SortableBlock> = BinaryHeap::new();
         let mut seen: BlockHashSet = BlockHashSet::new();
         for &a in &maximal {
             if seen.insert(a) {
-                heap.push((self.get_data(a).unwrap().blue_work, Reverse(a)));
+                heap.push(SortableBlock { blue_work: self.get_blue_work(a).unwrap(), hash: a });
             }
         }
 
-        while let Some(&(peak_work, _)) = heap.peek() {
+        while let Some(&SortableBlock { blue_work: peak_work, .. }) = heap.peek() {
             // Global cutoff: even the best remaining candidate cannot beat the incumbent.
             if peak_work + delta <= best_value {
                 break;
             }
-            let (_, Reverse(a)) = heap.pop().unwrap();
-            // Evaluate anchor a: form the packet from its open diamond, score W(a) + packet_work.
+            let SortableBlock { hash: a, .. } = heap.pop().unwrap();
+            // Evaluate anchor a: form the packet from its open diamond, score W_k(a) + packet_work.
+            let candidate_blue_work = self.get_blue_work(a).unwrap();
             let packet =
                 take_packet(self.root, a, &all_maximal, q, &*self.headers_store, &self.relations_store, &self.reachability_service);
             let packet_work: BlueWorkType = packet.iter().copied().map(|x| self.block_work(x)).sum();
-            let value = self.get_data(a).unwrap().blue_work + packet_work;
+            let value = candidate_blue_work + packet_work;
             if value > best_value {
                 best_anchor = a;
                 best_packet = packet;
                 best_value = value;
             }
 
-            if self.get_data(a).unwrap().blue_work + delta <= best_value {
+            // Expansion gate (`W_k(a) − w(a) + Δ > best`): bound a's proper ancestors by
+            // a's strict past — the inclusive `blue_work` minus the anchor's own work.
+            if candidate_blue_work - self.block_work(a) + delta <= best_value {
                 continue;
             }
             // Enqueue a's parents (filtered by agreement in committed mode).
             for &p in self.relations_store.get_parents(a).unwrap().iter() {
                 if self.agrees(p, nca) && seen.insert(p) {
-                    heap.push((self.get_data(p).unwrap().blue_work, Reverse(p)));
+                    heap.push(SortableBlock { hash: p, blue_work: self.get_blue_work(p).unwrap() });
                 }
             }
         }
@@ -390,8 +397,19 @@ impl<
         let reds: Vec<Hash> = mergeset.iter().rev().copied().filter(|x| x != &anchor && !blues.contains(x)).collect();
 
         let anchor_cd = self.get_data(anchor).unwrap();
-        let blue_score = anchor_cd.blue_score + blues.len() as u64;
-        let blue_work = anchor_cd.blue_work + blues.iter().copied().map(|x| self.block_work(x)).sum::<BlueWorkType>();
+        // Inclusive record semantics (reference `score`): the record covers the whole blue set.
+        // The anchor's record is already inclusive, so add the packet's work and the endpoint's
+        // own contribution — a real block adds itself (+1 score, +w(x) work); a virtual endpoint
+        // contributes nothing beyond the anchor's set and the packet.
+        let packet_work: BlueWorkType = packet.iter().copied().map(|x| self.block_work(x)).sum();
+        let (own_score, own_work) = match current_hash {
+            // For regular merging blocks
+            Some(x) => (1_u64, self.block_work(x)),
+            // For virtual
+            None => (0_u64, BlueWorkType::ZERO),
+        };
+        let blue_score = anchor_cd.blue_score + packet.len() as u64 + own_score;
+        let blue_work = anchor_cd.blue_work + packet_work + own_work;
 
         // H(x) = max(w(x), max H(p) over parents). A virtual endpoint has no own work,
         // so its H is the max over its tips. In committed mode only agreeing maximal parents
@@ -425,8 +443,8 @@ impl<
             self.insert(
                 self.root,
                 Arc::new(ColoringData::new(
-                    0,
-                    BlueWorkType::ZERO,
+                    1,       // blue_score: |{root}| = 1 (the reference root record)
+                    cg_work, // blue_work: W(root) = w(root), inclusive record semantics
                     blockhash::ORIGIN,
                     BlockHashes::new(vec![self.root]),
                     BlockHashes::new(Vec::new()),
@@ -1426,7 +1444,8 @@ mod tests {
         // Two-heap result (free mode: nca = None, so every candidate agrees).
         let (anchor, packet) = manager.run_anchor_search(q, &parents, None);
 
-        // Brute force: the best value over every candidate in the past.
+        // Brute force: the best value over every candidate in the past, on the scale
+        // W_k(a) + packet work, where W_k(a) is the anchor's stored inclusive blue_work.
         let mut best_value = BlueWorkType::default();
         for &a in &past {
             let wa = manager.get_data(a).unwrap().blue_work;
@@ -1742,5 +1761,256 @@ mod tests {
         let tips: Vec<Hash> = vec![b4, b6];
         let packet = take_packet(genesis, b2, &tips, 1, &*headers_store, &relations_service, &reachability_service);
         assert_eq!(packet, vec![b6]);
+    }
+
+    /// Reproduction of the "Why cardinality saturation fails with work" counterexample
+    /// (reference fixture `weighted_saturation` in code/diamond_search.py):
+    ///
+    /// ~~~text
+    /// r(1) → h(3) → u(7), v(7)
+    /// r(1) → s(4) → x(10)
+    /// r(1) → t(4) → y(10)
+    /// u,v,x,y → b(1)
+    /// ~~~
+    ///
+    /// k = 1 (q = 2). The packet queue is ordered by accumulated strict-past chain work
+    /// (`header.blue_work`): T(x)=T(y)=5 and T(u)=T(v)=4, so x, y precede u, v. The first
+    /// saturated anchor is h (packet {u,v}, candidate work 19);
+    /// cardinality saturation must not stop the search — the root wins later with packet
+    /// {x,y} and candidate work 22. The guaranteed bound holds with u_b = 10 and Δ = 20.
+    ///
+    /// Convention: the engine's `ColoringData.blue_work(x)` is the inclusive `W_k(x)` — the
+    /// total individual work of x's blue set, endpoint included — matching the reference record's
+    /// `score` directly. A search candidate value equals the candidate work at b minus `w(b)` (a
+    /// constant offset the search omits); candidates are ranked by the stored `W_k(a)`.
+    ///
+    /// Packet order within T ties: the reference emits the smaller block ID first (`(x, y)`),
+    /// while `SortableBlock` emits the larger hash first (`[y, x]`) — the recorded deviation.
+    /// The selected set and its work are identical.
+    #[test]
+    fn test_weighted_saturation_counterexample() {
+        // Compact-bits encodings realizing the exact individual work values.
+        // calc_work(bits) = floor(2^256 / (target + 1)); for exponent 32, target =
+        // mantissa * 2^232, so work = floor(2^24 / mantissa). Work 1 needs target >= 2^255,
+        // unreachable at exponent 32; exponent 33 with mantissa 40000 gives target =
+        // 40000 * 2^240.
+        const BITS_W1: u32 = (33 << 24) | 40000;
+        const BITS_W3: u32 = (32 << 24) | 5000000;
+        const BITS_W4: u32 = (32 << 24) | 4000000;
+        const BITS_W7: u32 = (32 << 24) | 2300000;
+        const BITS_W10: u32 = (32 << 24) | 1600000;
+        assert_eq!(calc_work(BITS_W1), BlueWorkType::from_u64(1));
+        assert_eq!(calc_work(BITS_W3), BlueWorkType::from_u64(3));
+        assert_eq!(calc_work(BITS_W4), BlueWorkType::from_u64(4));
+        assert_eq!(calc_work(BITS_W7), BlueWorkType::from_u64(7));
+        assert_eq!(calc_work(BITS_W10), BlueWorkType::from_u64(10));
+
+        const K: KType = 1;
+        let h_of = |id: u64| Hash::from_u64_word(id);
+        let (r, h, u, v, s, x, t, y, b) = (h_of(1), h_of(2), h_of(3), h_of(4), h_of(5), h_of(6), h_of(7), h_of(8), h_of(9));
+
+        // (hash, parents, bits, header blue_work = accumulated strict-past work T).
+        // T(r) = 0 (empty strict past); T(h)=T(s)=T(t)=1; T(u)=T(v)=4; T(x)=T(y)=5; T(b)=46.
+        let blocks: [(Hash, Vec<Hash>, u32, u64); 9] = [
+            (r, vec![], BITS_W1, 0),
+            (h, vec![r], BITS_W3, 1),
+            (u, vec![h], BITS_W7, 4),
+            (v, vec![h], BITS_W7, 4),
+            (s, vec![r], BITS_W4, 1),
+            (x, vec![s], BITS_W10, 5),
+            (t, vec![r], BITS_W4, 1),
+            (y, vec![t], BITS_W10, 5),
+            (b, vec![u, v, x, y], BITS_W1, 46),
+        ];
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(r));
+            builder.add_block(DagBlock::new(h, vec![r]));
+            builder.add_block(DagBlock::new(u, vec![h]));
+            builder.add_block(DagBlock::new(v, vec![h]));
+            builder.add_block(DagBlock::new(s, vec![r]));
+            builder.add_block(DagBlock::new(x, vec![s]));
+            builder.add_block(DagBlock::new(t, vec![r]));
+            builder.add_block(DagBlock::new(y, vec![t]));
+            builder.add_block(DagBlock::new(b, vec![u, v, x, y]));
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        for (hash, parents, bits, topological_key) in blocks {
+            let mut header = Header::from_precomputed_hash(hash, parents);
+            header.bits = bits;
+            header.blue_work = BlueWorkType::from_u64(topological_key);
+            headers_store.insert(Arc::new(header));
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let manager = ConflictZoneManager::with_free_search(
+            K,
+            r,
+            coloring_store,
+            headers_store,
+            relations_service,
+            reachability_service.clone(),
+            true,
+        );
+
+        manager.fill_zone_data(&[b]);
+
+        // Coloring records. (block, anchor, engine blue_work, blue_score). The blue_work column
+        // is the inclusive W and matches the reference fixture's `score` column exactly
+        // (1, 4, 11, 11, 5, 15, 5, 15, 22 — `python3 diamond_search.py --fixture
+        // weighted_saturation`); blue_score is the blue-set cardinality, endpoint included.
+        let records: [(Hash, Hash, u64, u64); 9] = [
+            (r, ORIGIN, 1, 1),
+            (h, r, 4, 2),
+            (u, h, 11, 3),
+            (v, h, 11, 3),
+            (s, r, 5, 2),
+            (x, s, 15, 3),
+            (t, r, 5, 2),
+            (y, t, 15, 3),
+            (b, r, 22, 4),
+        ];
+        for &(hash, anchor, bw, bs) in &records {
+            let cd = manager.get_data(hash).unwrap();
+            assert_eq!(cd.selected_anchor, anchor, "selected anchor of {hash:?}");
+            assert_eq!(cd.blue_work, BlueWorkType::from_u64(bw), "inclusive W_k of {hash:?} (= engine blue_work)");
+            assert_eq!(cd.blue_score, bs, "blue-set cardinality of {hash:?}");
+        }
+
+        // H(x): max individual work in the inclusive past. The bound inputs at b:
+        // u_b = max H(parents) = 10, hence Δ = q * u_b = 20.
+        let h_max: [(Hash, u64); 9] = [(r, 1), (h, 3), (u, 7), (v, 7), (s, 4), (x, 10), (t, 4), (y, 10), (b, 10)];
+        for &(hash, hm) in &h_max {
+            assert_eq!(manager.get_data(hash).unwrap().historical_max_work, BlueWorkType::from_u64(hm), "H of {hash:?}");
+        }
+
+        // The expected table, row by row. (anchor, expected packet — ties by larger hash first,
+        // engine candidate value = W_k(a) + packet work, candidate work at b = engine
+        // value + w(b)).
+        let tips: Vec<Hash> = vec![u, v, x, y];
+        let wb = BlueWorkType::from_u64(1);
+        let table: [(Hash, Vec<Hash>, u64, u64); 8] = [
+            (x, vec![], 15, 16),
+            (y, vec![], 15, 16),
+            (u, vec![], 11, 12),
+            (v, vec![], 11, 12),
+            (s, vec![x], 15, 16),
+            (t, vec![y], 15, 16),
+            (h, vec![v, u], 18, 19), // first saturated anchor: q = 2 members
+            (r, vec![y, x], 21, 22), // the later root wins
+        ];
+        for &(anchor, ref expected_packet, engine_value, candidate_at_b) in &table {
+            let packet =
+                take_packet(r, anchor, &tips, 2, &*manager.headers_store, &manager.relations_store, &manager.reachability_service);
+            assert_eq!(packet.as_slice(), expected_packet.as_slice(), "packet of anchor {anchor:?}");
+            let packet_work: BlueWorkType = packet.iter().copied().map(|p| manager.block_work(p)).sum();
+            let value = manager.get_data(anchor).unwrap().blue_work + packet_work;
+            assert_eq!(value, BlueWorkType::from_u64(engine_value), "engine candidate value at {anchor:?}");
+            assert_eq!(value + wb, BlueWorkType::from_u64(candidate_at_b), "candidate work at b for anchor {anchor:?}");
+            // Every packet obeys the guaranteed bound Δ = 20.
+            assert!(packet_work <= BlueWorkType::from_u64(20), "packet work bound violated at {anchor:?}");
+        }
+
+        // The search itself (free mode, k = 1): the first saturated anchor h (candidate 19)
+        // must not stop it — the root wins with packet {x, y} and candidate work 22.
+        let (anchor, packet) = manager.find_selected_anchor(&tips, K, None);
+        assert_eq!(anchor, r, "the later root must win with work 22, not the saturated anchor h");
+        assert_eq!(packet, vec![y, x], "packet {{x, y}}; T ties by larger hash first");
+
+        // The packet flows into the coloring: blues = anchor + packet reversed (ascending).
+        let cd_b = manager.get_data(b).unwrap();
+        assert_eq!(cd_b.blues.iter().copied().collect::<Vec<Hash>>(), vec![r, x, y], "b's blues");
+    }
+
+    /// The anchor search must rank candidates by `W_k(a)` — the anchor's inclusive
+    /// `ColoringData.blue_work`, i.e. inherited work PLUS the anchor's own individual work
+    /// (maximize `W_k(a) + packet work`). Ranking by inherited work alone hides a heavy anchor's
+    /// own work and picks a strictly lighter anchor.
+    ///
+    /// ~~~text
+    /// r(1) → h(8)        r(1) → s(4)        h, s → b(11)
+    /// ~~~
+    ///
+    /// k = 0 (q = 1). The optimal anchor for b is h: `W_k(h) = 9` with an empty open
+    /// diamond, recorded W(b) = blue_work(b) = 9 + 11 = 20. Ranking by inherited work alone
+    /// instead prefers r — packet {s} gives 0 + 4 = 4 > h's inherited 1 — recording
+    /// W(b) = 1 + 4 + 11 = 16.
+    #[test]
+    fn test_anchor_search_ranks_by_inclusive_work() {
+        // calc_work(bits): exponent 32 → work = floor(2^24 / mantissa); exponent 33 for work 1.
+        // Mantissas avoid exact divisions: the `+1` in floor(2^256/(target+1)) drops exact
+        // multiples (e.g. 2^21 would yield 7, not 8).
+        const BITS_W1: u32 = (33 << 24) | 40000;
+        const BITS_W8: u32 = (32 << 24) | 2097151;
+        const BITS_W4: u32 = (32 << 24) | 4194303;
+        const BITS_W11: u32 = (32 << 24) | 1525201;
+        assert_eq!(calc_work(BITS_W1), BlueWorkType::from_u64(1));
+        assert_eq!(calc_work(BITS_W8), BlueWorkType::from_u64(8));
+        assert_eq!(calc_work(BITS_W4), BlueWorkType::from_u64(4));
+        assert_eq!(calc_work(BITS_W11), BlueWorkType::from_u64(11));
+
+        const K: KType = 0;
+        let h_of = |id: u64| Hash::from_u64_word(id);
+        let (r, h, s, b) = (h_of(0), h_of(1), h_of(2), h_of(3));
+
+        // (hash, parents, bits, header blue_work = accumulated strict-past work T).
+        // T(b) is irrelevant (the target is never a packet member).
+        let blocks: [(Hash, Vec<Hash>, u32, u64); 4] =
+            [(r, vec![], BITS_W1, 0), (h, vec![r], BITS_W8, 1), (s, vec![r], BITS_W4, 1), (b, vec![h, s], BITS_W11, 13)];
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(r));
+            builder.add_block(DagBlock::new(h, vec![r]));
+            builder.add_block(DagBlock::new(s, vec![r]));
+            builder.add_block(DagBlock::new(b, vec![h, s]));
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        for (hash, parents, bits, topological_key) in blocks {
+            let mut header = Header::from_precomputed_hash(hash, parents);
+            header.bits = bits;
+            header.blue_work = BlueWorkType::from_u64(topological_key);
+            headers_store.insert(Arc::new(header));
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let manager = ConflictZoneManager::with_free_search(
+            K,
+            r,
+            coloring_store,
+            headers_store,
+            relations_service,
+            reachability_service.clone(),
+            true,
+        );
+
+        manager.fill_zone_data(&[b]);
+
+        // The record must carry b's full inclusive work: W(b) = W_k(h) + w(b) = 9 + 11 = 20.
+        let cd = manager.get_data(b).unwrap();
+        assert_eq!(cd.selected_anchor, h, "anchor h (W_k = 9) must beat r (W_k = 1) despite r's packet {s}");
+        assert_eq!(cd.blue_work, BlueWorkType::from_u64(20), "blue_work(b) must be the inclusive W(b) = 20, not 16 via r");
+        assert_eq!(cd.blue_score, 3, "blue set {{r, h, b}} has cardinality 3");
+        assert_eq!(cd.blues.iter().copied().collect::<Vec<Hash>>(), vec![h], "b's blues = [h] (empty packet)");
+
+        // Direct search check (free mode, k = 0).
+        let (anchor, packet) = manager.find_selected_anchor(&[h, s], K, None);
+        assert_eq!(anchor, h, "the heavy chain must win");
+        assert!(packet.is_empty(), "h's open diamond to b is empty");
     }
 }

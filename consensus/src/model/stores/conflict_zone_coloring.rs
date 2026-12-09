@@ -17,7 +17,13 @@ use serde::{Deserialize, Serialize};
 /// The per-block POV coloring
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct ColoringData {
+    /// The size of this block's blue set `|Blues_k(x)|`, including x itself; the conflict
+    /// genesis records 1.
     pub blue_score: u64,
+    /// The inclusive color work `W_k(x)`: the total individual work of x's blue set
+    /// `Blues_k(x)`, including `w(x)`; the conflict genesis records `w(root)`. Matches the
+    /// reference record's `score` — deliberately NOT the strict-past convention of
+    /// `GhostdagData.blue_work`.
     pub blue_work: BlueWorkType,
     pub selected_anchor: Hash,
     /// All blue blocks: the core (anchor + diamond packet).
