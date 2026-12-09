@@ -494,6 +494,12 @@ impl Router {
 
     /// Enqueues a locally-originated message to be sent to the network peer
     pub async fn enqueue(&self, msg: KaspadMessage) -> Result<(), ProtocolError> {
+        self.enqueue_with_timeout(msg, QUEUE_RETRY_TIMEOUT).await
+    }
+
+    /// Enqueues a locally-originated message, waiting at most `timeout` for queue capacity.
+    /// A zero timeout makes a single attempt without waiting.
+    async fn enqueue_with_timeout(&self, msg: KaspadMessage, timeout: Duration) -> Result<(), ProtocolError> {
         assert!(msg.payload.is_some(), "Kaspad P2P message should always have a value");
         let msg_type: KaspadMessagePayloadType = msg.payload.as_ref().unwrap().into();
         let policy = IncomingRouteOverflowPolicy::from(msg_type);
@@ -512,7 +518,7 @@ impl Router {
             msg,
             bytes,
             policy,
-            QUEUE_RETRY_TIMEOUT,
+            timeout,
             QUEUE_RETRY_INTERVAL,
         )
         .await
@@ -527,8 +533,10 @@ impl Router {
     pub async fn try_sending_reject_message(&self, err: &ProtocolError) {
         if err.can_send_outgoing_message() {
             // Send an explicit reject message for easier tracing of logical bugs causing protocol errors.
-            // No need to handle errors since we are closing anyway
-            let _ = self.enqueue(make_message!(KaspadMessagePayload::Reject, RejectMessage { reason: err.to_reject_message() })).await;
+            // No need to handle errors since we are closing anyway. Make a single attempt without waiting:
+            // if the peer is not draining its queue, closing must not be delayed until the queue timeout.
+            let reject = make_message!(KaspadMessagePayload::Reject, RejectMessage { reason: err.to_reject_message() });
+            let _ = self.enqueue_with_timeout(reject, Duration::ZERO).await;
         }
     }
 
@@ -632,6 +640,25 @@ mod message_budget_tests {
         receiver.recv().await.unwrap().into_message();
         assert_eq!(router.outgoing_budget.available_permits(), size * 2 - 1);
         router.enqueue(message).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reject_message_does_not_wait_for_full_queue() {
+        let message = transaction(64);
+        let size = crate::message_size::message_storage_bytes(&message);
+        let (router, mut receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, size, 4);
+        router.enqueue(message).await.unwrap();
+        assert_eq!(router.outgoing_budget.available_permits(), 0);
+
+        // The outgoing byte budget is exhausted, so the reject cannot be queued. It must be dropped
+        // immediately rather than retried until QUEUE_RETRY_TIMEOUT.
+        // Bound the call well below QUEUE_RETRY_INTERVAL: a single retry would already exceed it.
+        tokio::time::timeout(QUEUE_RETRY_INTERVAL / 2, router.try_sending_reject_message(&ProtocolError::Other("test")))
+            .await
+            .expect("reject must not wait for queue capacity");
+
+        receiver.recv().await.unwrap().into_message();
+        assert!(receiver.try_recv().is_err());
     }
 
     #[tokio::test]

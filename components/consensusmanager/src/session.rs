@@ -517,12 +517,6 @@ impl ConsensusSessionOwned {
     pub async fn async_get_n_last_pruning_points(&self, n: usize) -> Vec<Hash> {
         self.clone().spawn_blocking(move |c| c.get_n_last_pruning_points(n)).await
     }
-    pub async fn async_clear_pruning_smt_stores(&self) {
-        self.clone().spawn_blocking(move |c| c.clear_pruning_smt_stores()).await
-    }
-    pub async fn async_set_pruning_smt_stable(&self) {
-        self.clone().spawn_blocking(move |c| c.set_pruning_smt_stable_flag(true)).await
-    }
     /// Synchronous passthrough to [`ConsensusApi::import_pruning_point_smt`]. Intended to
     /// be driven from `tokio::task::spawn_blocking` so the caller can interleave it with
     /// async work that feeds `rx` — see `protocol/flows/src/ibd/flow.rs::sync_new_smt_state`.
