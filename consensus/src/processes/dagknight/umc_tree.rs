@@ -55,10 +55,8 @@ pub(crate) mod test_support {
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
 
-    use crate::model::stores::conflict_zone_coloring::DbConflictZoneColoringStore;
-
     use super::{Capacities, OpenTree, TreeBuilder, UmcTreeStore, UmcTreeStores};
-    use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+    use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, DbConflictZoneColoringStore};
     use crate::processes::dagknight::umc_voting::SignedWork;
 
     /// The zone and the block an anchor key names, as `u64` words.

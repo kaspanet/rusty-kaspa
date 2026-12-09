@@ -40,7 +40,7 @@ pub struct DbUmcTreeStore<T, S> {
     pub(crate) version_prefix: u8,
     /// Key prefix byte of the published-record index namespace.
     pub(crate) index_prefix: u8,
-    /// Anchor map this store reads registrations from and reserves transient
+    /// Anchor map this store reads registrations from and allocates speculative
     /// vote ids against. Two live images over these namespaces must never
     /// both reserve.
     pub(crate) anchors: VersionMap<ConflictZoneColoringKey>,
@@ -236,11 +236,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64> {
         self.anchors.allocate()
-    }
-
-    #[cfg(test)]
-    fn reserve_transient_id(&self) -> StoreResult<u64> {
-        self.anchors.reserve()
     }
 
     fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {

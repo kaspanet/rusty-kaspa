@@ -116,8 +116,8 @@ impl<K: Ord + Copy + HasVersion + AsRef<[u8]>, V> BoundedCache<K, V> {
 /// space per store instance, independent of the DB level's namespaces.
 pub struct MemoryUmcTreeStore<T, S> {
     /// Version-id allocator image; ids are handed out monotonically and never
-    /// reused: registrations, allocations and transient reservations all draw
-    /// from it. Only the test-only reservation path reads it directly.
+    /// reused: registrations and allocations draw from it. Only the test-only
+    /// registration and allocation paths read it directly.
     #[cfg_attr(not(test), allow(dead_code))]
     next_version_id: Cell<u64>,
     /// Published node records keyed exactly as the DB level keys them.
@@ -198,13 +198,6 @@ impl<T: Clone, S: Score> UmcTreeStore<T, S> for MemoryUmcTreeStore<T, S> {
 
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64> {
-        let version = self.next_version_id.get();
-        self.next_version_id.set(version + 1);
-        Ok(version)
-    }
-
-    #[cfg(test)]
-    fn reserve_transient_id(&self) -> StoreResult<u64> {
         let version = self.next_version_id.get();
         self.next_version_id.set(version + 1);
         Ok(version)
@@ -423,22 +416,5 @@ mod tests {
         assert!(payload.downcast_ref::<String>().is_some_and(|message| message.contains("names k 1")), "{payload:?}");
         assert_eq!(store.resolve_anchor(&key).unwrap(), Some(id), "the registration stands");
         assert_eq!(store.latest_version(0).unwrap(), None, "the state was not published");
-    }
-
-    /// A transient reservation consumes an id off the memory store's counter:
-    /// two reservations are distinct, and a following allocation is distinct
-    /// from both and strictly greater. Kills a reserve that hands the same id
-    /// out every time or leaves the counter unmoved.
-    #[test]
-    fn transient_reserve_consumes_ids_from_the_counter() {
-        let store = MemoryUmcTreeStore::<u64, i64>::new();
-        let first = store.reserve_transient_id().unwrap();
-        let second = store.reserve_transient_id().unwrap();
-        assert_ne!(first, second, "two transient reservations take distinct ids");
-
-        let next = store.allocate().unwrap();
-        assert_ne!(next, first, "a transient id is never re-issued as an allocation");
-        assert_ne!(next, second, "the second transient id is never re-issued either");
-        assert!(next > second, "allocations continue strictly past the transient reservations");
     }
 }

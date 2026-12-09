@@ -243,11 +243,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
         self.db.allocate()
     }
 
-    #[cfg(test)]
-    fn reserve_transient_id(&self) -> StoreResult<u64> {
-        self.db.anchors.reserve()
-    }
-
     fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
         // One lock across the batch and the write-through: no probe lands
         // between the commit and the matching cache inserts.

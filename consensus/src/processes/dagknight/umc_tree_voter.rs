@@ -1,12 +1,11 @@
 //! The tree-based UMC vote: the virtual mergeset is applied over the published
 //! UMC tree states and the zone qualifies when the working tree's root minimum
-//! stays within the deficit. The vote publishes nothing.
+//! stays within the deficit. The working tree is published as a speculative
+//! state that the next vote for the same side extends.
 
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-
-use crate::model::stores::conflict_zone_coloring::ColoringData;
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
 use num_traits::Zero;
@@ -14,7 +13,7 @@ use num_traits::Zero;
 use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
-        stores::{headers::HeaderStoreReader, reachability::ReachabilityStoreReader},
+        stores::{conflict_zone_coloring::ColoringData, headers::HeaderStoreReader, reachability::ReachabilityStoreReader},
     },
     processes::{
         dagknight::{

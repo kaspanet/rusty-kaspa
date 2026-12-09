@@ -665,7 +665,7 @@ mod tests {
         relations::MemoryRelationsStore,
     };
     use crate::processes::dagknight::umc_tree::test_support::test_facade;
-    use crate::processes::dagknight::umc_tree::{Capacities, LeafScore, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores};
+    use crate::processes::dagknight::umc_tree::{Capacities, LeafScore, UmcTreeStoreReader, UmcTreeStores};
     use crate::processes::dagknight::umc_voting::SignedWork;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
@@ -1742,26 +1742,21 @@ mod tests {
         assert!(!leaves.contains(&zone.e2), "the own-side red is not leafed");
     }
 
-    /// state(g) is the single genesis leaf with score zero, an init_root
-    /// re-visit burns no id and rebuilds nothing, and a transient reservation
-    /// comes fresh off the shared id image and is never re-issued as a
-    /// coloring id. Kills the transient-id row (a reservation that re-issued a
-    /// published id or failed to advance the shared image fails either bound).
+    /// state(g) is the single genesis leaf with score zero, and an init_root
+    /// re-visit burns no id and rebuilds nothing.
     #[test]
-    fn test_init_root_state_revisit_and_transient_ids() {
+    fn test_init_root_state_revisit() {
         let stores = zone_stores();
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
         let headers = Arc::new(MemoryHeaderStore::new());
         let g: Hash = 1_u64.into();
-        let c: Hash = 2_u64.into();
         {
             let mut builder = DagBuilder::new(&mut reachability, &mut relations);
             builder.init();
             builder.add_block(DagBlock::new(g, vec![ORIGIN]));
-            builder.add_block_with_selected_parent(DagBlock::new(c, vec![g]), g);
         }
-        insert_weighted_headers(&headers, &[(g, vec![], 0), (c, vec![g], 1)]);
+        insert_weighted_headers(&headers, &[(g, vec![], 0)]);
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), g);
         let manager = zone_manager(&stores, 0, g, &headers, relations_service, reachability_service);
@@ -1787,19 +1782,6 @@ mod tests {
         assert_eq!(stores.coloring_store.allocate_version().unwrap(), probe + 1, "a re-visit burns no id");
         assert_eq!(stores.tree_store.latest_version(0).unwrap(), latest, "a re-visit rebuilds nothing");
         assert_eq!(stores.tree_store.resolve_anchor(&key_g).unwrap(), Some(id_g), "the genesis registration stands");
-
-        // Transient reservations leave the shared image strictly ahead of
-        // every published id and are never re-issued as coloring ids.
-        let (first, second) = {
-            let tree = &stores.tree_store;
-            (tree.reserve_transient_id().unwrap(), tree.reserve_transient_id().unwrap())
-        };
-        assert!(first > id_g && second > first, "transient ids are fresh and strictly increasing: {first}, {second}");
-
-        manager.insert(c, Arc::new(ColoringData::new_with_selected_parent(g, 0))).unwrap();
-        let key_c = ConflictZoneColoringKey::new(g, c, 0, false);
-        let id_c = stores.tree_store.resolve_anchor(&key_c).unwrap().expect("the child's coloring registered an id");
-        assert!(id_c > second, "a coloring registration never re-issues a transient id");
     }
 
     /// A crash hole below never panics a build: with the selected parent's
@@ -1940,26 +1922,6 @@ mod tests {
         let unit_work = SignedWork::from(calc_work(0x207fffff));
         let tree = &stores.tree_store;
         assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &[zone.g, zone.x], unit_work);
-    }
-
-    /// A transient reservation consumes an id off the shared image: two
-    /// reservations are distinct, and a later allocation never re-issues one.
-    /// Kills the transient-bump row: a reserve that hands the same id out
-    /// every time fails both bounds, and one that leaves the image unmoved
-    /// collides with the next coloring allocation.
-    #[test]
-    fn test_transient_reserve_consumes_ids_from_the_shared_image() {
-        let stores = zone_stores();
-        let tree = &stores.tree_store;
-        let first = tree.reserve_transient_id().unwrap();
-        let second = tree.reserve_transient_id().unwrap();
-
-        assert_ne!(first, second, "two transient reservations take distinct ids");
-
-        let next = stores.coloring_store.allocate_version().unwrap();
-        assert_ne!(next, first, "a transient id is never re-issued as a coloring id");
-        assert_ne!(next, second, "the second transient id is never re-issued either");
-        assert!(next > second, "allocations continue strictly past the transient reservations");
     }
 
     /// A pruned zone refills fresh: the whole-root prune empties the zone's
