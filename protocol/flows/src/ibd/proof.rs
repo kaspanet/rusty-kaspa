@@ -1,29 +1,40 @@
-use kaspa_consensus_core::{BlockLevel, pruning::PruningPointProof};
+use kaspa_consensus_core::{BlockLevel, header::Header, pruning::PruningPointProof};
+use kaspa_hashes::Hash;
 use kaspa_p2p_lib::{
     IncomingRoute,
     common::{DEFAULT_TIMEOUT, ProtocolError},
-    pb::{PruningPointProofHeaderArray, PruningPointProofMessage, kaspad_message::Payload},
+    pb::kaspad_message::Payload,
 };
+use kaspa_utils::mem_size::MemSizeEstimator;
 use log::info;
-use prost::Message;
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    mem::size_of,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const MAX_PRUNING_POINT_PROOF_SIZE: usize = 1024 * 1024 * 1024;
 const MAX_PRUNING_POINT_PROOF_RECEIVE_TIME: Duration = Duration::from_secs(900);
 
-fn add_pruning_point_proof_chunk_size(cumulative_size: &mut usize, chunk_size: usize) -> Result<(), ProtocolError> {
+fn add_pruning_point_proof_header_size(cumulative_size: &mut usize, header: &Header) -> Result<(), ProtocolError> {
+    // Include a proof vector slot and a cache key/value alongside the header itself.
+    let header_size =
+        header.estimate_mem_bytes().saturating_add(size_of::<Arc<Header>>().saturating_mul(2)).saturating_add(size_of::<Hash>());
     let new_size = cumulative_size
-        .checked_add(chunk_size)
+        .checked_add(header_size)
         .filter(|size| *size < MAX_PRUNING_POINT_PROOF_SIZE)
-        .ok_or(ProtocolError::Other("Cumulative pruning point proof chunk size must be less than 1 GiB"))?;
+        .ok_or(ProtocolError::Other("Cumulative pruning point proof header memory estimate must be less than 1 GiB"))?;
     *cumulative_size = new_size;
     Ok(())
 }
 
 pub(super) async fn receive_pruning_point_proof(incoming_route: &mut IncomingRoute) -> Result<PruningPointProof, ProtocolError> {
-    let mut proof = PruningPointProofMessage { headers: Vec::new() };
+    let mut proof: PruningPointProof = Vec::new();
     let mut current_level: Option<BlockLevel> = None;
-    let mut current_headers = PruningPointProofHeaderArray { headers: Vec::new() };
+    let mut current_headers: Vec<Arc<Header>> = Vec::new();
+    // Pruning proof headers can repeat across levels, so keep one Arc per distinct header.
+    let mut cache: HashMap<Hash, Arc<Header>> = HashMap::with_capacity(4000);
     let mut cumulative_size = 0;
     let started_at = Instant::now();
     // Proof generation can take several minutes, so we start with a long timeout and reset it to the default after the first chunk is received.
@@ -44,7 +55,6 @@ pub(super) async fn receive_pruning_point_proof(incoming_route: &mut IncomingRou
                 if chunk.chunk.is_empty() {
                     return Err(ProtocolError::Other("Received an empty pruning point proof chunk"));
                 }
-                add_pruning_point_proof_chunk_size(&mut cumulative_size, chunk.encoded_len())?;
                 let level =
                     BlockLevel::try_from(chunk.level).map_err(|_| ProtocolError::Other("Invalid pruning point proof chunk level"))?;
                 if let Some(current_level) = current_level {
@@ -54,20 +64,23 @@ pub(super) async fn receive_pruning_point_proof(incoming_route: &mut IncomingRou
                         ));
                     }
                     if level < current_level {
-                        proof.headers.push(current_headers);
-                        current_headers = PruningPointProofHeaderArray { headers: Vec::new() };
+                        proof.push(std::mem::take(&mut current_headers));
                     }
                 }
                 current_level = Some(level);
-                current_headers.headers.extend(chunk.chunk);
+                for wire_header in chunk.chunk {
+                    let header: Header = wire_header.try_into()?;
+                    add_pruning_point_proof_header_size(&mut cumulative_size, &header)?;
+                    current_headers.push(cache.entry(header.hash).or_insert_with(|| Arc::new(header)).clone());
+                }
                 info!("Received pruning point proof chunk #{}: level {}", chunk_count, level);
             }
             Some(Payload::PruningPointProofChunksEnd(_)) => {
-                proof.headers.push(current_headers);
+                proof.push(current_headers);
                 // Chunks arrive from highest to lowest to allow on-the-fly proof validation in the future;
-                // until then, we restore the proof's canonical lowest-to-highest level order before conversion.
-                proof.headers.reverse();
-                return Ok(proof.try_into()?);
+                // until then, restore the proof's canonical lowest-to-highest level order before returning it.
+                proof.reverse();
+                return Ok(proof);
             }
             payload => {
                 return Err(ProtocolError::UnexpectedMessage(
@@ -88,7 +101,7 @@ mod tests {
     use kaspa_consensus_core::header::Header;
     use kaspa_p2p_lib::{
         make_message,
-        pb::{PruningPointProofChunkMessage, PruningPointProofChunksEndMessage},
+        pb::{BlockHeader, PruningPointProofChunkMessage, PruningPointProofChunksEndMessage, PruningPointProofMessage},
     };
     use std::sync::Arc;
     use tokio::sync::mpsc;
@@ -187,6 +200,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proof_rejects_invalid_header_before_end() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut route = IncomingRoute::new(rx);
+        tx.send(queued_test_message(make_message!(
+            Payload::PruningPointProofChunk,
+            PruningPointProofChunkMessage { chunk: vec![BlockHeader::default()], level: 0 }
+        )))
+        .await
+        .unwrap();
+        assert!(matches!(receive_pruning_point_proof(&mut route).await, Err(ProtocolError::ConversionError(_))));
+    }
+
+    #[tokio::test]
+    async fn proof_reuses_header_arc_across_chunks() {
+        let header = proof_with_levels(&[1])[0][0].clone();
+        let wire_header: BlockHeader = header.as_ref().into();
+        let (tx, rx) = mpsc::channel(3);
+        let mut route = IncomingRoute::new(rx);
+        for _ in 0..2 {
+            tx.send(queued_test_message(make_message!(
+                Payload::PruningPointProofChunk,
+                PruningPointProofChunkMessage { chunk: vec![wire_header.clone()], level: 0 }
+            )))
+            .await
+            .unwrap();
+        }
+        tx.send(queued_test_message(make_message!(Payload::PruningPointProofChunksEnd, PruningPointProofChunksEndMessage {})))
+            .await
+            .unwrap();
+        let proof = receive_pruning_point_proof(&mut route).await.unwrap();
+        assert_eq!(proof[0].len(), 2);
+        assert!(Arc::ptr_eq(&proof[0][0], &proof[0][1]));
+    }
+
+    #[tokio::test]
     async fn proof_rejects_invalid_chunks() {
         let proof = proof_with_levels(&[1]);
         let chunk = proof_chunks(&proof).next().unwrap();
@@ -208,10 +256,12 @@ mod tests {
     }
 
     #[test]
-    fn proof_rejects_cumulative_chunk_size_of_one_gib() {
-        let mut cumulative_size = MAX_PRUNING_POINT_PROOF_SIZE - 2;
-        add_pruning_point_proof_chunk_size(&mut cumulative_size, 1).unwrap();
+    fn proof_rejects_cumulative_header_memory_of_one_gib() {
+        let header = Header::from_precomputed_hash(Default::default(), vec![]);
+        let header_size = header.estimate_mem_bytes() + size_of::<Arc<Header>>() * 2 + size_of::<Hash>();
+        let mut cumulative_size = MAX_PRUNING_POINT_PROOF_SIZE - header_size - 1;
+        add_pruning_point_proof_header_size(&mut cumulative_size, &header).unwrap();
         assert_eq!(cumulative_size, MAX_PRUNING_POINT_PROOF_SIZE - 1);
-        assert!(add_pruning_point_proof_chunk_size(&mut cumulative_size, 1).is_err());
+        assert!(add_pruning_point_proof_header_size(&mut cumulative_size, &header).is_err());
     }
 }
