@@ -13,7 +13,7 @@ pub(crate) fn queued_test_message(message: kaspa_p2p_lib::pb::KaspadMessage) -> 
     use std::sync::{Arc, LazyLock};
     use tokio::sync::Semaphore;
 
-    static TEST_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(u32::MAX as usize)));
+    static TEST_BUDGET: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)));
     let permit = TEST_BUDGET.clone().try_acquire_owned().unwrap();
     kaspa_p2p_lib::QueuedMessage::new(message, permit)
 }

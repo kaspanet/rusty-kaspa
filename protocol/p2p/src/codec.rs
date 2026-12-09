@@ -15,6 +15,8 @@ use tonic_prost::ProstEncoder;
 /// Budget for estimated Rust message storage and scanner bookkeeping.
 /// It excludes spare Vec capacity and allocator overhead; tonic separately limits the decompressed protobuf buffer.
 pub(crate) const P2P_MAX_ESTIMATED_DECODED_ALLOCATION_BYTES: usize = 110 * 1024 * 1024;
+// Match prost's default recursion limit for nested messages and unknown fields.
+const PROTOBUF_RECURSION_LIMIT: usize = 100;
 const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("protowire_descriptor");
 static SCHEMAS: LazyLock<Schemas> = LazyLock::new(|| Schemas::new().expect("valid generated P2P descriptor"));
 
@@ -61,6 +63,7 @@ struct Schemas {
 enum ScanError {
     Malformed(&'static str),
     Exhausted,
+    RecursionLimitReached,
 }
 
 impl ScanError {
@@ -69,6 +72,7 @@ impl ScanError {
         match self {
             Self::Malformed(message) => Status::internal(message),
             Self::Exhausted => Status::resource_exhausted("estimated P2P decoded allocation exceeds 110 MiB"),
+            Self::RecursionLimitReached => Status::internal("P2P protobuf recursion limit reached"),
         }
     }
 }
@@ -145,6 +149,12 @@ impl Schemas {
                 .binary_search_by_key(&number, |candidate| candidate.number)
                 .ok()
                 .map(|i| self.messages[frame.schema].fields[i]);
+            // After popping this frame, the stack contains its enclosing messages. Prost
+            // checks the recursion budget when entering a message or skipping an unknown field.
+            let remaining_depth = PROTOBUF_RECURSION_LIMIT.saturating_sub(stack.len());
+            if remaining_depth == 0 && field.is_none_or(|field| matches!(field.kind, Kind::Message(_))) {
+                return Err(ScanError::RecursionLimitReached);
+            }
             // A field containing another message is visited after its length has been read.
             let mut child = None;
             // Repeated scalars have two encodings: unpacked repeats the field key for each value;
@@ -222,11 +232,12 @@ impl Schemas {
                 }
                 // Type 3 begins a legacy protobuf group. Only unknown groups are allowed here;
                 // skip them as prost would, while accounting for the scanner's nesting stack.
-                3 if field.is_none() => skip_unknown_group(frame.bytes, &mut frame.offset, number, &mut estimate)?,
+                3 if field.is_none() => skip_unknown_group(frame.bytes, &mut frame.offset, number, &mut estimate, remaining_depth)?,
                 _ => return Err(ScanError::Malformed("unsupported P2P protobuf wire type")),
             }
-            // Save the parent if it has more fields. Process the child first, then resume it.
-            if frame.offset < frame.bytes.len() {
+            // Keep enclosing frames on the stack until their children finish, even if
+            // the child is the last field. The stack length then gives the message depth.
+            if child.is_some() || frame.offset < frame.bytes.len() {
                 stack.push(frame);
             }
             if let Some((index, value)) = child {
@@ -328,11 +339,22 @@ fn count_varints(bytes: &[u8], size: usize, estimate: &mut usize) -> Result<(), 
 }
 
 /// Skip an unknown protobuf group and charge for the stack used to track nested groups.
-fn skip_unknown_group(bytes: &[u8], offset: &mut usize, number: u32, estimate: &mut usize) -> Result<(), ScanError> {
+fn skip_unknown_group(
+    bytes: &[u8],
+    offset: &mut usize,
+    number: u32,
+    estimate: &mut usize,
+    remaining_depth: usize,
+) -> Result<(), ScanError> {
     let mut groups = vec![number];
     charge(estimate, size_of::<u32>())?;
     while let Some(&current) = groups.last() {
         let (number, wire) = read_key(bytes, offset)?;
+        // Prost consumes one recursion level for each field inside a group.
+        // The group's closing tag is handled directly without descending.
+        if wire != 4 && groups.len() >= remaining_depth {
+            return Err(ScanError::RecursionLimitReached);
+        }
         match wire {
             0 => {
                 read_varint(bytes, offset)?;
@@ -460,6 +482,34 @@ mod tests {
         let nested_unknown_group = [0xa3, 0x06, 0xab, 0x06, 0xac, 0x06, 0xa4, 0x06];
         assert!(SCHEMAS.scan(&nested_unknown_group).is_ok());
         assert!(KaspadMessage::decode(nested_unknown_group.as_slice()).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::arithmetic_side_effects, reason = "tests small depths around the recursion limit")]
+    fn unknown_groups_share_prosts_recursion_limit_with_enclosing_messages() {
+        // Test unknown groups at the root and inside a BlockHeader in a BlockHeaders message.
+        for fields in [&[][..], &[41, 1][..]] {
+            let group_limit = PROTOBUF_RECURSION_LIMIT - fields.len();
+            for (depth, contents, accepted) in [
+                (group_limit - 1, &[0xa0, 0x06, 1][..], true),
+                (group_limit, &[][..], true),
+                (group_limit, &[0xa0, 0x06, 1], false),
+                (group_limit + 1, &[], false),
+            ] {
+                let mut groups = [0xa3, 0x06].repeat(depth);
+                groups.extend_from_slice(contents);
+                groups.extend([0xa4, 0x06].repeat(depth));
+                let message = fields.iter().rev().fold(groups, |child, &field| length_delimited(field, &child));
+
+                assert_eq!(KaspadMessage::decode(message.as_slice()).is_ok(), accepted);
+                let scan_result = SCHEMAS.scan(&message);
+                if accepted {
+                    assert!(scan_result.is_ok(), "{scan_result:?}");
+                } else {
+                    assert!(matches!(scan_result, Err(ScanError::RecursionLimitReached)), "{scan_result:?}");
+                }
+            }
+        }
     }
 
     #[test]

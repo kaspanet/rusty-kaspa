@@ -34,30 +34,14 @@ use crate::{
         },
     },
     processes::{
-        ghostdag::protocol::GhostdagManager, pruning_proof::GhostdagReaderExt, reachability::inquirer as reachability,
+        ghostdag::{mergeset::CheckedMergesetError, protocol::GhostdagManager},
+        pruning_proof::GhostdagReaderExt,
+        reachability::inquirer as reachability,
         relations::RelationsStoreExtensions,
     },
 };
 
 use super::{PruningProofManager, validate_header_scores};
-
-pub(super) fn check_proof_parents_antichain(
-    header: Hash,
-    level: BlockLevel,
-    parents: &[Hash],
-    reachability_store: &(impl ReachabilityStoreReader + ?Sized),
-) -> PruningImportResult<()> {
-    let is_ancestor = |ancestor: Hash, descendant: Hash| {
-        reachability::is_dag_ancestor_of(reachability_store, ancestor, descendant)
-            .map_err(|err| PruningImportError::PruningProofReachabilityError(header, level, err.to_string()))
-    };
-    for (parent_a, parent_b) in parents.iter().copied().tuple_combinations() {
-        if is_ancestor(parent_a, parent_b)? || is_ancestor(parent_b, parent_a)? {
-            return Err(PruningImportError::PruningProofInvalidParentsRelation(header, parent_a, parent_b, level));
-        }
-    }
-    Ok(())
-}
 
 struct ProofContext {
     _headers_store: Arc<DbHeadersStore>,
@@ -236,10 +220,6 @@ impl ProofContext {
                     return Err(PruningImportError::PruningProofHeaderWithNoKnownParents(header.hash, level));
                 }
 
-                // Proof headers bypass ordinary header validation. Ensure the known parents
-                // still form an antichain before GHOSTDAG builds their merge set.
-                check_proof_parents_antichain(header.hash, level, &parents, &*reachability_stores[level_idx].read())?;
-
                 for &parent in parents.iter() {
                     if headers_store.get_header(parent).unwrap().blue_work >= header.blue_work {
                         return Err(PruningImportError::PruningProofInconsistentBlueWork(header.hash, level));
@@ -252,8 +232,16 @@ impl ProofContext {
                     return Err(PruningImportError::PruningProofDuplicateHeaderAtLevel(header.hash, level));
                 }
 
+                let ghostdag_data =
+                    Arc::new(ghostdag_managers[level_idx].ghostdag_with_checked_parents(&parents).map_err(|err| match err {
+                        CheckedMergesetError::RelatedParents(witness_a, witness_b) => {
+                            PruningImportError::PruningProofInvalidParentsRelation(header.hash, witness_a, witness_b, level)
+                        }
+                        CheckedMergesetError::Reachability(err) => {
+                            PruningImportError::PruningProofReachabilityError(header.hash, level, err.to_string())
+                        }
+                    })?);
                 relations_stores[level_idx].insert(header.hash, parents.clone()).unwrap();
-                let ghostdag_data = Arc::new(ghostdag_managers[level_idx].ghostdag(&parents));
                 ghostdag_stores[level_idx].insert(header.hash, ghostdag_data.clone()).unwrap();
 
                 // Update the selected tip

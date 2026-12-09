@@ -48,38 +48,41 @@ impl RequestHeadersFlow {
             let (high, mut low) = msg.try_into()?;
 
             let consensus = self.ctx.consensus();
-            let mut session = consensus.session().await;
-
-            match session.async_is_chain_ancestor_of(low, high).await {
-                Ok(is_ancestor) => {
-                    if !is_ancestor {
-                        return Err(ProtocolError::OtherOwned(format!(
-                            "get_hashes_between's low hash {} is not a chain ancestor of {}",
-                            low, high
-                        )));
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            };
             debug!("Received RequestHeaders: high {}, low {}", high, low);
 
-            // max_blocks MUST be > merge_set_size_limit
-            while low != high {
-                debug!("Getting block headers between {} and {}", high, low);
-
-                // We spawn the I/O-intensive operation of reading a bunch of headers as a tokio blocking task
-                let (block_headers, last) =
-                    session.spawn_blocking(move |c| Self::get_headers_between(c, low, high, max_blocks)).await?;
-                debug!("Got {} header hashes above {}", block_headers.len(), low);
-                low = last;
-                for block_headers in header_chunks(block_headers.into_iter(), HEADERS_CHUNK_SIZE) {
-                    self.router
-                        .enqueue(make_response!(Payload::BlockHeaders, BlockHeadersMessage { block_headers }, request_id))
-                        .await?;
-
-                    dequeue!(self.incoming_route, Payload::RequestNextHeaders)?;
+            {
+                // Keep the validated endpoints available through the first batch read.
+                let mut session = consensus.session().await;
+                if !session.async_is_chain_ancestor_of(low, high).await? {
+                    return Err(ProtocolError::OtherOwned(format!(
+                        "get_hashes_between's low hash {} is not a chain ancestor of {}",
+                        low, high
+                    )));
                 }
-                session = consensus.session().await;
+
+                // max_blocks MUST be > merge_set_size_limit
+                while low != high {
+                    debug!("Getting block headers between {} and {}", high, low);
+
+                    // We spawn the I/O-intensive operation of reading a bunch of headers as a tokio blocking task.
+                    // `spawn_blocking` consumes the session, so pruning can proceed while `enqueue` waits
+                    // for outbound queue capacity or we wait for RequestNextHeaders.
+                    let (block_headers, last) =
+                        session.spawn_blocking(move |c| Self::get_headers_between(c, low, high, max_blocks)).await?;
+                    debug!("Got {} header hashes above {}", block_headers.len(), low);
+                    low = last;
+                    for block_headers in header_chunks(block_headers.into_iter(), HEADERS_CHUNK_SIZE) {
+                        self.router
+                            .enqueue(make_response!(Payload::BlockHeaders, BlockHeadersMessage { block_headers }, request_id))
+                            .await?;
+
+                        dequeue!(self.incoming_route, Payload::RequestNextHeaders)?;
+                    }
+                    if low == high {
+                        break;
+                    }
+                    session = consensus.session().await;
+                }
             }
 
             self.router.enqueue(make_response!(Payload::DoneHeaders, DoneHeadersMessage {}, request_id)).await?;

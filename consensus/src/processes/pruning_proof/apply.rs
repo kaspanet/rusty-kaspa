@@ -44,7 +44,7 @@ use crate::{
     },
 };
 
-use super::{IMPORT_SCORE_LIMIT, PruningProofManager, validate::check_proof_parents_antichain, validate_header_scores};
+use super::{IMPORT_SCORE_LIMIT, PruningProofManager, validate_header_scores};
 
 impl PruningProofManager {
     pub fn apply_proof(
@@ -170,11 +170,22 @@ impl PruningProofManager {
                     .push_if_empty(ORIGIN),
             );
 
-            // Trusted headers can expand this list beyond the parents checked during proof
-            // validation. Check the actual import parents before GHOSTDAG uses them.
-            check_proof_parents_antichain(header.hash, 0, &parents, &*self.reachability_store.read())?;
+            // Level-0 parents are bounded by `max_block_parents`, and `self.reachability_store`
+            // combines edges from all levels and `header_only_chain_segment`, so validate the
+            // antichain directly against reachability for both trusted and non-trusted headers.
+            {
+                let reachability_store = self.reachability_store.read();
+                for (parent_a, parent_b) in parents.iter().copied().tuple_combinations() {
+                    for (ancestor, descendant) in [(parent_a, parent_b), (parent_b, parent_a)] {
+                        if reachability::is_dag_ancestor_of(&*reachability_store, ancestor, descendant)
+                            .map_err(|err| PruningImportError::PruningProofReachabilityError(header.hash, 0, err.to_string()))?
+                        {
+                            return Err(PruningImportError::PruningProofInvalidParentsRelation(header.hash, parent_a, parent_b, 0));
+                        }
+                    }
+                }
+            }
 
-            self.relations_store.write().insert(header.hash, parents.clone()).unwrap();
             let gd = if let Some(gd) = trusted_gd_map.get(&header.hash) {
                 gd.clone()
             } else {
@@ -189,6 +200,7 @@ impl PruningProofManager {
                     blues_anticone_sizes: calculated_gd.blues_anticone_sizes,
                 }
             };
+            self.relations_store.write().insert(header.hash, parents.clone()).unwrap();
             self.ghostdag_store.insert(header.hash, Arc::new(gd)).unwrap();
 
             ancestors.insert(header.hash);
@@ -392,5 +404,81 @@ impl PruningProofManager {
         }
 
         Ok(chain_segment_map)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::consensus::test_consensus::TestConsensus;
+    use kaspa_consensus_core::{
+        api::ConsensusApi,
+        block::Block,
+        config::{ConfigBuilder, params::DEVNET_PARAMS},
+        trusted::ExternalGhostdagData,
+    };
+
+    fn make_header(genesis: &Header, parents_by_level: Vec<Vec<Hash>>, blue_score: u64, blue_work: u64, nonce: u64) -> Arc<Header> {
+        let mut header = genesis.clone();
+        header.parents_by_level = parents_by_level.try_into().unwrap();
+        header.blue_score = blue_score;
+        header.blue_work = blue_work.into();
+        header.nonce = nonce;
+        header.finalize();
+        Arc::new(header)
+    }
+
+    #[test]
+    fn apply_proof_rejects_cross_level_and_duplicate_parents_for_non_trusted_headers() {
+        let config = ConfigBuilder::new(DEVNET_PARAMS).skip_proof_of_work().skip_adding_genesis().build();
+        let genesis = Arc::new(Header::from(&config.params.genesis));
+        let a = make_header(&genesis, vec![vec![genesis.hash]], 1, 1, 1);
+        let p = make_header(&genesis, vec![vec![genesis.hash]], 1, 1, 2);
+        // `b` only reaches `a` via level 1; at level 0 its parent is `p`.
+        let b = make_header(&genesis, vec![vec![p.hash], vec![a.hash]], 2, 2, 3);
+        let s = make_header(&genesis, vec![vec![genesis.hash]], 1, 10, 4);
+        let pp = make_header(&genesis, vec![vec![s.hash]], 2, 12, 6);
+
+        let trusted_pp = TrustedBlock::new(
+            Block::from_header_arc(pp.clone()),
+            ExternalGhostdagData {
+                blue_score: pp.blue_score,
+                blue_work: pp.blue_work,
+                selected_parent: ORIGIN,
+                mergeset_blues: vec![],
+                mergeset_reds: vec![],
+                blues_anticone_sizes: Default::default(),
+            },
+        );
+        let chain_segment = vec![s.clone(), genesis.clone()];
+        let build_proof = |h: Arc<Header>| {
+            let mut proof = vec![vec![genesis.clone()]; config.params.max_block_level as usize + 1];
+            proof[0] = vec![genesis.clone(), a.clone(), p.clone(), b.clone(), s.clone(), h, pp.clone()];
+            proof
+        };
+
+        // Non-trusted header `h` declares [s, b, a]: `a` is an ancestor of `b` in reachability_store
+        // (via level 1) even though no level-0 path from `b` to `a` exists in relations_store.
+        let h_related = make_header(&genesis, vec![vec![s.hash, b.hash, a.hash]], 3, 11, 5);
+        let consensus = TestConsensus::new(&config);
+        assert!(matches!(
+            consensus.apply_pruning_proof(build_proof(h_related.clone()), std::slice::from_ref(&trusted_pp), &chain_segment),
+            Err(PruningImportError::PruningProofInvalidParentsRelation(hash, p1, p2, 0))
+                if hash == h_related.hash && p1 == b.hash && p2 == a.hash
+        ));
+
+        // Duplicate level-0 parents on a non-trusted header are also rejected.
+        let h_duplicate = make_header(&genesis, vec![vec![s.hash, s.hash]], 3, 11, 7);
+        let consensus = TestConsensus::new(&config);
+        assert!(matches!(
+            consensus.apply_pruning_proof(build_proof(h_duplicate.clone()), std::slice::from_ref(&trusted_pp), &chain_segment),
+            Err(PruningImportError::PruningProofInvalidParentsRelation(hash, p1, p2, 0))
+                if hash == h_duplicate.hash && p1 == s.hash && p2 == s.hash
+        ));
+
+        // Replacing [s, b, a] with the valid antichain [s, b] succeeds.
+        let h_valid = make_header(&genesis, vec![vec![s.hash, b.hash]], 3, 11, 8);
+        let consensus = TestConsensus::new(&config);
+        consensus.apply_pruning_proof(build_proof(h_valid), std::slice::from_ref(&trusted_pp), &chain_segment).unwrap();
     }
 }

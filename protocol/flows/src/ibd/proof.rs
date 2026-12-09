@@ -2,7 +2,6 @@ use kaspa_consensus_core::{BlockLevel, pruning::PruningPointProof};
 use kaspa_p2p_lib::{
     IncomingRoute,
     common::{DEFAULT_TIMEOUT, ProtocolError},
-    dequeue_with_timeout,
     pb::{PruningPointProofHeaderArray, PruningPointProofMessage, kaspad_message::Payload},
 };
 use log::info;
@@ -21,15 +20,7 @@ fn add_pruning_point_proof_chunk_size(cumulative_size: &mut usize, chunk_size: u
     Ok(())
 }
 
-pub(super) async fn receive_pruning_point_proof(
-    incoming_route: &mut IncomingRoute,
-    use_pruning_proof_chunks: bool,
-) -> Result<PruningPointProof, ProtocolError> {
-    if !use_pruning_proof_chunks {
-        let msg = dequeue_with_timeout!(incoming_route, Payload::PruningPointProof, Duration::from_secs(600))?;
-        return Ok(msg.try_into()?);
-    }
-
+pub(super) async fn receive_pruning_point_proof(incoming_route: &mut IncomingRoute) -> Result<PruningPointProof, ProtocolError> {
     let mut proof = PruningPointProofMessage { headers: Vec::new() };
     let mut current_level: Option<BlockLevel> = None;
     let mut current_headers = PruningPointProofHeaderArray { headers: Vec::new() };
@@ -148,7 +139,7 @@ mod tests {
                     .await
                     .unwrap();
             };
-            let (_, received) = tokio::join!(send, receive_pruning_point_proof(&mut route, true));
+            let (_, received) = tokio::join!(send, receive_pruning_point_proof(&mut route));
             let received = received.unwrap();
             let as_wire = |proof: &PruningPointProof| PruningPointProofMessage { headers: proof.iter().map(Into::into).collect() };
             assert_eq!(as_wire(&received), as_wire(&proof));
@@ -156,31 +147,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_proof_completes_without_end_message() {
-        let proof = proof_with_levels(&[73, 0, 134, 2]);
-        let message = PruningPointProofMessage { headers: proof.iter().map(Into::into).collect() };
-        let (tx, rx) = mpsc::channel(1);
-        let mut route = IncomingRoute::new(rx);
-        tx.send(queued_test_message(make_message!(Payload::PruningPointProof, message.clone()))).await.unwrap();
-        let received = receive_pruning_point_proof(&mut route, false).await.unwrap();
-        assert_eq!(PruningPointProofMessage { headers: received.iter().map(Into::into).collect() }, message);
-    }
-
-    #[tokio::test]
-    async fn proof_rejects_messages_for_the_other_protocol_version() {
+    async fn proof_rejects_unchunked_message() {
         let proof = proof_with_levels(&[1]);
         let legacy =
             make_message!(Payload::PruningPointProof, PruningPointProofMessage { headers: proof.iter().map(Into::into).collect() });
-        let chunk = make_message!(Payload::PruningPointProofChunk, proof_chunks(&proof).next().unwrap());
-        for (use_pruning_proof_chunks, message) in [(true, legacy), (false, chunk)] {
-            let (tx, rx) = mpsc::channel(1);
-            let mut route = IncomingRoute::new(rx);
-            tx.send(queued_test_message(message)).await.unwrap();
-            assert!(matches!(
-                receive_pruning_point_proof(&mut route, use_pruning_proof_chunks).await,
-                Err(ProtocolError::UnexpectedMessage(..))
-            ));
-        }
+        let (tx, rx) = mpsc::channel(1);
+        let mut route = IncomingRoute::new(rx);
+        tx.send(queued_test_message(legacy)).await.unwrap();
+        assert!(matches!(receive_pruning_point_proof(&mut route).await, Err(ProtocolError::UnexpectedMessage(..))));
     }
 
     #[tokio::test]
@@ -191,7 +165,7 @@ mod tests {
         tx.send(queued_test_message(make_message!(Payload::PruningPointProofChunk, proof_chunks(&proof).next().unwrap())))
             .await
             .unwrap();
-        let receive = receive_pruning_point_proof(&mut route, true);
+        let receive = receive_pruning_point_proof(&mut route);
         tokio::pin!(receive);
         assert!(futures::poll!(&mut receive).is_pending());
         tx.send(queued_test_message(make_message!(Payload::PruningPointProofChunksEnd, PruningPointProofChunksEndMessage {})))
@@ -209,7 +183,7 @@ mod tests {
             .await
             .unwrap();
         drop(tx);
-        assert!(matches!(receive_pruning_point_proof(&mut route, true).await, Err(ProtocolError::ConnectionClosed)));
+        assert!(matches!(receive_pruning_point_proof(&mut route).await, Err(ProtocolError::ConnectionClosed)));
     }
 
     #[tokio::test]
@@ -229,7 +203,7 @@ mod tests {
             for chunk in chunks {
                 tx.send(queued_test_message(make_message!(Payload::PruningPointProofChunk, chunk))).await.unwrap();
             }
-            assert!(matches!(receive_pruning_point_proof(&mut route, true).await, Err(ProtocolError::Other(_))));
+            assert!(matches!(receive_pruning_point_proof(&mut route).await, Err(ProtocolError::Other(_))));
         }
     }
 

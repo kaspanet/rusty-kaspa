@@ -165,6 +165,9 @@ impl IbdFlow {
                 .await?;
             }
             IbdType::DownloadHeadersProof => {
+                if !self.use_ibd_chunks {
+                    return Err(ProtocolError::PruningProofRequiresV11);
+                }
                 drop(session); // Avoid holding the previous consensus throughout the staging IBD
                 let staging = self.ctx.consensus_manager.new_staging_consensus();
                 match self.ibd_with_headers_proof(&staging, negotiation_output.syncer_virtual_selected_parent, &relay_block).await {
@@ -377,7 +380,7 @@ impl IbdFlow {
         // and is the head of a pruning points "chain" leading all the way down to genesis
         // TODO (relaxed): once the catchup functionality has sufficiently matured, consider only doing this test if sanity checks are enabled
         info!("validating pruning points consistency");
-        consensus.async_validate_pruning_points(syncer_sink).await.unwrap();
+        consensus.async_validate_pruning_points(syncer_sink).await?;
         info!("pruning points consistency validated");
         Ok(consensus.async_pruning_point().await)
     }
@@ -420,7 +423,7 @@ impl IbdFlow {
         self.router.enqueue(make_message!(Payload::RequestPruningPointProof, RequestPruningPointProofMessage {})).await?;
 
         // Pruning proof generation and communication might take several minutes, so we allow a long 10 minute timeout
-        let proof = super::proof::receive_pruning_point_proof(&mut self.incoming_route, self.use_ibd_chunks).await?;
+        let proof = super::proof::receive_pruning_point_proof(&mut self.incoming_route).await?;
         info!(
             "Received headers proof with overall {} headers ({} unique)",
             proof.iter().map(|l| l.len()).sum::<usize>(),
