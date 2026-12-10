@@ -90,6 +90,12 @@ pub enum DatabaseStorePrefixes {
     DagKnight = 80,
     DagKnightUMC = 81,
 
+    // ---- DagKnight UMC tree ----
+    // Node records: `prefix(1) | version (8 BE) | k (2 BE) | h (2 BE) | j (8 BE)`
+    DagKnightUmcNodes = 82,
+    // Published-state metadata: `prefix(1) | version (8 BE) | k (2 BE)`
+    DagKnightUmcVersions = 83,
+
     // `prefix(1) | ConflictZoneColoringKey` (root_hash | k | pov_hash | free_search),
     // value `u64` BE version
     DagKnightConflictZoneVersions = 85,
