@@ -84,7 +84,6 @@ use kaspa_txscript::script_builder::{ScriptBuilder, ScriptBuilderResult};
 use kaspa_txscript::{
     EngineCtx, TxScriptEngine,
     caches::Cache,
-    opcodes::codes::OpZkPrecompile,
     pay_to_script_hash_signature_script,
     zk_precompiles::{tags::ZkTag, tests::helpers::load_stark_fields},
 };
@@ -2171,6 +2170,8 @@ fn build_p2pk_block(
 
 #[allow(deprecated)]
 fn init_stark_fixture() -> (TestConsensus, Vec<std::thread::JoinHandle<()>>, Hash, Vec<Transaction>) {
+    use kaspa_txscript::opcodes::codes::OpZkPrecompile;
+
     let redeem_script = ScriptBuilder::new().add_op(OpZkPrecompile).unwrap().drain();
     let stark_spk = pay_to_script_hash_script(&redeem_script);
     let output_spk = ScriptPublicKey::from_vec(0, vec![OpTrue]);

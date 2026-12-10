@@ -1140,6 +1140,7 @@ fn build_groth16_prepare_inputs_script(public_input_count: usize, vk_gamma_abc_c
     build_groth16_repeated_input_script(public_input_count, &extended_vk_bytes, &proof_bytes, &input)
 }
 
+#[allow(deprecated)]
 fn build_groth16_repeated_input_script(
     public_input_count: usize,
     vk_bytes: &[u8],
@@ -1295,6 +1296,7 @@ fn add_groth16_large_vk_compute_padding(
     Ok(())
 }
 
+#[allow(deprecated)]
 fn build_groth16_prepare_inputs_large_vk_script(
     vk_gamma_abc_count: usize,
     padding_chunks: usize,

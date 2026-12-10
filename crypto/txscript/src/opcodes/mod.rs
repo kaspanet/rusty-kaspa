@@ -755,7 +755,8 @@ opcode_list! {
         Ok(())
     }
 
-    // ZK precompile opcodes.
+    /// See [Raullen Chai's BN254 analysis](https://x.com/Raullen/status/2130522955893682391).
+    #[deprecated(note = "Avoid using this opcode in new scripts due to concerns about BN254 security")]
     opcode OpZkPrecompile<0xa6, 1>(self, vm) {
         // Parse the ZK Precompile tag
         let tag = parse_tag(&mut vm.dstack)?;

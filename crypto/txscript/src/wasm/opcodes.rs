@@ -1,3 +1,6 @@
+// wasm-bindgen references deprecated variants in its generated conversions.
+#![allow(deprecated)]
+
 pub use wasm_bindgen::prelude::*;
 
 /// Kaspa Transaction Script Opcodes
@@ -195,8 +198,12 @@ pub enum Opcodes {
     OpMax = 0xa4,
     OpWithin = 0xa5,
 
-    /// Undefined opcodes.
+    /// See {@link https://x.com/Raullen/status/2130522955893682391 | Raullen Chai's BN254 analysis}.
+    ///
+    /// @deprecated Avoid using this opcode in new scripts due to concerns about BN254 security.
+    #[deprecated(note = "Avoid using this opcode in new scripts due to concerns about BN254 security")]
     OpZkPrecompile = 0xa6,
+
     OpBlake2bWithKey = 0xa7,
 
     /// Crypto opcodes.
