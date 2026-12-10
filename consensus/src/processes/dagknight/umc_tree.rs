@@ -13,7 +13,8 @@
 //! * memory: an exact, unbounded store for tests, keyed as the database level;
 //! * database ([`DbUmcTreeStore`]): rocksdb via the kaspa-database Stores API, fixed-layout zerocopy wire values;
 //! * facade ([`UmcTreeStores`]): bounded caches with transparent DB fallback,
-//!   the production singleton across all k.
+//!   the production singleton across all k, which also keeps the speculative
+//!   vote states ([`SpeculativeEntry`]).
 //!
 //! The levels are generic over the leaf value `T` and the score arithmetic
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
@@ -25,6 +26,7 @@ mod keys;
 #[cfg(test)]
 mod mem;
 mod records;
+mod speculative;
 mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
@@ -36,6 +38,7 @@ pub use mem::MemoryUmcTreeStore;
 pub use records::collect_scores;
 pub use records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
 pub(crate) use records::{bounds, child_of, min_opt};
+pub use speculative::{SpeculativeEntry, SpeculativeKey};
 pub use stores::{Capacities, UmcTreeStores};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the

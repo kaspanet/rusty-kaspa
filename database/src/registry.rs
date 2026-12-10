@@ -102,6 +102,12 @@ pub enum DatabaseStorePrefixes {
     // Conflict-zone version-id markers: `prefix(1) | id (u64 BE)`, one empty-valued key per id whose batch committed
     DagKnightConflictZoneCounter = 86,
 
+    // ---- DagKnight UMC speculative vote states ----
+    // One row per conflict-zone side: `prefix(1) | root_hash | k (2 BE) | nca_hash`, to the side's latest vote state
+    DagKnightUmcSpeculative = 87,
+    // One empty-valued key per speculative state: `prefix(1) | root_hash | k (2 BE) | version (8 BE)`
+    DagKnightUmcSpeculativeIndex = 88,
+
     // ---- Separator ----
     /// Reserved as a separator
     Separator = SEPARATOR,

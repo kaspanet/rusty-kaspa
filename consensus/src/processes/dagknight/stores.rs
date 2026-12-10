@@ -24,6 +24,8 @@ pub struct DagKnightStores {
 pub struct DkPruned {
     /// Colorings removed together with the version id each was registered at.
     pub registrations: Vec<PrunedRegistration>,
+    /// Speculative UMC states removed, each with the k it published into.
+    pub speculative: Vec<(KType, u64)>,
     /// Receipt of the staged registration prune, settled by [`DagKnightStores::forget`].
     pub staged: PruneStaged,
 }
@@ -31,7 +33,7 @@ pub struct DkPruned {
 impl DkPruned {
     /// Whether the prune removed nothing.
     pub fn is_empty(&self) -> bool {
-        self.registrations.is_empty()
+        self.registrations.is_empty() && self.speculative.is_empty()
     }
 }
 
@@ -59,14 +61,21 @@ impl DagKnightStores {
     /// [`Self::forget`] with the result afterwards.
     pub fn prune_rooted_into(&self, writer: &mut impl DbWriter, root: Hash) -> StoreResult<DkPruned> {
         let (registrations, staged) = self.coloring_store.delete_rooted_range(writer, root)?;
+        let speculative = self.umc_tree_store.prune_speculative_into(writer, root)?;
         self.umc_tree_store.prune_versions_into(writer, &registrations)?;
-        Ok(DkPruned { registrations, staged })
+        Ok(DkPruned { registrations, speculative, staged })
     }
 
     /// Drop what [`Self::prune_rooted_into`] removed from every read cache and
     /// settle the staged prune. Only valid after that batch committed.
     pub fn forget(&self, pruned: &DkPruned) {
         self.coloring_store.forget_rooted(&pruned.registrations, &pruned.staged);
-        self.umc_tree_store.forget_versions(pruned.registrations.iter().map(|registration| registration.version));
+        self.umc_tree_store.forget_versions(
+            pruned
+                .registrations
+                .iter()
+                .map(|registration| registration.version)
+                .chain(pruned.speculative.iter().map(|(_, version)| *version)),
+        );
     }
 }

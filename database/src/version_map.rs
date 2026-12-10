@@ -244,6 +244,12 @@ where
         writer.put(self.marker_key(id.get()), [0u8; 0]).map_err(StoreError::DbError)
     }
 
+    /// Delete the id marker of `version` into `writer`, for an id whose state
+    /// a reclaim removed; an already-absent marker is a no-op.
+    pub fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        writer.delete(self.marker_key(version)).map_err(StoreError::DbError)
+    }
+
     /// Delete every entry whose key starts with `key_prefix`, and the id marker
     /// of each version it held, from `writer`, returning the staged prune.
     /// Nothing becomes visible until the caller's batch commits; settle the
@@ -529,7 +535,7 @@ mod tests {
     }
 
     /// A marker put rides its batch, marks an id no entry names, and moves the
-    /// durable image past it.
+    /// durable image past it; a marker delete rides its batch the same way.
     #[test]
     fn mark_into_commits_with_its_batch() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -544,6 +550,14 @@ mod tests {
         assert!(db.get(marker(0)).unwrap().is_some_and(|value| value.is_empty()), "the marker committed with the batch");
         assert_eq!(map.get(&key(1)).unwrap(), None, "no entry was written");
         assert_eq!(register(&db, &map, &key(1)), 1, "the next registration continues past the marked id");
+
+        // A map opened later resumes past the marked id, until a batch deletes the marker.
+        let mut batch = WriteBatch::default();
+        map.delete_marker_into(&mut BatchDbWriter::new(&mut batch), 0).unwrap();
+        assert!(db.get(marker(0)).unwrap().is_some(), "nothing is deleted before the batch commits");
+        commit(&db, batch);
+        assert_eq!(db.get(marker(0)).unwrap(), None, "the marker is gone");
+        map.delete_marker_into(&mut BatchDbWriter::new(&mut WriteBatch::default()), 9).unwrap();
     }
 
     /// Eight-byte key `hi << 56 | lo`: keys of different `hi` differ in their
