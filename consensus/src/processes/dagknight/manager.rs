@@ -183,7 +183,7 @@ impl<
         version: u64,
         tree: &dyn UmcTreeStore<Hash, SignedWork>,
     ) -> PublishedVersion<Hash, SignedWork> {
-        let extends = tree.resolve_anchor(&self.get_key(coloring.selected_parent)).expect("anchor resolution failed");
+        let extends = tree.resolve_anchor(&self.get_key(coloring.selected_anchor)).expect("anchor resolution failed");
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
         let mut builder = TreeBuilder::begin(tree, self.k, OpenTree { extends, publishes_at: version }, is_ancestor);
         builder.apply_delta(self.state_arrivals(pov_hash, coloring), SignedWork::zero());
@@ -1201,6 +1201,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[c]);
@@ -1581,6 +1582,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
 
@@ -1908,6 +1910,7 @@ mod tests {
             headers_store,
             relations_service,
             reachability_service,
+            bare_tree(),
         );
 
         // D(2) = {3, 4, 6}; q = 1 keeps only the top by descending T = {6}.
@@ -2232,6 +2235,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[x]);
@@ -2330,6 +2334,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[x]);
@@ -2451,7 +2456,6 @@ mod tests {
             "H's open diamond to X yields m as its top-1 packet: blues [h, m]"
         );
     }
-||||||| parent of 1a2d9edf3 ([DK::UMC] Build conflict-zone UMC states at coloring time)
 
     // States at coloring time: the insert wrapper publishes each colored
     // block's UMC state under the id the coloring registration allocated, and
@@ -3030,7 +3034,8 @@ mod anchor_search_probes {
     };
     use crate::processes::dagknight::DagknightCounters;
     use crate::processes::dagknight::protocol::DagknightExecutor;
-    use crate::processes::dagknight::umc_cascade_persistence::MemoryUmcCascadeStore;
+    use crate::processes::dagknight::umc_tree::test_support::test_facade;
+    use kaspa_database::utils::DbLifetime;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
@@ -3636,7 +3641,6 @@ mod anchor_search_probes {
         MemoryConflictZoneColoringStore,
         MemoryHeaderStore,
         MemoryRelationsStore,
-        MemoryUmcCascadeStore,
         MemoryReachabilityStore,
     >;
 
@@ -3990,6 +3994,8 @@ mod anchor_search_probes {
         topology: Topology,
         headers: Arc<MemoryHeaderStore>,
         executor: Executor,
+        /// Keeps the executor's UMC tree database alive.
+        tree_lifetime: DbLifetime,
     }
 
     impl Node {
@@ -4009,6 +4015,7 @@ mod anchor_search_probes {
                 MTReachabilityService::new(reachability.clone()),
             );
             topology_store.insert(h(1), Arc::new(topology.genesis_ghostdag_data())).unwrap();
+            let (tree_lifetime, tree_store) = test_facade();
             let executor = Executor {
                 genesis_hash: h(1),
                 coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
@@ -4016,9 +4023,9 @@ mod anchor_search_probes {
                 reachability_service: MTReachabilityService::new(reachability.clone()),
                 relations_store: relations.clone(),
                 counters: Arc::new(DagknightCounters::new()),
-                umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+                umc_tree_store: tree_store,
             };
-            Self { reachability, relations, topology_store, topology, headers, executor }
+            Self { reachability, relations, topology_store, topology, headers, executor, tree_lifetime }
         }
 
         /// The header blue work of block `i` with `parents`: the blue work of its GHOSTDAG data,

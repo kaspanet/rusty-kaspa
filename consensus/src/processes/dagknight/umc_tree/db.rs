@@ -52,6 +52,12 @@ impl<T, S> DbUmcTreeStore<T, S> {
         }
     }
 
+    /// Reserve the next id off the shared image, in memory only: nothing is durable
+    /// until a batch carrying the id commits.
+    pub(crate) fn reserve_id(&self) -> StoreResult<u64> {
+        self.anchors.reserve()
+    }
+
     /// Commit `batch`, whoever built it.
     pub(crate) fn write(&self, batch: WriteBatch) -> StoreResult<()> {
         self.db.write(batch).map_err(StoreError::DbError)
