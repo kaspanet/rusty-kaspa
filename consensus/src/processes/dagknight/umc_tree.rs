@@ -10,30 +10,44 @@
 //!
 //! The levels:
 //!
-//! * database ([`DbUmcTreeStore`]): rocksdb via the kaspa-database Stores API, fixed-layout zerocopy wire values.
+//! * memory: an exact, unbounded store for tests, keyed as the database level;
+//! * database ([`DbUmcTreeStore`]): rocksdb via the kaspa-database Stores API, fixed-layout zerocopy wire values;
+//! * facade ([`UmcTreeStores`]): bounded caches with transparent DB fallback,
+//!   the production singleton across all k.
 //!
 //! The levels are generic over the leaf value `T` and the score arithmetic
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
 
 mod api;
+mod builder;
+mod cache;
 mod db;
 mod keys;
+#[cfg(test)]
+mod mem;
 mod records;
+mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
+pub use builder::{AncestryProbe, Arrival, DeltaOutcome, OpenTree, TreeBuilder};
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, VersionKey};
 #[cfg(test)]
+pub use mem::MemoryUmcTreeStore;
+#[cfg(test)]
 pub use records::collect_scores;
 pub use records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
+pub use stores::{Capacities, UmcTreeStores};
 
-/// Test helpers for anchored states: the zone and block an anchor key names and
-/// the key built from them.
+/// Test helpers for anchored states: the zone and block an anchor key names, the
+/// key built from them, and a one-leaf state published under a registered key.
 #[cfg(test)]
 pub(crate) mod test_support {
     use kaspa_consensus_core::KType;
+    use kaspa_database::prelude::StoreResult;
     use kaspa_hashes::Hash;
 
+    use super::{OpenTree, TreeBuilder, UmcTreeStore};
     use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
     /// The zone and the block an anchor key names, as `u64` words.
@@ -49,5 +63,15 @@ pub(crate) mod test_support {
     /// Committed anchor key of block `pov` in the zone rooted at `root` at `k`.
     pub(crate) fn anchor_key(input: AnchorInput) -> ConflictZoneColoringKey {
         ConflictZoneColoringKey::new(Hash::from_u64_word(input.root), Hash::from_u64_word(input.pov), input.k, false)
+    }
+
+    /// Publish, from scratch in partition `k`, the one-leaf state a builder
+    /// writes for a tree's first leaf (of value `0`) under `anchor`: register
+    /// the key and publish at its id; returns that id.
+    pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
+        let publishes_at = store.register_version(anchor)?;
+        let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
+        builder.append_leaf(0);
+        builder.publish()
     }
 }

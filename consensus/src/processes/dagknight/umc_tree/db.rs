@@ -51,6 +51,11 @@ impl<T, S> DbUmcTreeStore<T, S> {
             marker: PhantomData,
         }
     }
+
+    /// Commit `batch`, whoever built it.
+    pub(crate) fn write(&self, batch: WriteBatch) -> StoreResult<()> {
+        self.db.write(batch).map_err(StoreError::DbError)
+    }
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {

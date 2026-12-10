@@ -405,11 +405,25 @@ pub(crate) fn decode_metadata(bytes: &[u8]) -> Result<VersionMetadata, String> {
     })
 }
 
+/// Leaf range covered by `r`: `[j << h, (j+1) << h)`.
+#[inline]
+pub(crate) fn bounds(r: NodeRef) -> (u64, u64) {
+    (r.j << r.h, (r.j + 1) << r.h)
+}
+
 /// Child of an internal `parent` on `side` (0 = left, 1 = right), or `None` when absent.
-#[cfg(test)]
 #[inline]
 pub(crate) fn child_of(parent: NodeRef, version: Option<u64>, side: u64) -> Option<NodeRef> {
     version.map(|version| NodeRef { version, h: parent.h - 1, j: parent.j * 2 + side })
+}
+
+/// Minimum of two optional scores, where `None` is +infinity.
+#[inline]
+pub(crate) fn min_opt<S: Score>(a: Option<S>, b: Option<S>) -> Option<S> {
+    match (a, b) {
+        (None, x) | (x, None) => x,
+        (Some(a), Some(b)) => Some(a.min(b)),
+    }
 }
 
 /// Materialize leaf scores plus pending additions held on strict ancestors.
