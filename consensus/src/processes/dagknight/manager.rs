@@ -1,6 +1,5 @@
 use std::{
-    collections::VecDeque,
-    ops::Deref,
+    collections::{BinaryHeap, VecDeque},
     sync::{Arc, OnceLock},
 };
 
@@ -8,8 +7,8 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 
 use kaspa_consensus_core::{
-    BlockHashMap, BlockHashSet, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType,
-    blockhash::{self, BlockHashExtensions, BlockHashes},
+    BlockHashSet, BlueWorkType, HashMapCustomHasher, KType,
+    blockhash::{self, BlockHashes},
 };
 use kaspa_database::prelude::{StoreError, StoreResultUnitExt};
 use kaspa_hashes::Hash;
@@ -29,45 +28,10 @@ use crate::{
     processes::{
         dagknight::{topology_iterator::TopologyIterator, umc_voting::ColoringReader},
         difficulty::calc_work,
-        ghostdag::{
-            mergeset::unordered_mergeset_without_selected_parent,
-            ordering::SortableBlock,
-            protocol::{ColoringOutput, ColoringState},
-        },
+        ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
     },
 };
-
-/// A view of one link of the SP chain walked by [`ConflictZoneManager::check_blue_candidate`].
-///
-/// The zone store's value type [`ColoringData`] is DK-zone-scoped (no interop
-/// with the ghostdag protocol's `GhostdagData`), so the GD protocol's
-/// `ChainBlock` (a reference wrapper over `GhostdagData`) is replaced by this
-/// wrapper over `ColoringData`. The first link borrows the in-flight block
-/// (no copy); the rest own `Arc`s from the store.
-struct ChainBlock<'a> {
-    /// `None` when this link is the new (being-colored) block itself.
-    hash: Option<Hash>,
-    data: ChainBlockData<'a>,
-}
-
-/// The payload of a [`ChainBlock`] (mirrors `kaspa_utils::refs::Refs`, of which
-/// only the `Ref`/`Arc` variants are needed here).
-enum ChainBlockData<'a> {
-    Ref(&'a ColoringData),
-    Arc(Arc<ColoringData>),
-}
-
-impl Deref for ChainBlockData<'_> {
-    type Target = ColoringData;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            ChainBlockData::Ref(r) => r,
-            ChainBlockData::Arc(a) => a,
-        }
-    }
-}
 
 /// Granular lock key for k-colouring operations.
 /// Uniquely identifies a zone's processing context by its conflict genesis,
@@ -109,6 +73,39 @@ fn cleanup_k_colouring_locks() {
     }
 }
 
+/// `take_packet(a, b, q)`: the first `q` yields of the open diamond of `anchor`
+/// relative to `target` (or the whole zone below `tips` for a virtual endpoint). Emits in
+/// descending topology order per the `SortableBlock` rule (ties by larger hash first).
+///
+/// The open diamond is `Future(anchor) ∩ Past(endpoint)`. The endpoint's parents — the maximal
+/// parents of a real block, or the tips for a virtual endpoint — lie inside `Past(endpoint)`, so
+/// they belong to the open diamond in both cases. Only the anchor itself is excluded.
+fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService>(
+    conflict_genesis: Hash,
+    anchor: Hash,
+    tips: &[Hash],
+    q: usize,
+    headers_store: &H,
+    relations_store: &L,
+    reachability_service: &R,
+) -> Vec<Hash> {
+    assert!(
+        tips.iter().all(|&t| reachability_service.is_dag_ancestor_of(conflict_genesis, t)),
+        "take_packet requires every tip to have the conflict genesis as a DAG ancestor"
+    );
+
+    let from = [anchor];
+    let to = tips;
+
+    // The diamond is Future(anchor) ∩ Past(B). What we have available is tips, which are parents of B.
+    // The diamond is then Future(anchor) ∩ (Past(tips) u {tips})
+    let base = TopologyIterator::new(&from, to, headers_store, relations_store, reachability_service).reverse();
+
+    let packet: Vec<Hash> = base.filter(|x| *x != anchor).take(q).collect();
+    assert!(packet.len() <= q, "take_packet must not exceed the requested packet size");
+    packet
+}
+
 // START Copied from GD Manager
 // NOTE: This is a copy from GD Manager right now, but the idea here is that it will update k_colouring to
 // be more in line with what the paper needs
@@ -116,7 +113,7 @@ fn cleanup_k_colouring_locks() {
 pub struct ConflictZoneManager<
     C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader,
-    D: RelationsStoreReader,
+    D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
 > {
     k: KType,
@@ -131,7 +128,7 @@ pub struct ConflictZoneManager<
 impl<
     C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader,
-    D: RelationsStoreReader,
+    D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
 > ConflictZoneManager<C, O, D, R>
 {
@@ -189,13 +186,7 @@ impl<
     pub fn get_selected_parent(&self, pov_hash: Hash) -> Result<Hash, StoreError> {
         let key = self.get_key(pov_hash);
 
-        Ok(self.coloring_store.get_data(key)?.selected_parent)
-    }
-
-    pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.coloring_store.get_data(key)?.blues_anticone_sizes.clone())
+        Ok(self.coloring_store.get_data(key)?.selected_anchor)
     }
 
     pub fn get_data(&self, pov_hash: Hash) -> Result<Arc<ColoringData>, StoreError> {
@@ -204,214 +195,255 @@ impl<
         self.coloring_store.get_data(key)
     }
 
-    pub fn k_colouring(&self, parents: &[Hash], k: KType, custom_selected_parent: Option<Hash>) -> ColoringData {
-        assert!(!parents.is_empty(), "genesis must be added via a call to init");
+    // ========================================================================
+    // Diamond checkpoint-search coloring engine
+    //
+    // Work-weighted anchor search ported from `diamond_manager.rs` (the isolated
+    // reference clone). Unlike the GHOSTDAG-copy `k_colouring` above, this engine
+    // seeds the incumbent from the highest-W maximal parent, runs a heap search
+    // over the maximal parents expanding via parents, forms the open diamond + a
+    // bounded packet (top `q` by topology key), and scores `W(a) + Σ w(P)`.
+    // Two work-based cutoffs prune the search with the guaranteed historical bound
+    // `Δ = (k+1)·u(b)`.
+    // ========================================================================
 
-        // Run the GHOSTDAG parent selection algorithm
-        let selected_parent = custom_selected_parent.unwrap_or(self.find_selected_parent(parents.iter().copied()));
-        // Handle the special case of origin children first
-        if selected_parent.is_origin() {
-            // ORIGIN is always a single parent so both blue score and work should remain zero
-            return ColoringData::new_with_selected_parent(selected_parent, 1); // k is only a capacity hint here
+    /// w(x) = individual PoW from the header bits.
+    fn block_work(&self, x: Hash) -> BlueWorkType {
+        calc_work(self.headers_store.get_bits(x).unwrap())
+    }
+
+    /// Maximal parents of the target: parents that are not a DAG ancestor of another parent.
+    /// Removing redundant parents preserves the target's past; each retained parent has an
+    /// empty open diamond to the target.
+    fn maximal_parents(&self, parents: &[Hash]) -> Vec<Hash> {
+        parents
+            .iter()
+            .copied()
+            .filter(|&p| !parents.iter().any(|&x| x != p && self.reachability_service.is_dag_ancestor_of(p, x)))
+            .collect()
+    }
+
+    /// Agreement predicate (committed mode): `a` agrees with the NCA iff one is a chain
+    /// ancestor of the other. Free mode, or `nca=None` (no NCA given): everything agrees.
+    ///
+    /// As a convenction, if `a` is the root/conflict genesis then we treat it as agreeing
+    /// because indeed for this conflict zone it will agree with any NCA.
+    fn agrees(&self, a: Hash, nca: Option<Hash>) -> bool {
+        self.free_search
+            || a == self.root
+            || nca.is_none()
+            || nca.is_some_and(|n| self.reachability_service.is_chain_ancestor_of(n, a))
+    }
+
+    /// Runs the diamond anchor search as a two-level heap: an outer `max_heap` over
+    /// candidate anchors keyed by the weight `W_k(a)` — the anchor's stored inclusive
+    /// `ColoringData.blue_work`, ties by larger hash first (`SortableBlock`) — and an inner
+    /// `SortableBlock` max-heap per anchor that emits the open-diamond packet in descending
+    /// topology order. Two work-based cutoffs prune the search: a global break on the outer heap's
+    /// peak, and a per-anchor expansion gate bounding `a`'s proper ancestors by `W_k(a) − w(a)`.
+    /// The bound `u = max H(p)` over the target's agreeing maximal parents bounds every packet's
+    /// work, so no full-past scan is needed up front.
+    fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>) {
+        // Maximal parents, filtered by agreement in committed mode (free mode: all agree).
+        // `all_maximal` is also passed to `take_packet` as the tips, so borrow rather than move.
+        let all_maximal = self.maximal_parents(parents);
+        let maximal: Vec<Hash> = all_maximal.iter().copied().filter(|&a| self.agrees(a, nca)).collect();
+        assert!(!maximal.is_empty(), "maximal parents non-empty: the target's parents are always candidates");
+
+        // A single maximal parent needs no search: direct inheritance is optimal and the open
+        // diamond to the target is empty. Gate on `all_maximal` (the target's maximal parents),
+        // not the agreeing subset: a side-branch parent that does not agree still lies in the
+        // target's past and can contribute to a deeper anchor's packet, so the shortcut is only
+        // valid when the target truly has one maximal parent.
+        if all_maximal.len() == 1 {
+            return (all_maximal[0], vec![]);
         }
-        // Initialize new GHOSTDAG block data with the selected parent
-        let mut new_block_data = ColoringData::new_with_selected_parent(selected_parent, k);
-        // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
-        let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
-        for blue_candidate in ordered_mergeset.iter().cloned() {
-            let coloring = self.check_blue_candidate(&new_block_data, blue_candidate, k);
+        // Guaranteed packet-work bound: Δ = q · max H(p) over the target's *agreeing*
+        // maximal parents. H(p) is the max individual work in p's inclusive past within the zone,
+        // maintained per block, so this is a cheap lookup that bounds every packet block's work —
+        // no past scan, no envelope check, no ρ slack. In committed mode only agreeing parents
+        // have zone coloring data (a side-branch parent has none), so the bound is taken over the
+        // agreeing set; free mode / nca=None uses all maximal parents.
+        let u = maximal
+            .iter()
+            .copied()
+            .map(|p| self.get_data(p).map(|cd| cd.historical_max_work).unwrap_or_else(|_| self.block_work(p)))
+            .max()
+            .unwrap_or_default();
+        let gap_bound = Self::gap_bound(q, u);
 
-            if let ColoringOutput::Blue(blue_anticone_size, blues_anticone_sizes) = coloring {
-                // No k-cluster violation found, we can now set the candidate block as blue
-                new_block_data.add_blue(blue_candidate, blue_anticone_size, &blues_anticone_sizes);
-            } else {
-                new_block_data.add_red(blue_candidate);
+        // Seed the incumbent with the highest-weight maximal parent (ties by larger hash first).
+        // The candidate weight is W_k(a): the stored inclusive `blue_work` (own work
+        // included), read directly. The search maximizes W_k(a) + packet work — the candidate
+        // work at the target minus the constant w(b).
+        let p = maximal
+            .iter()
+            .copied()
+            .max_by_key(|x| SortableBlock { blue_work: self.get_data(*x).unwrap().blue_work, hash: *x })
+            .unwrap();
+        let mut best_anchor = p;
+        let mut best_packet = Vec::new();
+        let mut best_value = self.get_blue_work(p).unwrap();
+
+        // Outer heap over candidate anchors, keyed by W_k(a), ties by larger hash first.
+        let mut heap: BinaryHeap<SortableBlock> = BinaryHeap::new();
+        let mut seen: BlockHashSet = BlockHashSet::new();
+        for &candidate_anchor in &maximal {
+            if seen.insert(candidate_anchor) {
+                heap.push(SortableBlock { blue_work: self.get_blue_work(candidate_anchor).unwrap(), hash: candidate_anchor });
             }
         }
 
-        let blue_score = self.get_blue_score(selected_parent).unwrap() + new_block_data.mergeset_blues.len() as u64;
+        while let Some(&SortableBlock { blue_work: peak_work, .. }) = heap.peek() {
+            // Global cutoff: even the best remaining candidate cannot beat the incumbent.
+            if peak_work + gap_bound <= best_value {
+                break;
+            }
+            let SortableBlock { hash: candidate_anchor, .. } = heap.pop().unwrap();
+            // Evaluate the candidate anchor: form the packet from its open diamond,
+            // score W_k(candidate) + packet_work.
+            let candidate_blue_work = self.get_blue_work(candidate_anchor).unwrap();
+            // TODO[DK]: Revisit to optimize for later
+            let packet = take_packet(
+                self.root,
+                candidate_anchor,
+                &all_maximal,
+                q,
+                &*self.headers_store,
+                &self.relations_store,
+                &self.reachability_service,
+            );
+            let packet_work: BlueWorkType = packet.iter().copied().map(|x| self.block_work(x)).sum();
+            let value = candidate_blue_work + packet_work;
+            if value > best_value {
+                best_anchor = candidate_anchor;
+                best_packet = packet;
+                best_value = value;
+            }
 
-        let added_blue_work: BlueWorkType =
-            new_block_data.mergeset_blues.iter().cloned().map(|hash| calc_work(self.headers_store.get_bits(hash).unwrap())).sum();
-        let blue_work: BlueWorkType = self.get_blue_work(selected_parent).unwrap() + added_blue_work;
-
-        new_block_data.finalize_coloring_data(blue_score, blue_work);
-
-        new_block_data
-    }
-
-    fn check_blue_candidate_with_chain_block(
-        &self,
-        new_block_data: &ColoringData,
-        chain_block: &ChainBlock,
-        blue_candidate: Hash,
-        candidate_blues_anticone_sizes: &mut BlockHashMap<KType>,
-        candidate_blue_anticone_size: &mut KType,
-        k: KType,
-    ) -> ColoringState {
-        // If blue_candidate is in the future of chain_block, it means
-        // that all remaining blues are in the past of chain_block and thus
-        // in the past of blue_candidate. In this case we know for sure that
-        // the anticone of blue_candidate will not exceed K, and we can mark
-        // it as blue.
-        //
-        // The new block is always in the future of blue_candidate, so there's
-        // no point in checking it.
-
-        // We check if chain_block is not the new block by checking if it has a hash.
-        if let Some(hash) = chain_block.hash
-            && self.reachability_service.is_dag_ancestor_of(hash, blue_candidate)
-        {
-            return ColoringState::Blue;
-        }
-
-        // Iterate over blue peers and check for k-cluster violations
-        for &peer in chain_block.data.mergeset_blues.iter() {
-            // Skip blocks that are in the past of blue_candidate (since they are not in its anticone)
-            if self.reachability_service.is_dag_ancestor_of(peer, blue_candidate) {
+            // Expansion gate (`W_k(a) − w(a) + Δ > best`): bound a's proper ancestors by
+            // a's strict past — the inclusive `blue_work` minus the anchor's own work.
+            if candidate_blue_work - self.block_work(candidate_anchor) + gap_bound <= best_value {
                 continue;
             }
-
-            // Otherwise, peer must be in the anticone of blue_candidate, so we check for k limits.
-            // Note that peer cannot be in the future of blue_candidate because we process the mergeset
-            // in past-to-future topological order, so even if chain_block == new_block, an existing blue
-            // cannot be in the future of a candidate blue
-
-            let peer_blue_anticone_size = self.blue_anticone_size(peer, new_block_data);
-            candidate_blues_anticone_sizes.insert(peer, peer_blue_anticone_size);
-
-            *candidate_blue_anticone_size += 1;
-            if *candidate_blue_anticone_size > k {
-                // k-cluster violation: The candidate's blue anticone exceeded k
-                return ColoringState::Red;
-            }
-
-            if peer_blue_anticone_size == k {
-                // k-cluster violation: A block in candidate's blue anticone already
-                // has k blue blocks in its own anticone
-                return ColoringState::Red;
-            }
-
-            // This is a sanity check that validates that a blue
-            // block's blue anticone is not already larger than K.
-            assert!(peer_blue_anticone_size <= k, "found blue anticone larger than K");
-            // [Crescendo]: this ^ is a valid assert since we are increasing k. Had we decreased k, this line would
-            //              need to be removed and the condition above would need to be changed to >= k
-        }
-
-        ColoringState::Pending
-    }
-
-    /// Returns the blue anticone size of `block` from the worldview of `context`.
-    /// Expects `block` to be in the blue set of `context`
-    fn blue_anticone_size(&self, block: Hash, context: &ColoringData) -> KType {
-        let mut current_blues_anticone_sizes = HashKTypeMap::clone(&context.blues_anticone_sizes);
-        let mut current_selected_parent = context.selected_parent;
-        loop {
-            if let Some(size) = current_blues_anticone_sizes.get(&block) {
-                return *size;
-            }
-
-            // if current_selected_parent == self.genesis_hash || current_selected_parent == blockhash::ORIGIN {
-            //     panic!("block {block} is not in blue set of the given context");
-            // }
-
-            current_blues_anticone_sizes = self.get_blues_anticone_sizes(current_selected_parent).unwrap();
-            current_selected_parent = self.get_selected_parent(current_selected_parent).unwrap();
-        }
-    }
-
-    fn check_blue_candidate(&self, new_block_data: &ColoringData, blue_candidate: Hash, k: KType) -> ColoringOutput {
-        // The maximum length of new_block_data.mergeset_blues can be K+1 because
-        // it contains the selected parent.
-        if new_block_data.mergeset_blues.len() as KType == k + 1 {
-            return ColoringOutput::Red;
-        }
-
-        let mut candidate_blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
-        // Iterate over all blocks in the blue past of the new block that are not in the past
-        // of blue_candidate, and check for each one of them if blue_candidate potentially
-        // enlarges their blue anticone to be over K, or that they enlarge the blue anticone
-        // of blue_candidate to be over K.
-        let mut chain_block = ChainBlock { hash: None, data: ChainBlockData::Ref(new_block_data) };
-        let mut candidate_blue_anticone_size: KType = 0;
-
-        loop {
-            let state = self.check_blue_candidate_with_chain_block(
-                new_block_data,
-                &chain_block,
-                blue_candidate,
-                &mut candidate_blues_anticone_sizes,
-                &mut candidate_blue_anticone_size,
-                k,
-            );
-
-            match state {
-                ColoringState::Blue => return ColoringOutput::Blue(candidate_blue_anticone_size, candidate_blues_anticone_sizes),
-                ColoringState::Red => return ColoringOutput::Red,
-                ColoringState::Pending => (), // continue looping
-            }
-
-            chain_block = ChainBlock {
-                hash: Some(chain_block.data.selected_parent),
-                data: ChainBlockData::Arc(self.get_data(chain_block.data.selected_parent).unwrap()),
+            // Enqueue the candidate anchor's parents (filtered by agreement in committed mode).
+            for &p in self.relations_store.get_parents(candidate_anchor).unwrap().iter() {
+                if self.agrees(p, nca) && seen.insert(p) {
+                    heap.push(SortableBlock { hash: p, blue_work: self.get_blue_work(p).unwrap() });
+                }
             }
         }
+
+        (best_anchor, best_packet)
     }
 
-    fn sort_blocks(&self, blocks: impl IntoIterator<Item = Hash>) -> Vec<Hash> {
-        let mut sorted_blocks: Vec<Hash> = blocks.into_iter().collect();
-        sorted_blocks.sort_by_cached_key(|block| SortableBlock {
-            hash: *block,
-            blue_work: self.headers_store.get_header(*block).unwrap().blue_work,
-        });
-        sorted_blocks
+    /// The guaranteed search-cutoff bound `Δ = q · u`, where `u` is the max individual work
+    /// in the target's past (`max H(p)`). Every packet block lies in that past, so `q·u`
+    /// bounds every packet's work exactly — no ρ slack or envelope check required.
+    fn gap_bound(q: usize, u: BlueWorkType) -> BlueWorkType {
+        u * q as u64
     }
 
-    pub fn ordered_mergeset_without_selected_parent(&self, selected_parent: Hash, parents: &[Hash]) -> Vec<Hash> {
-        self.sort_blocks(self.unordered_mergeset_without_selected_parent(selected_parent, parents))
+    /// The diamond coloring's selected-anchor logic: runs the anchor search over the target's
+    /// maximal parents (filtered by agreement with `nca`) and returns the best anchor together
+    /// with its packet.
+    pub fn find_selected_anchor(&self, parents: &[Hash], k: KType, nca: Option<Hash>) -> (Hash, Vec<Hash>) {
+        assert!(!parents.is_empty(), "genesis must be added via a call to init");
+
+        let q = (k + 1) as usize;
+
+        // The search is fully lazy (two-level heap); it needs no up-front past materialization.
+        // Free search (nca=None) considers every ancestor; committed search filters by agreement.
+        // Both run the same full anchor search — the free recurrence maximizes over all
+        // ancestor anchors, not just the max-work parent (the one-parent shortcut is handled
+        // inside `run_anchor_search`).
+        self.run_anchor_search(q, parents, nca)
     }
 
-    pub fn unordered_mergeset_without_selected_parent(&self, selected_parent: Hash, parents: &[Hash]) -> BlockHashSet {
-        unordered_mergeset_without_selected_parent(&self.relations_store, &self.reachability_service, selected_parent, parents)
+    /// Applies the diamond coloring logic, producing a [`ColoringData`] record for the target.
+    ///
+    /// The anchor and its packet are fixed by the caller (via [`Self::find_selected_anchor`]); this
+    /// partitions the target's past into blues/reds. `current_hash` is the block being colored —
+    /// `None` for a virtual endpoint, whose `H` is the max over its tips.
+    ///
+    /// In committed mode `nca` bounds the agreeing-parent set used for `historical_max_work`:
+    /// only agreeing maximal parents contribute (a side-branch parent outside the agreeing set has
+    /// no zone coloring data and must not be read). Free mode / `nca=None` uses all maximal parents.
+    pub fn diamond_coloring(
+        &self,
+        parents: &[Hash],
+        anchor: Hash,
+        packet: Vec<Hash>,
+        current_hash: Option<Hash>,
+        nca: Option<Hash>,
+    ) -> ColoringData {
+        assert!(!parents.is_empty(), "genesis must be added via a call to init");
+
+        let tips = self.maximal_parents(parents);
+
+        // The target's past, in ascending topological order (preserves reds order). Bounded at
+        // `self.root`: the pre-zone part cancels in the reds subtraction below.
+        let from = [self.root];
+        let to: Vec<Hash> = tips.clone();
+
+        // Past(B) \ Past(anchor) \ {anchor}. Traversed in reverse (tips-seeded) so that
+        // the anticone of anchor is included in the traversal
+        let mergeset: Vec<Hash> =
+            TopologyIterator::new(&from, &to, &*self.headers_store, &self.relations_store, &self.reachability_service)
+                .skip_traversal(|&hash| self.reachability_service.is_dag_ancestor_of(hash, anchor))
+                .reverse()
+                .collect();
+        // Preserve consensus order of blues and reds. Packet and mergeset are assumed to beconstructed using reverse topological iteration.
+        let blues = BlockHashes::new(std::iter::once(anchor).chain(packet.iter().rev().copied()).collect());
+
+        let reds: Vec<Hash> = mergeset.iter().rev().copied().filter(|x| !blues.contains(x)).collect();
+
+        let anchor_cd = self.get_data(anchor).unwrap();
+        // Inclusive record semantics (reference `score`): the record covers the whole blue set.
+        // The anchor's record is already inclusive, so add the packet's work and the endpoint's
+        // own contribution — a real block adds itself (+1 score, +w(x) work); a virtual endpoint
+        // contributes nothing beyond the anchor's set and the packet.
+        let packet_work: BlueWorkType = packet.iter().copied().map(|x| self.block_work(x)).sum();
+        let (own_score, own_work) = match current_hash {
+            // For regular merging blocks
+            Some(x) => (1_u64, self.block_work(x)),
+            // For virtual
+            None => (0_u64, BlueWorkType::ZERO),
+        };
+        let blue_score = anchor_cd.blue_score + packet.len() as u64 + own_score;
+        let blue_work = anchor_cd.blue_work + packet_work + own_work;
+
+        // H(x) = max(w(x), max H(p) over parents). A virtual endpoint has no own work,
+        // so its H is the max over its tips. In committed mode only agreeing maximal parents
+        // contribute (a side-branch parent outside the agreeing set has no zone coloring data);
+        // free mode / nca=None uses all maximal parents. A non-maximal parent is an ancestor of a
+        // maximal one, so its H is no larger.
+        let h_tips: Vec<Hash> = tips.iter().copied().filter(|&a| self.agrees(a, nca)).collect();
+        let historical_max_work = std::iter::once(current_hash.map(|x| self.block_work(x)).unwrap_or_default())
+            .chain(h_tips.iter().copied().map(|p| self.get_data(p).unwrap().historical_max_work))
+            .max()
+            .unwrap_or_default();
+
+        ColoringData::new(blue_score, blue_work, anchor, BlockHashes::new(blues.to_vec()), BlockHashes::new(reds), historical_max_work)
     }
 
     pub fn is_free_search(&self) -> bool {
         self.free_search
     }
 
-    pub fn find_selected_parent(&self, parents: impl IntoIterator<Item = Hash>) -> Hash {
-        let selected_parent = parents
-            .into_iter()
-            .filter_map(|parent| self.get_blue_work(parent).map(|blue_work| SortableBlock { hash: parent, blue_work }).ok())
-            .max()
-            .unwrap()
-            .hash;
-
-        if !self.free_search {
-            assert!(
-                self.reachability_service.is_chain_ancestor_of(self.root, selected_parent),
-                "conflict genesis {} not a chain ancestor of selected parent {}",
-                self.root,
-                selected_parent
-            );
-        };
-
-        selected_parent
-    }
-
     pub fn init_root(&self) {
         if !self.has(self.root) {
+            let cg_work = self.block_work(self.root);
             self.insert(
                 self.root,
                 Arc::new(ColoringData::new(
-                    0,
-                    Default::default(),
+                    1,       // blue_score: |{root}| = 1 (the reference root record)
+                    cg_work, // blue_work: W(root) = w(root), inclusive record semantics
                     blockhash::ORIGIN,
+                    BlockHashes::new(vec![self.root]),
                     BlockHashes::new(Vec::new()),
-                    BlockHashes::new(Vec::new()),
-                    HashKTypeMap::new(BlockHashMap::new()),
+                    cg_work, // H(root) = w(root): the conflict genesis initializes the running max
                 )),
             )
             .idempotent()
@@ -485,28 +517,23 @@ impl<
 
                 let parents = &self.relations_store.get_parents(current_hash).unwrap();
 
-                // For free_search, select from all parents; for committed search, only from agreeing parents
-                let selected_parent = if self.free_search {
-                    self.find_selected_parent(parents.iter().copied())
+                // The block's own next chain ancestor above the root bounds its
+                // agreeing-anchor set (per-block NCA) in committed mode. Free mode
+                // applies no filter — the engine considers every ancestor.
+                let nca = if self.free_search {
+                    None
                 } else {
-                    // The block's own next chain ancestor above the root bounds its
-                    // agreeing-parent set (per-block NCA).
                     let next_chain_ancestor_of_current = self.reachability_service.get_next_chain_ancestor(current_hash, self.root);
-                    let agreeing_parents = parents
-                        .iter()
-                        .copied()
-                        .filter(|&p| {
-                            next_chain_ancestor_of_current == current_hash
-                                || self.reachability_service.is_chain_ancestor_of(next_chain_ancestor_of_current, p)
-                        })
-                        .collect::<Vec<_>>();
-
-                    self.committed_coloring_sanity_check(current_hash, parents, &agreeing_parents, tips, &last_known_tips);
-
-                    self.find_selected_parent(agreeing_parents.iter().copied())
+                    Some(next_chain_ancestor_of_current)
                 };
 
-                let current_gd = self.k_colouring(parents, self.k, Some(selected_parent));
+                // The diamond's candidate set: maximal parents filtered by agreement.
+                let candidates = self.maximal_parents(parents).into_iter().filter(|&a| self.agrees(a, nca)).collect::<Vec<_>>();
+
+                self.sanity_check(current_hash, parents, &candidates, tips, &last_known_tips);
+
+                let (anchor, packet) = self.find_selected_anchor(parents, self.k, nca);
+                let current_gd = self.diamond_coloring(parents, anchor, packet, Some(current_hash), nca);
 
                 self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
             });
@@ -521,24 +548,17 @@ impl<
     /// Diagnostic sanity checks for a block being colored. These do not affect the coloring logic;
     /// they only catch processing errors (e.g. a missing parent's coloring data) early, with a
     /// detailed panic message for diagnosis.
-    fn committed_coloring_sanity_check(
-        &self,
-        current_hash: Hash,
-        parents: &[Hash],
-        agreeing_parents: &[Hash],
-        tips: &[Hash],
-        last_known_tips: &[Hash],
-    ) {
+    fn sanity_check(&self, current_hash: Hash, parents: &[Hash], candidates: &[Hash], tips: &[Hash], last_known_tips: &[Hash]) {
         assert!(
-            !agreeing_parents.is_empty(),
-            "Expected at least one agreeing parent | current: {:#?} | parents: {:#?}",
+            !candidates.is_empty(),
+            "Expected at least one agreeing anchor candidate | current: {:#?} | parents: {:#?}",
             current_hash,
             parents
         );
 
-        // All agreeing parents on the chain path towards one of the tips must have coloring data;
+        // All anchor candidates on the chain path towards one of the tips must have coloring data;
         // finding one without it means an error in processing and must be diagnosed.
-        if let Some(&parent) = agreeing_parents
+        if let Some(&parent) = candidates
             .iter()
             .find(|&&parent| !self.has(parent) && tips.iter().any(|&tip| self.reachability_service.is_chain_ancestor_of(parent, tip)))
         {
@@ -551,15 +571,15 @@ impl<
                 },
             );
             panic!(
-                "cg: {} | k: {} | fs: {} | last_known_tips: {:?} | Expected agreeing parent to have coloring data | current: {:#?} | missing_parent: {:#?} | curr_parents: {:#?} | tips: {:?}",
+                "cg: {} | k: {} | fs: {} | last_known_tips: {:?} | Expected agreeing anchor candidate to have coloring data | current: {:#?} | missing_parent: {:#?} | curr_parents: {:#?} | tips: {:?}",
                 self.root, self.k, self.free_search, last_known_tips, current_hash, parent, parents, tips
             );
         };
 
-        if !agreeing_parents.iter().any(|&parent| self.has(parent)) {
+        if !candidates.iter().any(|&parent| self.has(parent)) {
             panic!(
-                "cg: {} | k: {} | fs: {} | last_known_tips: {:?} | no agreeing parent with data | current: {:#?} | agreeing_parents: {:#?} | tips: {:?}",
-                self.root, self.k, self.free_search, last_known_tips, current_hash, agreeing_parents, tips
+                "cg: {} | k: {} | fs: {} | last_known_tips: {:?} | no agreeing anchor candidate with data | current: {:#?} | candidates: {:#?} | tips: {:?}",
+                self.root, self.k, self.free_search, last_known_tips, current_hash, candidates, tips
             );
         }
     }
@@ -568,7 +588,7 @@ impl<
 impl<
     C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader,
-    D: RelationsStoreReader,
+    D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
 > ColoringReader for ConflictZoneManager<C, O, D, R>
 {
@@ -586,7 +606,8 @@ mod tests {
         relations::MemoryRelationsStore,
     };
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
-    use kaspa_consensus_core::blockhash::ORIGIN;
+    use itertools::Itertools;
+    use kaspa_consensus_core::blockhash::{BlockHashExtensions, ORIGIN};
     use kaspa_consensus_core::header::Header;
     use kaspa_math::Uint192;
     use parking_lot::RwLock;
@@ -801,7 +822,7 @@ mod tests {
             (hash_y, hash_z),
             (hash_x, hash_y),
         ] {
-            let cd = ColoringData::new_with_selected_parent(selected_parent, 0);
+            let cd = ColoringData::new_with_selected_anchor(selected_parent, 0);
             manager_committed.insert(hash, Arc::new(cd.clone())).unwrap();
             manager_free.insert(hash, Arc::new(cd)).unwrap();
         }
@@ -931,17 +952,134 @@ mod tests {
         manager_committed.fill_zone_data(&tips);
         manager_free.fill_zone_data(&tips);
 
-        // Get X's selected parent from both managers
-        let committed_sp = manager_committed.get_selected_parent(hash_x).unwrap();
-        let free_sp = manager_free.get_selected_parent(hash_x).unwrap();
+        // Get X's anchor from both managers (the diamond coloring stores the anchor in
+        // `selected_parent`; `get_selected_parent` returns it).
+        let committed_anchor = manager_committed.get_selected_parent(hash_x).unwrap();
+        let free_anchor = manager_free.get_selected_parent(hash_x).unwrap();
 
-        assert_eq!(committed_sp, hash_y, "In committed search, X's selected parent must be Y (the only agreeing parent)");
-
-        // In free search, X can select any parent and is expected to select C due to higher blue work (even if not agreeing)
+        // In committed search, X's NCA is Y, so only Y agrees — the diamond search anchors X at Y.
         assert_eq!(
-            free_sp, hash_c,
-            "In free search, X's selected parent should be C (selected from all parents, wins by higher work)"
+            committed_anchor, hash_y,
+            "In committed search, X's anchor must be Y (the only maximal parent agreeing with X's NCA)"
         );
+
+        // In free search every maximal parent agrees; the diamond search scores C's open diamond
+        // to X higher than Y's, so X anchors at C (even though C is not on X's committed chain).
+        assert_eq!(
+            free_anchor, hash_c,
+            "In free search, X's anchor should be C (the diamond search finds C's open diamond to X scores higher than Y's)"
+        );
+    }
+
+    /// Demonstrate how even when there is a single agreeing maximal parent, it's possible
+    /// to choose an ancestor of that single agreeing maximal parent that scores higher
+    /// than the agreeing parent itself.
+    ///
+    /// Topology (selected parents on the chain edges):
+    ///
+    /// ```text
+    ///        g            <- conflict genesis (root)
+    ///       / \
+    ///      a   y
+    ///     / \ /
+    ///    b   z            <- z's parents are [a, y], selected parent y
+    ///     \ /
+    ///      c              <- c's parents are [b, z], selected parent b
+    /// ```
+    ///
+    /// Chain: c -> b -> a -> g and z -> y -> g. C's NCA is therefore a, so only b agrees:
+    /// `maximal == [b]` (len 1, shortcut fires) while `all_maximal == [b, z]` (len 2).
+    #[test]
+    fn test_find_better_ancestor_when_one_agreeing_parent() {
+        let g: Hash = 1_u64.into(); // conflict genesis
+        let a: Hash = 2_u64.into();
+        let y: Hash = 3_u64.into();
+        let b: Hash = 4_u64.into();
+        let z: Hash = 5_u64.into();
+        let c: Hash = 6_u64.into();
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations_store = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations_store);
+            builder.init();
+            builder.add_block(DagBlock::new(g, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(a, vec![g]), g);
+            builder.add_block_with_selected_parent(DagBlock::new(y, vec![g]), g);
+            builder.add_block_with_selected_parent(DagBlock::new(b, vec![a]), a);
+            builder.add_block_with_selected_parent(DagBlock::new(z, vec![a, y]), y);
+            builder.add_block_with_selected_parent(DagBlock::new(c, vec![b, z]), b);
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        {
+            // Equal individual work for every block (same bits) so the comparison isolates the
+            // packet effect: A's open diamond {B, Z} adds two blocks of work that B's empty
+            // packet cannot match.
+            let set_header = |hash: Hash, parents: Vec<Hash>| {
+                let mut header = Header::from_precomputed_hash(hash, parents);
+                header.bits = 0x207fffff;
+                headers_store.insert(Arc::new(header));
+            };
+            set_header(g, vec![]);
+            set_header(a, vec![g]);
+            set_header(y, vec![g]);
+            set_header(b, vec![a]);
+            set_header(z, vec![a, y]);
+            set_header(c, vec![b, z]);
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations_store, reachability_service.clone(), g);
+
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+
+        // Committed manager rooted at the conflict genesis g, k = 1 (so q = k + 1 = 2).
+        let manager = ConflictZoneManager::new(
+            1,
+            g,
+            coloring_store,
+            headers_store.clone(),
+            relations_service.clone(),
+            reachability_service.clone(),
+        );
+        manager.init_root();
+        manager.fill_zone_data(&[c]);
+
+        // C's parents are B and Z; C's NCA is A, so only B agrees.
+        let parents: Vec<Hash> = manager.relations_store.get_parents(c).unwrap().iter().copied().collect();
+        assert_eq!(parents.len(), 2, "C must have two maximal parents");
+        let nca = manager.reachability_service.get_next_chain_ancestor(c, manager.root);
+        assert_eq!(nca, a, "C's NCA is A, the chain child of the conflict genesis on C's chain");
+
+        // C has two maximal parents, so the shortcut (gated on all_maximal.len() == 1) does not
+        // fire. The search runs and anchors C at the deeper ancestor A — the single agreeing
+        // parent B is no longer taken on faith — collecting the open diamond {B, Z}.
+        let (anchor, packet) = manager.find_selected_anchor(&parents, 1, Some(nca));
+        assert_eq!(anchor, a, "the search anchors C at the deeper ancestor A, not the single agreeing parent B");
+        // Equal individual work, so the tie is broken by the reverse-topological (larger-hash-first)
+        // order: Z (5) precedes B (4).
+        assert_eq!(packet, vec![z, b], "the packet is C's open diamond to A: Z and B, ties broken larger-hash-first");
+
+        // But anchoring at A — reachable through B — collects the open diamond {B, Z} and scores
+        // strictly higher. value(a) = W(a) + packet_work(a), scored exactly as the search does.
+        let value_of = |anchor: Hash| -> BlueWorkType {
+            let packet = take_packet(
+                manager.root,
+                anchor,
+                &parents,
+                2,
+                &*manager.headers_store,
+                &manager.relations_store,
+                &manager.reachability_service,
+            );
+            let packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
+            manager.get_data(anchor).unwrap().blue_work + packet_work
+        };
+        let value_a = value_of(a);
+        let value_b = value_of(b);
+        assert!(value_a > value_b, "anchoring C at A (value {value_a}) must beat the shortcut's anchor B (value {value_b})");
     }
 
     /// (id, parents, blue_work, bits, blue_score, daa_score, selected_parent)
@@ -1199,7 +1337,8 @@ mod tests {
         for block in [r, b, b1, a, a1, a2] {
             assert!(czm.has(block), "block {block:?} must be colored by the whole-zone fill");
         }
-        // SP selection is per-block NCA: the cross-referencing a1 still picks a (not b1).
+        // Anchor selection is per-block NCA: the cross-referencing a1 still anchors at a
+        // (not b1), because only a agrees with a1's NCA in committed mode.
         assert_eq!(czm.get_selected_parent(b1).unwrap(), b);
         assert_eq!(czm.get_selected_parent(a1).unwrap(), a);
         assert_eq!(czm.get_selected_parent(a2).unwrap(), a1);
@@ -1208,7 +1347,7 @@ mod tests {
     fn lkt_snapshot<
         C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
         O: HeaderStoreReader,
-        D: RelationsStoreReader,
+        D: RelationsStoreReader + Clone,
         R: ReachabilityStoreReader + Clone,
     >(
         czm: &ConflictZoneManager<C, O, D, R>,
@@ -1216,5 +1355,654 @@ mod tests {
         zone_tips: &[Hash],
     ) -> (Vec<Hash>, Vec<Hash>) {
         (czm.find_last_known_tips(lkt_tips).0, czm.find_last_known_tips(zone_tips).0)
+    }
+
+    /// The DFS anchor search must select an optimal anchor: its value `W(a) + packet_work`
+    /// equals the maximum over every candidate in the past (brute force), and its packet matches
+    /// the recompute for the chosen anchor. Free mode (`nca = None`) so every candidate agrees.
+    #[test]
+    fn test_run_anchor_search_matches_bruteforce() {
+        use crate::processes::reachability::tests::r#gen::generate_complex_dag;
+
+        const K: KType = 3;
+        let (genesis, blocks) = generate_complex_dag(0.4, 10.0, 40);
+
+        let to_hash = |id: u64| Hash::from_u64_word(id);
+        let genesis_hash = to_hash(genesis);
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(genesis_hash));
+            for (id, parents) in &blocks {
+                let hash = to_hash(*id);
+                let parents_h: Vec<Hash> = parents.iter().copied().map(to_hash).collect();
+                builder.add_block(DagBlock::new(hash, parents_h));
+            }
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        {
+            let mut genesis_header = Header::from_precomputed_hash(genesis_hash, vec![]);
+            genesis_header.bits = 0x207fffff;
+            headers_store.insert(Arc::new(genesis_header));
+            for (id, parents) in &blocks {
+                let hash = to_hash(*id);
+                let parents_h: Vec<Hash> = parents.iter().copied().map(to_hash).collect();
+                let mut header = Header::from_precomputed_hash(hash, parents_h);
+                header.bits = 0x207fffff;
+                headers_store.insert(Arc::new(header));
+            }
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), genesis_hash);
+
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+
+        let manager = ConflictZoneManager::new(
+            K,
+            genesis_hash,
+            coloring_store.clone(),
+            headers_store.clone(),
+            relations_service.clone(),
+            reachability_service.clone(),
+        );
+        manager.init_root();
+
+        let tips: Vec<Hash> = blocks
+            .iter()
+            .map(|(id, _)| to_hash(*id))
+            .filter(|hash| !blocks.iter().any(|(_, parents)| parents.iter().copied().map(to_hash).any(|p| &p == hash)))
+            .collect();
+
+        manager.fill_zone_data(&tips);
+
+        // Pick a target block. The search is lazy; the past is materialized here only for the
+        // brute-force comparison.
+        let target = tips[0];
+        let parents: Vec<Hash> = manager.relations_store.get_parents(target).unwrap().iter().copied().collect();
+        let q = (K + 1) as usize;
+        // The target's past (bounded at the zone root), for the brute-force comparison.
+        let from = [manager.root];
+        let past: Vec<Hash> =
+            TopologyIterator::new(&from, &[target], &*manager.headers_store, &manager.relations_store, &manager.reachability_service)
+                .filter(|x| *x != target)
+                .collect();
+
+        // Two-heap result (free mode: nca = None, so every candidate agrees).
+        let (anchor, packet) = manager.run_anchor_search(q, &parents, None);
+
+        // Brute force: the best value over every candidate in the past, on the scale
+        // W_k(a) + packet work, where W_k(a) is the anchor's stored inclusive blue_work.
+        let mut best_value = BlueWorkType::default();
+        for &a in &past {
+            let wa = manager.get_data(a).unwrap().blue_work;
+            let packet = take_packet(
+                manager.root,
+                a,
+                &parents,
+                q,
+                &*manager.headers_store,
+                &manager.relations_store,
+                &manager.reachability_service,
+            );
+            let packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
+            best_value = best_value.max(wa + packet_work);
+        }
+
+        // The two-heap anchor must achieve the brute-force best value, and its packet must match recompute.
+        let anchor_wa = manager.get_data(anchor).unwrap().blue_work;
+        let anchor_packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
+        assert_eq!(anchor_wa + anchor_packet_work, best_value, "two-heap anchor is not optimal");
+
+        let expected_packet = take_packet(
+            manager.root,
+            anchor,
+            &parents,
+            q,
+            &*manager.headers_store,
+            &manager.relations_store,
+            &manager.reachability_service,
+        );
+        assert_eq!(packet, expected_packet, "two-heap packet does not match recompute for the chosen anchor");
+    }
+
+    /// For any coloring, where B extends the coloring of A, the extended coloring must satisfy:
+    /// - {blues ∩ reds} = ∅
+    /// - {blues ∪ reds} = Past(B) \ Past(A) = Past(B) ∩ Antipast(A)
+    /// - blues and reds are in consensus order
+    ///
+    /// This test exercises that required property. Random DAG is intentional to ensure the property
+    /// is respected on any topology.
+    #[test]
+    fn test_coloring_partition_property() {
+        use crate::processes::reachability::tests::r#gen::generate_complex_dag;
+
+        const K: KType = 5;
+        let (genesis, blocks) = generate_complex_dag(0.4, 10.0, 50);
+
+        let to_hash = |id: u64| Hash::from_u64_word(id);
+        let root = to_hash(genesis);
+
+        let all_hashes: Vec<Hash> = std::iter::once(root).chain(blocks.iter().map(|(id, _)| to_hash(*id))).collect();
+
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(root));
+            for (id, parents) in &blocks {
+                let hash = to_hash(*id);
+                let parents_h: Vec<Hash> = parents.iter().copied().map(to_hash).collect();
+                builder.add_block(DagBlock::new(hash, parents_h));
+            }
+        }
+        {
+            let mut root_header = Header::from_precomputed_hash(root, vec![]);
+            root_header.bits = 0x207fffff;
+            root_header.blue_work = BlueWorkType::from_u64(genesis);
+            headers_store.insert(Arc::new(root_header));
+            for (id, parents) in &blocks {
+                let hash = to_hash(*id);
+                let parents_h: Vec<Hash> = parents.iter().copied().map(to_hash).collect();
+                let mut header = Header::from_precomputed_hash(hash, parents_h);
+                header.bits = 0x207fffff;
+                header.blue_work = BlueWorkType::from_u64(*id);
+                headers_store.insert(Arc::new(header));
+            }
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), root);
+
+        let manager = ConflictZoneManager::with_free_search(
+            K,
+            root,
+            coloring_store,
+            headers_store,
+            relations_service,
+            reachability_service.clone(),
+            true,
+        );
+
+        // Tips = the zone blocks that are no other block's parent.
+        let tips: Vec<Hash> = all_hashes
+            .iter()
+            .copied()
+            .filter(|hash| !blocks.iter().any(|(_, parents)| parents.iter().copied().map(to_hash).any(|p| p == *hash)))
+            .collect();
+        assert!(!tips.is_empty(), "zone must have at least one tip");
+
+        manager.fill_zone_data(&tips);
+
+        // The zone: every block in the future of the root (inclusive).
+        let zone: BlockHashSet = all_hashes.iter().copied().filter(|&x| reachability_service.is_dag_ancestor_of(root, x)).collect();
+        assert_eq!(zone.len(), all_hashes.len(), "every generated block must lie in the zone");
+
+        // Strict past of x, restricted to the zone.
+        let past_of = |x: Hash| -> BlockHashSet {
+            zone.iter().copied().filter(|&y| y != x && reachability_service.is_dag_ancestor_of(y, x)).collect()
+        };
+
+        for &b in &all_hashes {
+            if b == root {
+                continue; // The conflict genesis extends no coloring; it is the base case.
+            }
+            let cd = manager.get_data(b).unwrap_or_else(|e| panic!("block {b:?} must be colored: {e}"));
+            let blues: BlockHashSet = cd.blues.iter().copied().collect();
+            let reds: BlockHashSet = cd.reds.iter().copied().collect();
+            let a = cd.selected_anchor;
+
+            // 1. Disjointness: blues and reds never overlap.
+            let overlap = &blues & &reds;
+            assert!(overlap.is_empty(), "block {b:?} (anchor {a:?}): blues ∩ reds = {overlap:?}");
+
+            // 2. Coverage: blues ∪ reds == Past(b) \ Past(a)  (= Past(b) ∩ Antipast(a)).
+            let expected = &past_of(b) - &past_of(a);
+            let actual = &blues | &reds;
+            assert_eq!(
+                actual,
+                expected,
+                "block {b:?} (anchor {a:?}): blues ∪ reds ≠ Past(b) \\ Past(a); missing {:?}, extra {:?}",
+                &expected - &actual,
+                &actual - &expected
+            );
+
+            // 3. Consensus Order: blues and reds are in consensus order
+            cd.blues.iter().tuple_windows().for_each(|(&i, &j)| {
+                assert!(
+                    !reachability_service.is_dag_ancestor_of(j, i),
+                    "BLUES | {j} is an unexpected ancestor of {i} | not in consensus order"
+                );
+            });
+            cd.reds.iter().tuple_windows().for_each(|(&i, &j)| {
+                assert!(
+                    !reachability_service.is_dag_ancestor_of(j, i),
+                    "REDS | {j} is an unexpected ancestor of {i} | not in consensus order"
+                );
+            });
+        }
+    }
+
+    /// The `OpenDiamondIterator` yields the open diamond of `anchor` relative to the target in
+    /// descending topology order, pruning branches outside the anchor's future. Worked example:
+    /// 1<-2<-3<-4<-5, 2<-6<-5; anchor 2, target 5.
+    #[test]
+    fn test_open_diamond_worked_example() {
+        let to_hash = |id: u64| Hash::from_u64_word(id);
+        let genesis = to_hash(1);
+        let b2 = to_hash(2);
+        let b3 = to_hash(3);
+        let b4 = to_hash(4);
+        let b5 = to_hash(5);
+        let b6 = to_hash(6);
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(genesis));
+            builder.add_block(DagBlock::new(b2, vec![genesis]));
+            builder.add_block(DagBlock::new(b3, vec![b2]));
+            builder.add_block(DagBlock::new(b4, vec![b3]));
+            builder.add_block(DagBlock::new(b6, vec![b2]));
+            builder.add_block(DagBlock::new(b5, vec![b4, b6]));
+        }
+
+        // Distinct topology keys so the descending-T order is unambiguous: 1->1, 2->2, 3->3, 4->4, 5->5, 6->6.
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        {
+            let set_work = |h: Hash, w: u64, parents: Vec<Hash>| {
+                let mut header = Header::from_precomputed_hash(h, parents);
+                header.blue_work = BlueWorkType::from_u64(w);
+                headers_store.insert(Arc::new(header));
+            };
+            set_work(genesis, 1, vec![]);
+            set_work(b2, 2, vec![genesis]);
+            set_work(b3, 3, vec![b2]);
+            set_work(b4, 4, vec![b3]);
+            set_work(b6, 6, vec![b2]);
+            set_work(b5, 5, vec![b4, b6]);
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), genesis);
+
+        // Target 5's parents are [4, 6]. The open diamond of anchor 2 relative to target 5 is
+        // D(2) = Future(2) ∩ Past(5) = {3, 4, 6}. Descending T: 6 (T=6), 4 (T=4), 3 (T=3).
+        let from = [b2];
+        let to = [b5];
+        let iter = TopologyIterator::new(&from, &to, &*headers_store, &relations_service, &reachability_service)
+            .reverse()
+            .filter(|x| *x != b2 && *x != b5);
+        let result: Vec<Hash> = iter.collect();
+        assert_eq!(result, vec![b6, b4, b3]);
+    }
+
+    /// The `OpenDiamondIterator` excludes the anchor itself and prunes any branch that leaves the
+    /// anchor's future: a block not a descendant of the anchor is skipped and its parents are not
+    /// enqueued, so nothing above it is reached.
+    #[test]
+    fn test_open_diamond_excludes_anchor_and_prunes() {
+        let to_hash = |id: u64| Hash::from_u64_word(id);
+        let genesis = to_hash(1);
+        let b2 = to_hash(2);
+        let b3 = to_hash(3);
+        let b4 = to_hash(4);
+        let b5 = to_hash(5);
+        let b6 = to_hash(6);
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(genesis));
+            builder.add_block(DagBlock::new(b2, vec![genesis]));
+            builder.add_block(DagBlock::new(b3, vec![b2]));
+            builder.add_block(DagBlock::new(b4, vec![b3]));
+            builder.add_block(DagBlock::new(b6, vec![b2]));
+            builder.add_block(DagBlock::new(b5, vec![b4, b6]));
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        {
+            let set_work = |h: Hash, w: u64, parents: Vec<Hash>| {
+                let mut header = Header::from_precomputed_hash(h, parents);
+                header.blue_work = BlueWorkType::from_u64(w);
+                headers_store.insert(Arc::new(header));
+            };
+            set_work(genesis, 1, vec![]);
+            set_work(b2, 2, vec![genesis]);
+            set_work(b3, 3, vec![b2]);
+            set_work(b4, 4, vec![b3]);
+            set_work(b6, 6, vec![b2]);
+            set_work(b5, 5, vec![b4, b6]);
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), genesis);
+
+        // Anchor 3: D(3) = Future(3) ∩ Past(5) = {4}. The anchor 3 is excluded, and the side
+        // branch 6 (not a descendant of 3) is pruned — its parent 2 is never reached.
+        let from = [b3];
+        let to = [b5];
+        let iter = TopologyIterator::new(&from, &to, &*headers_store, &relations_service, &reachability_service)
+            .reverse()
+            .filter(|x| *x != b3 && *x != b5);
+        let result: Vec<Hash> = iter.collect();
+        assert_eq!(result, vec![b4]);
+    }
+
+    /// `take_packet` collects the first `q` yields of the open-diamond iterator, so a larger
+    /// diamond is truncated to `q` members in descending-T order.
+    #[test]
+    fn test_take_packet_truncates_to_q() {
+        let to_hash = |id: u64| Hash::from_u64_word(id);
+        let genesis = to_hash(1);
+        let b2 = to_hash(2);
+        let b3 = to_hash(3);
+        let b4 = to_hash(4);
+        let b5 = to_hash(5);
+        let b6 = to_hash(6);
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(genesis));
+            builder.add_block(DagBlock::new(b2, vec![genesis]));
+            builder.add_block(DagBlock::new(b3, vec![b2]));
+            builder.add_block(DagBlock::new(b4, vec![b3]));
+            builder.add_block(DagBlock::new(b6, vec![b2]));
+            builder.add_block(DagBlock::new(b5, vec![b4, b6]));
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        {
+            let set_work = |h: Hash, w: u64, parents: Vec<Hash>| {
+                let mut header = Header::from_precomputed_hash(h, parents);
+                header.blue_work = BlueWorkType::from_u64(w);
+                headers_store.insert(Arc::new(header));
+            };
+            set_work(genesis, 1, vec![]);
+            set_work(b2, 2, vec![genesis]);
+            set_work(b3, 3, vec![b2]);
+            set_work(b4, 4, vec![b3]);
+            set_work(b6, 6, vec![b2]);
+            set_work(b5, 5, vec![b4, b6]);
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), genesis);
+
+        // D(2) = {3, 4, 6}; q = 1 keeps only the top by descending T = {6}.
+        // `tips` is the endpoint's maximal parents (b5's parents), matching production — not the
+        // endpoint itself, which would leak into the open diamond.
+        let tips: Vec<Hash> = vec![b4, b6];
+        let packet = take_packet(genesis, b2, &tips, 1, &*headers_store, &relations_service, &reachability_service);
+        assert_eq!(packet, vec![b6]);
+    }
+
+    /// Reproduction of the "Why cardinality saturation fails with work" counterexample
+    /// (reference fixture `weighted_saturation` in code/diamond_search.py):
+    ///
+    /// ~~~text
+    /// r(1) → h(3) → u(7), v(7)
+    /// r(1) → s(4) → x(10)
+    /// r(1) → t(4) → y(10)
+    /// u,v,x,y → b(1)
+    /// ~~~
+    ///
+    /// k = 1 (q = 2). The packet queue is ordered by accumulated strict-past chain work
+    /// (`header.blue_work`): T(x)=T(y)=5 and T(u)=T(v)=4, so x, y precede u, v. The first
+    /// saturated anchor is h (packet {u,v}, candidate work 19);
+    /// cardinality saturation must not stop the search — the root wins later with packet
+    /// {x,y} and candidate work 22. The guaranteed bound holds with u_b = 10 and Δ = 20.
+    ///
+    /// Convention: the engine's `ColoringData.blue_work(x)` is the inclusive `W_k(x)` — the
+    /// total individual work of x's blue set, endpoint included — matching the reference record's
+    /// `score` directly. A search candidate value equals the candidate work at b minus `w(b)` (a
+    /// constant offset the search omits); candidates are ranked by the stored `W_k(a)`.
+    ///
+    /// Packet order within T ties: the reference emits the smaller block ID first (`(x, y)`),
+    /// while `SortableBlock` emits the larger hash first (`[y, x]`) — the recorded deviation.
+    /// The selected set and its work are identical.
+    #[test]
+    fn test_weighted_saturation_counterexample() {
+        // Compact-bits encodings realizing the exact individual work values.
+        // calc_work(bits) = floor(2^256 / (target + 1)); for exponent 32, target =
+        // mantissa * 2^232, so work = floor(2^24 / mantissa). Work 1 needs target >= 2^255,
+        // unreachable at exponent 32; exponent 33 with mantissa 40000 gives target =
+        // 40000 * 2^240.
+        const BITS_W1: u32 = (33 << 24) | 40000;
+        const BITS_W3: u32 = (32 << 24) | 5000000;
+        const BITS_W4: u32 = (32 << 24) | 4000000;
+        const BITS_W7: u32 = (32 << 24) | 2300000;
+        const BITS_W10: u32 = (32 << 24) | 1600000;
+        assert_eq!(calc_work(BITS_W1), BlueWorkType::from_u64(1));
+        assert_eq!(calc_work(BITS_W3), BlueWorkType::from_u64(3));
+        assert_eq!(calc_work(BITS_W4), BlueWorkType::from_u64(4));
+        assert_eq!(calc_work(BITS_W7), BlueWorkType::from_u64(7));
+        assert_eq!(calc_work(BITS_W10), BlueWorkType::from_u64(10));
+
+        const K: KType = 1;
+        let h_of = |id: u64| Hash::from_u64_word(id);
+        let (r, h, u, v, s, x, t, y, b) = (h_of(1), h_of(2), h_of(3), h_of(4), h_of(5), h_of(6), h_of(7), h_of(8), h_of(9));
+
+        // (hash, parents, bits, header blue_work = accumulated strict-past work T).
+        // T(r) = 0 (empty strict past); T(h)=T(s)=T(t)=1; T(u)=T(v)=4; T(x)=T(y)=5; T(b)=46.
+        let blocks: [(Hash, Vec<Hash>, u32, u64); 9] = [
+            (r, vec![], BITS_W1, 0),
+            (h, vec![r], BITS_W3, 1),
+            (u, vec![h], BITS_W7, 4),
+            (v, vec![h], BITS_W7, 4),
+            (s, vec![r], BITS_W4, 1),
+            (x, vec![s], BITS_W10, 5),
+            (t, vec![r], BITS_W4, 1),
+            (y, vec![t], BITS_W10, 5),
+            (b, vec![u, v, x, y], BITS_W1, 46),
+        ];
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(r));
+            builder.add_block(DagBlock::new(h, vec![r]));
+            builder.add_block(DagBlock::new(u, vec![h]));
+            builder.add_block(DagBlock::new(v, vec![h]));
+            builder.add_block(DagBlock::new(s, vec![r]));
+            builder.add_block(DagBlock::new(x, vec![s]));
+            builder.add_block(DagBlock::new(t, vec![r]));
+            builder.add_block(DagBlock::new(y, vec![t]));
+            builder.add_block(DagBlock::new(b, vec![u, v, x, y]));
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        for (hash, parents, bits, topological_key) in blocks {
+            let mut header = Header::from_precomputed_hash(hash, parents);
+            header.bits = bits;
+            header.blue_work = BlueWorkType::from_u64(topological_key);
+            headers_store.insert(Arc::new(header));
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let manager = ConflictZoneManager::with_free_search(
+            K,
+            r,
+            coloring_store,
+            headers_store,
+            relations_service,
+            reachability_service.clone(),
+            true,
+        );
+
+        manager.fill_zone_data(&[b]);
+
+        // Coloring records. (block, anchor, engine blue_work, blue_score). The blue_work column
+        // is the inclusive W and matches the reference fixture's `score` column exactly
+        // (1, 4, 11, 11, 5, 15, 5, 15, 22 — `python3 diamond_search.py --fixture
+        // weighted_saturation`); blue_score is the blue-set cardinality, endpoint included.
+        let records: [(Hash, Hash, u64, u64); 9] = [
+            (r, ORIGIN, 1, 1),
+            (h, r, 4, 2),
+            (u, h, 11, 3),
+            (v, h, 11, 3),
+            (s, r, 5, 2),
+            (x, s, 15, 3),
+            (t, r, 5, 2),
+            (y, t, 15, 3),
+            (b, r, 22, 4),
+        ];
+        for &(hash, anchor, bw, bs) in &records {
+            let cd = manager.get_data(hash).unwrap();
+            assert_eq!(cd.selected_anchor, anchor, "selected anchor of {hash:?}");
+            assert_eq!(cd.blue_work, BlueWorkType::from_u64(bw), "inclusive W_k of {hash:?} (= engine blue_work)");
+            assert_eq!(cd.blue_score, bs, "blue-set cardinality of {hash:?}");
+        }
+
+        // H(x): max individual work in the inclusive past. The bound inputs at b:
+        // u_b = max H(parents) = 10, hence Δ = q * u_b = 20.
+        let h_max: [(Hash, u64); 9] = [(r, 1), (h, 3), (u, 7), (v, 7), (s, 4), (x, 10), (t, 4), (y, 10), (b, 10)];
+        for &(hash, hm) in &h_max {
+            assert_eq!(manager.get_data(hash).unwrap().historical_max_work, BlueWorkType::from_u64(hm), "H of {hash:?}");
+        }
+
+        // The expected table, row by row. (anchor, expected packet — ties by larger hash first,
+        // engine candidate value = W_k(a) + packet work, candidate work at b = engine
+        // value + w(b)).
+        let tips: Vec<Hash> = vec![u, v, x, y];
+        let wb = BlueWorkType::from_u64(1);
+        let table: [(Hash, Vec<Hash>, u64, u64); 8] = [
+            (x, vec![], 15, 16),
+            (y, vec![], 15, 16),
+            (u, vec![], 11, 12),
+            (v, vec![], 11, 12),
+            (s, vec![x], 15, 16),
+            (t, vec![y], 15, 16),
+            (h, vec![v, u], 18, 19), // first saturated anchor: q = 2 members
+            (r, vec![y, x], 21, 22), // the later root wins
+        ];
+        for &(anchor, ref expected_packet, engine_value, candidate_at_b) in &table {
+            let packet =
+                take_packet(r, anchor, &tips, 2, &*manager.headers_store, &manager.relations_store, &manager.reachability_service);
+            assert_eq!(packet.as_slice(), expected_packet.as_slice(), "packet of anchor {anchor:?}");
+            let packet_work: BlueWorkType = packet.iter().copied().map(|p| manager.block_work(p)).sum();
+            let value = manager.get_data(anchor).unwrap().blue_work + packet_work;
+            assert_eq!(value, BlueWorkType::from_u64(engine_value), "engine candidate value at {anchor:?}");
+            assert_eq!(value + wb, BlueWorkType::from_u64(candidate_at_b), "candidate work at b for anchor {anchor:?}");
+            // Every packet obeys the guaranteed bound Δ = 20.
+            assert!(packet_work <= BlueWorkType::from_u64(20), "packet work bound violated at {anchor:?}");
+        }
+
+        // The search itself (free mode, k = 1): the first saturated anchor h (candidate 19)
+        // must not stop it — the root wins with packet {x, y} and candidate work 22.
+        let (anchor, packet) = manager.find_selected_anchor(&tips, K, None);
+        assert_eq!(anchor, r, "the later root must win with work 22, not the saturated anchor h");
+        assert_eq!(packet, vec![y, x], "packet {{x, y}}; T ties by larger hash first");
+
+        // The packet flows into the coloring: blues = anchor + packet reversed (ascending).
+        let cd_b = manager.get_data(b).unwrap();
+        assert_eq!(cd_b.blues.iter().copied().collect::<Vec<Hash>>(), vec![r, x, y], "b's blues");
+    }
+
+    /// The anchor search must rank candidates by `W_k(a)` — the anchor's inclusive
+    /// `ColoringData.blue_work`, i.e. inherited work PLUS the anchor's own individual work
+    /// (maximize `W_k(a) + packet work`). Ranking by inherited work alone hides a heavy anchor's
+    /// own work and picks a strictly lighter anchor.
+    ///
+    /// ~~~text
+    /// r(1) → h(8)        r(1) → s(4)        h, s → b(11)
+    /// ~~~
+    ///
+    /// k = 0 (q = 1). The optimal anchor for b is h: `W_k(h) = 9` with an empty open
+    /// diamond, recorded W(b) = blue_work(b) = 9 + 11 = 20. Ranking by inherited work alone
+    /// instead prefers r — packet {s} gives 0 + 4 = 4 > h's inherited 1 — recording
+    /// W(b) = 1 + 4 + 11 = 16.
+    #[test]
+    fn test_anchor_search_ranks_by_inclusive_work() {
+        // calc_work(bits): exponent 32 → work = floor(2^24 / mantissa); exponent 33 for work 1.
+        // Mantissas avoid exact divisions: the `+1` in floor(2^256/(target+1)) drops exact
+        // multiples (e.g. 2^21 would yield 7, not 8).
+        const BITS_W1: u32 = (33 << 24) | 40000;
+        const BITS_W8: u32 = (32 << 24) | 2097151;
+        const BITS_W4: u32 = (32 << 24) | 4194303;
+        const BITS_W11: u32 = (32 << 24) | 1525201;
+        assert_eq!(calc_work(BITS_W1), BlueWorkType::from_u64(1));
+        assert_eq!(calc_work(BITS_W8), BlueWorkType::from_u64(8));
+        assert_eq!(calc_work(BITS_W4), BlueWorkType::from_u64(4));
+        assert_eq!(calc_work(BITS_W11), BlueWorkType::from_u64(11));
+
+        const K: KType = 0;
+        let h_of = |id: u64| Hash::from_u64_word(id);
+        let (r, h, s, b) = (h_of(0), h_of(1), h_of(2), h_of(3));
+
+        // (hash, parents, bits, header blue_work = accumulated strict-past work T).
+        // T(b) is irrelevant (the target is never a packet member).
+        let blocks: [(Hash, Vec<Hash>, u32, u64); 4] =
+            [(r, vec![], BITS_W1, 0), (h, vec![r], BITS_W8, 1), (s, vec![r], BITS_W4, 1), (b, vec![h, s], BITS_W11, 13)];
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::genesis(r));
+            builder.add_block(DagBlock::new(h, vec![r]));
+            builder.add_block(DagBlock::new(s, vec![r]));
+            builder.add_block(DagBlock::new(b, vec![h, s]));
+        }
+
+        let headers_store = Arc::new(MemoryHeaderStore::new());
+        for (hash, parents, bits, topological_key) in blocks {
+            let mut header = Header::from_precomputed_hash(hash, parents);
+            header.bits = bits;
+            header.blue_work = BlueWorkType::from_u64(topological_key);
+            headers_store.insert(Arc::new(header));
+        }
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
+        let dk_map = RefCell::new(HashMap::new());
+        let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let manager = ConflictZoneManager::with_free_search(
+            K,
+            r,
+            coloring_store,
+            headers_store,
+            relations_service,
+            reachability_service.clone(),
+            true,
+        );
+
+        manager.fill_zone_data(&[b]);
+
+        // The record must carry b's full inclusive work: W(b) = W_k(h) + w(b) = 9 + 11 = 20.
+        let cd = manager.get_data(b).unwrap();
+        assert_eq!(cd.selected_anchor, h, "anchor h (W_k = 9) must beat r (W_k = 1) despite r's packet {s}");
+        assert_eq!(cd.blue_work, BlueWorkType::from_u64(20), "blue_work(b) must be the inclusive W(b) = 20, not 16 via r");
+        assert_eq!(cd.blue_score, 3, "blue set {{r, h, b}} has cardinality 3");
+        assert_eq!(cd.blues.iter().copied().collect::<Vec<Hash>>(), vec![h], "b's blues = [h] (empty packet)");
+
+        // Direct search check (free mode, k = 0).
+        let (anchor, packet) = manager.find_selected_anchor(&[h, s], K, None);
+        assert_eq!(anchor, h, "the heavy chain must win");
+        assert!(packet.is_empty(), "h's open diamond to b is empty");
     }
 }

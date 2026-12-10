@@ -51,20 +51,20 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         let mut reds = Vec::new();
 
         let mut curr_cd = Arc::new(virtual_cd.clone());
-        while curr_cd.selected_parent != conflict_genesis {
-            for &blue_block in curr_cd.mergeset_blues.iter() {
+        while curr_cd.selected_anchor != conflict_genesis {
+            for &blue_block in curr_cd.blues.iter() {
                 let blue_work = calc_work(self.headers_store.get_bits(blue_block).unwrap());
                 let header_work = self.headers_store.get_header(blue_block).unwrap().blue_work;
                 blues.push((blue_block, blue_work, header_work));
             }
-            for &red_block in curr_cd.mergeset_reds.iter() {
+            for &red_block in curr_cd.reds.iter() {
                 let red_work = calc_work(self.headers_store.get_bits(red_block).unwrap());
                 let header_work = self.headers_store.get_header(red_block).unwrap().blue_work;
                 if !self.reachability_service.is_chain_ancestor_of(next_chain_ancestor_of_subgroup, red_block) {
                     reds.push((red_block, red_work, header_work));
                 }
             }
-            curr_cd = coloring_reader.get_coloring_data(curr_cd.selected_parent);
+            curr_cd = coloring_reader.get_coloring_data(curr_cd.selected_anchor);
         }
 
         let cg_block_work = calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());

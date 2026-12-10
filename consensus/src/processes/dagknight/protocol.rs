@@ -337,9 +337,14 @@ impl<
 
             let mut any_qualified = false;
             for g in groups.iter_mut() {
-                let Some(selected_representative) =
-                    self.select_parent_from_k_colouring(conflict_genesis, g.subgroup.as_ref(), all_tips, k, &conflict_zone_manager)
-                else {
+                let Some(selected_representative) = self.select_parent_from_k_colouring(
+                    conflict_genesis,
+                    g.nca,
+                    g.subgroup.as_ref(),
+                    all_tips,
+                    k,
+                    &conflict_zone_manager,
+                ) else {
                     continue;
                 };
                 g.k = k;
@@ -384,14 +389,16 @@ impl<
     fn select_parent_from_k_colouring(
         &self,
         conflict_genesis: Hash,
+        nca: Hash,
         subgroup: &[Hash],
         all_tips: &[Hash],
         k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
-        // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
-        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied());
-        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, k_to_check, Some(subgroup_virtual_sp));
+        // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
+        // group's NCA, so the anchor is constrained to the agreeing ancestors.
+        let (subgroup_virtual_anchor, packet) = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(nca));
+        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, subgroup_virtual_anchor, packet, None, Some(nca));
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
@@ -433,8 +440,8 @@ impl<
 
         if cascade_result.accepted {
             Some(SortableBlock {
-                hash: subgroup_virtual_sp,
-                blue_work: self.headers_store.get_header(subgroup_virtual_sp).unwrap().blue_work,
+                hash: subgroup_virtual_anchor,
+                blue_work: self.headers_store.get_header(subgroup_virtual_anchor).unwrap().blue_work,
             })
         } else {
             None
@@ -672,9 +679,9 @@ mod tests {
     use std::str::FromStr;
     use std::{cell::RefCell, fs::File};
 
-    use kaspa_consensus_core::HashMapCustomHasher;
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
+    use kaspa_consensus_core::{BlueWorkType, HashMapCustomHasher};
     use kaspa_math::Uint192;
     use parking_lot::lock_api::RwLock;
 
@@ -1253,13 +1260,16 @@ mod tests {
         let mut chain = Vec::with_capacity(len);
         let mut parent = parent;
         for _ in 0..len {
-            let hash: Hash = (*next_id).into();
+            let id_value = *next_id;
+            let hash: Hash = (id_value).into();
             *next_id += 1;
             builder.add_block_with_selected_parent(DagBlock::new(hash, vec![parent]), parent);
             let mut header = Header::from_precomputed_hash(hash, vec![parent]);
             header.bits = 0x207fffff;
-            header.daa_score = 1;
-            header.blue_work = 1.into();
+            header.daa_score = id_value;
+            // Blue work must respect topology. Important for tests. Requirement is that self.blue_work > parent.blue_work for all parents.
+            // Assumes id value is increasing towards descendant records and therefore automatically satisfies the above requirement.
+            header.blue_work = BlueWorkType::from_u64(id_value);
             headers_store.insert(Arc::new(header));
             chain.push(hash);
             parent = hash;
@@ -1347,10 +1357,10 @@ mod tests {
         assert_eq!(ranks[&dag.side2[0]], 0);
     }
 
-    /// Sides of lengths 1 and 3 rank 2 and 0: the domain caps at m+1=1 and drops the rank-2 side
+    /// Sides of lengths 1 and 6 rank 2 and 0: the domain caps at m+1=1 and drops the rank-2 side
     #[test]
     fn test_rank_domain_caps_at_m_plus_one() {
-        let dag = RankDag::new(1, 3);
+        let dag = RankDag::new(1, 6);
         let ranked = dag.rank_sides();
         assert_eq!(ranked.len(), 1, "a side ranked beyond m+1 is excluded");
         assert_eq!(ranked[0], (dag.side2[0], 0));

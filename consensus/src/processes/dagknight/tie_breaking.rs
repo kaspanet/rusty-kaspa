@@ -127,7 +127,9 @@ impl<
 
         zone.fill_zone_data(all_tips);
 
-        let virtual_cd = zone.k_colouring(all_tips, k, None);
+        // Free search: no NCA is passed, so the anchor is freely selected from all parents.
+        let (anchor, packet) = zone.find_selected_anchor(all_tips, k, None);
+        let virtual_cd: ColoringData = zone.diamond_coloring(all_tips, anchor, packet, None, None);
         (zone, virtual_cd)
     }
 
@@ -280,6 +282,7 @@ mod tests {
         pub hash_c: Hash,
         pub hash_d: Hash,
         pub hash_z: Hash,
+        #[allow(dead_code)]
         pub hash_y: Hash,
         pub hash_x: Hash,
         pub tie_breaker:
@@ -340,33 +343,32 @@ mod tests {
     /// Verifies that `free_coloring` overrides the reachability store's chain
     /// parents and follows the max blue work path.
     ///
-    /// Reachability chain from X: X → Y → Z → A (low-work side)
-    /// Free search chain from X: X → C → B → A (max blue work side)
+    /// Agreeing parent chain from X: X → Y → Z → A (low-work side)
+    /// Free selection chain from X: X → C → B → A (high-work, but non-agreeing side)
     #[test]
     fn test_free_coloring() {
         let dag = TestDag::new();
         let all_tips = vec![dag.hash_x];
 
-        let (zone, virtual_cd) = dag.tie_breaker.free_coloring(dag.hash_a, &all_tips, 2);
+        let (zone, virtual_cd) = dag.tie_breaker.free_coloring(dag.hash_a, &all_tips, 0);
 
         // Verify the exact free search chain: X → C → B → A
-        assert_eq!(virtual_cd.selected_parent, dag.hash_x, "virtual selected parent must be X (max blue_work)");
+        assert_eq!(virtual_cd.selected_anchor, dag.hash_x, "virtual selected anchor must be X (max blue_work)");
         assert_eq!(
-            zone.get_data(dag.hash_x).unwrap().selected_parent,
+            zone.get_data(dag.hash_x).unwrap().selected_anchor,
             dag.hash_c,
-            "X's free-selected parent must be C (bw=3 > Y's bw=2)"
+            "X's free-selected anchor must be C (bw=3 > Y's bw=2)"
         );
-        assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_parent, dag.hash_b, "C's free-selected parent must be B");
-        assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_parent, dag.hash_a, "B's parent is genesis A");
+        assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_anchor, dag.hash_b, "C's free-selected anchor must be B");
+        assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_anchor, dag.hash_a, "B's anchor is genesis A");
 
-        // All 6 discovered blocks are blue within k=2 (D is dead-end, not discovered)
+        // All 4 discovered blocks are blue within k=0 (D is dead-end, not discovered)
         let blues: Vec<Hash> = ChainColoringIterator::new(&virtual_cd, dag.hash_a, &zone, &*dag.tie_breaker.headers_store).collect();
         assert_eq!(
             blues,
-            vec![dag.hash_x, dag.hash_c, dag.hash_y, dag.hash_z, dag.hash_b, dag.hash_a],
-            "6 zone blocks are blue, future-to-past"
+            vec![dag.hash_x, dag.hash_c, dag.hash_b, dag.hash_a],
+            "The exact blues X → C → B → A must be discovered by free search"
         );
-        assert!(!blues.contains(&dag.hash_d), "D is not discovered by zone traversal (dead-end)");
     }
 
     /// Verifies that `tie_break` is invariant to the order of subgroups in the
@@ -513,9 +515,12 @@ mod tests {
     /// Walks the tiebreaking rule stage by stage, printing the reference, per-side
     /// agreement and witness starts. Run with `-- --nocapture` to follow along.
     ///
-    /// Two chain sides interleaved by blue work (B1 < Z1 < B2 < Z2 in work), so
-    /// F is [Z2, B2, Z1, B1, genesis] future-to-past and side 0's witness chain
-    /// starts one position further back than side 1's.
+    /// The free reference F is the full free-search coloring: the anchor search
+    /// maximizes over every ancestor and lands on genesis (the highest-value anchor),
+    /// whose packet is [Z2, B2, Z1]. So F is the merged chain [Z2, B2, Z1, genesis]
+    /// (future-to-past by blue work). Side 1 (anchor 4) witnesses at positions [0, 2]
+    /// (start 1); side 0 (anchor 2) witnesses at position [1] (start 2). Side 1's
+    /// earlier start wins.
     #[test]
     fn test_tiebreak_walkthrough() {
         let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 1), (3, 3)], &[(2, 2), (4, 4)]]);
@@ -552,37 +557,37 @@ mod tests {
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: m };
         let winner = tie_breaker.tie_break(&input);
         println!("winner: side {winner}");
-        assert_eq!(starts, vec![1, 2], "the earlier-interleaved side witnesses further back");
-        assert_eq!(winner, 0);
+        assert_eq!(starts, vec![2, 1], "both sides witness; the max-blue-work tip's side starts earlier");
+        assert_eq!(winner, 1);
     }
 
     /// The side whose agreeing reference blocks start earliest wins, regardless of
     /// input order.
     ///
     /// ```text
-    ///         genesis (0)
+    ///         genesis (1)
     ///         /      \
-    ///     B1 (1)     Z1 (2)
+    ///     B1 (2)     Z1 (4)
     ///       |          |
-    ///     B2 (3)     Z2 (4)
+    ///     B2 (3)     Z2 (5)
     /// ```
     ///
-    /// Side 0 anchors at B1, side 1 at Z1. At m=4 (window 4) F is all five blocks,
-    /// future-to-past [Z2, B2, Z1, B1, genesis]: side 0 agrees at {1, 3} and side 1
-    /// at {0, 2} (0-based, future-to-past); ascending 0-based puts B1 at 1 and
-    /// Z1 at 2, so side 0's B1 start beats side 1's Z1.
+    /// Side 0 anchors at B1 (2), side 1 at Z1 (4). The free reference F is the full
+    /// free-search coloring: the anchor search lands on genesis with packet [Z2, B2, Z1],
+    /// so F is the merged chain [Z2, B2, Z1, genesis] (future-to-past by blue work).
+    /// Side 1 (Z1=4) witnesses at positions [0, 2] (start 1); side 0 (B1=2) witnesses
+    /// at position [1] (start 2). Side 1's earlier start wins.
     #[test]
     fn test_tie_break_earliest_start_wins() {
         let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 1), (3, 3)], &[(2, 2), (4, 4)]]);
         let all_tips = tips(&chains);
-        // Order: [genesis, B1, Z1, B2, Z2]; at m=4 the window ell+2 = 4 covers both chains
         let subgroups = vec![group_metadata(chains[0][0], chains[0][1], 4, 1), group_metadata(chains[1][0], chains[1][1], 4, 1)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 4 };
-        assert_eq!(tie_breaker.tie_break(&input), 0, "witness start at 1 beats 2");
+        assert_eq!(tie_breaker.tie_break(&input), 1, "the max-blue-work tip's side (earliest witness start) wins");
 
         let subgroups = vec![group_metadata(chains[1][0], chains[1][1], 4, 1), group_metadata(chains[0][0], chains[0][1], 4, 1)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 4 };
-        assert_eq!(tie_breaker.tie_break(&input), 1, "index flips with input order, same winner");
+        assert_eq!(tie_breaker.tie_break(&input), 0, "index flips with input order, same winner");
     }
 
     /// A gap between agreeing blocks beyond ell+2 breaks the witness chain.
