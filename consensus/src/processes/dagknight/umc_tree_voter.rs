@@ -1,10 +1,26 @@
 //! The tree-based UMC vote: the virtual mergeset is applied over the published
 //! UMC tree states and the zone qualifies when the working tree's root minimum
-//! stays within the deficit. The vote publishes nothing.
+//! stays within the deficit. Every vote publishes its working tree as a
+//! speculative state, so the next vote for the same side extends it instead of
+//! replaying the mergeset.
+//!
+//! A run extends the side's previous run when it selects the same parent,
+//! every arrival of the previous run is among its own arrivals with the same
+//! color, and no arrival new to the run is an ancestor of one already applied.
+//! Only the arrivals new to the run are applied, in the new run's order.
+//!
+//! That equals a from-scratch replay over the same arrivals. The combined
+//! order is topological, and in a topological order the scores do not depend
+//! on the arrangement of the leaves while the blue set stays a K-cluster: the
+//! builder repairs non-ancestor leaves within the last `2k-1` leaves, and a
+//! K-cluster keeps every arrival's incomparable leaves there whatever the leaf
+//! order. The ancestry condition covers what order alone does not: a block
+//! that was gray for the previous vote (own side, so never an arrival) can
+//! turn blue later while an arrival descending from it stays in the mergeset.
 
 use std::sync::Arc;
 
-use kaspa_consensus_core::KType;
+use kaspa_consensus_core::{BlockHashMap, KType};
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
 use num_traits::Zero;
@@ -17,7 +33,7 @@ use crate::{
     processes::{
         dagknight::{
             AncestryProbe, AppendableSegmentTreeApi, Arrival, DeltaOutcome, OpenTree,
-            umc_tree::{UmcTreeStoreReader, UmcTreeStores},
+            umc_tree::{SpeculativeEntry, SpeculativeKey, UmcTreeStoreReader, UmcTreeStores},
             umc_voting::{ForeignRedsSubgroup, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
@@ -31,14 +47,14 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
 }
 
 /// UMC voter over the UMC tree. Resumes the virtual selected parent's published
-/// state, applies the virtual mergeset over it, and qualifies the working tree
-/// at the deficit.
+/// state, applies the virtual mergeset over it, qualifies the working tree at
+/// the deficit, and publishes the working tree as the side's speculative state.
 pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> {
     /// Headers of the zone's blocks, for their work.
     headers_store: Arc<O>,
     /// Reachability behind the ancestry probes.
     reachability_service: MTReachabilityService<R>,
-    /// The UMC tree whose published states the vote resumes.
+    /// The UMC tree the vote reads and publishes states through.
     store: Arc<UmcTreeStores<Hash, SignedWork>>,
     /// Work the root minimum may fall short of.
     deficit: SignedWork,
@@ -69,23 +85,73 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events
     }
 
-    /// Resolve the vote over `events`: resume the virtual selected parent's
-    /// published state, apply the whole run over it and return the
+    /// Resolve the vote over `events`: build on what [`Self::speculative_resume`]
+    /// picks, apply the arrivals still missing and publish the result as the
+    /// side's speculative state whatever the deficit says. A pure repeat of the
+    /// previous vote is answered from the published state. Returns the
     /// qualification and the root minimum it rests on.
     fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>) {
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
         let tree = &self.store;
-        let key = ConflictZoneColoringKey::new(ctx.conflict_genesis, ctx.virtual_cd.selected_anchor, ctx.k, false);
-        let extends = tree
-            .resolve_anchor(&key)
+        let k = ctx.k;
+        let sp = ctx.virtual_cd.selected_anchor;
+        let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, sp, k, false);
+        let committed = tree
+            .resolve_anchor(&committed_key)
             .expect("anchor resolution failed")
             .expect("the virtual selected parent is a colored chain block, so it is registered");
-        // The working tree builds at a transient id off the shared id image and
-        // is dropped after the decision: no state is published, no id becomes durable.
-        let publishes_at = tree.reserve_id().expect("transient id reservation failed");
-        let mut builder = tree.begin(ctx.k, OpenTree { extends: Some(extends), publishes_at: publishes_at.get() }, is_ancestor);
-        let DeltaOutcome { accepted, minimum } = builder.apply_delta(events.iter().copied(), self.deficit);
-        (accepted, minimum)
+        let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
+        let side = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
+        let resume = self.speculative_resume(tree, &side, sp, events, committed);
+
+        if resume.run.is_empty() {
+            // A pure repeat of the previous vote: the published state answers.
+            let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("speculative qualification read failed");
+            let minimum = tree.minimum_score(k, resume.extends).expect("speculative minimum read failed");
+            (accepted, minimum)
+        } else {
+            // A fresh run, or a suffix on top of the previous one: publish at a
+            // fresh unanchored id so the next vote for the side can extend it.
+            let publishes_at = tree.reserve_id().expect("id reservation failed");
+            let mut builder = tree.begin(k, OpenTree { extends: Some(resume.extends), publishes_at: publishes_at.get() }, is_ancestor);
+            let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit);
+            let entry = SpeculativeEntry { id: publishes_at.get(), sp, events: events.to_vec() };
+            tree.publish_speculative(k, builder.finish(), &side, &entry, publishes_at).expect("speculative publish failed");
+            (accepted, minimum)
+        }
+    }
+
+    /// What this vote's run builds on: the side's previous run when it can be
+    /// extended (the module doc states the conditions), otherwise the selected
+    /// parent's committed state with the whole run.
+    fn speculative_resume(
+        &self,
+        tree: &UmcTreeStores<Hash, SignedWork>,
+        side: &SpeculativeKey,
+        sp: Hash,
+        events: &[Arrival<Hash, SignedWork>],
+        committed: u64,
+    ) -> SpeculativeResume {
+        let previous = tree.speculative_entry(side).expect("speculative entry read failed");
+        let Some(entry) = previous else {
+            return SpeculativeResume { extends: committed, run: events.to_vec() };
+        };
+        // An arrival counts as applied only with the color the previous run gave
+        // its block: a new block can turn a mergeset block red.
+        let applied: BlockHashMap<bool> = entry.events.iter().map(|arrival| (arrival.block, arrival.blue)).collect();
+        let arrivals: BlockHashMap<bool> = events.iter().map(|arrival| (arrival.block, arrival.blue)).collect();
+        let run: Vec<Arrival<Hash, SignedWork>> =
+            events.iter().copied().filter(|arrival| applied.get(&arrival.block) != Some(&arrival.blue)).collect();
+        // Topological order: an arrival new to the run may not be an ancestor of
+        // one the run already applied. Every new arrival is checked, red ones
+        // too: a needless rebuild costs a replay, a wrong extension a vote.
+        let keeps_order = run
+            .iter()
+            .all(|fresh| entry.events.iter().all(|old| !self.reachability_service.is_dag_ancestor_of(fresh.block, old.block)));
+        if entry.sp != sp || !applied.iter().all(|(block, blue)| arrivals.get(block) == Some(blue)) || !keeps_order {
+            return SpeculativeResume { extends: committed, run: events.to_vec() };
+        }
+        SpeculativeResume { extends: entry.id, run }
     }
 }
 
@@ -106,4 +172,13 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
 
         VoteResult { root_minimum, accepted, voting_blocks: events.len() as u64 }
     }
+}
+
+/// What a vote's run builds on, and the arrivals it still has to apply.
+struct SpeculativeResume {
+    /// Published state the run extends: the side's previous run, or the
+    /// selected parent's committed state when there is nothing to extend.
+    extends: u64,
+    /// Arrivals to apply over `extends`, in order.
+    run: Vec<Arrival<Hash, SignedWork>>,
 }

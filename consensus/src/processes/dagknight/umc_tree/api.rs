@@ -4,9 +4,7 @@
 use std::collections::HashMap;
 
 use kaspa_consensus_core::KType;
-#[cfg(test)]
-use kaspa_database::prelude::StoreError;
-use kaspa_database::prelude::StoreResult;
+use kaspa_database::prelude::{StoreError, StoreResult};
 use rocksdb::WriteBatch;
 
 #[cfg(test)]
@@ -55,7 +53,6 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     /// Root minimum of a published state; `None` only for a published state with
     /// no leaves. An unknown version is a `DataInconsistency` error, never a
     /// vacuous "no minimum" answer.
-    #[cfg(test)]
     fn minimum_score(&self, k: KType, version: u64) -> StoreResult<Option<S>> {
         let Some(metadata) = self.metadata(k, version)? else {
             return Err(StoreError::DataInconsistency(format!("unknown umc version {version} (k {k})")));
@@ -73,7 +70,6 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     /// Whether the published state passes the UMC test at `deficit`: the root
     /// minimum is at least `-deficit`; a state with no leaves qualifies vacuously.
     /// An unknown version is a `DataInconsistency` error, never a vacuous pass.
-    #[cfg(test)]
     fn qualifies(&self, k: KType, version: u64, deficit: S) -> StoreResult<bool> {
         Ok(self.minimum_score(k, version)?.is_none_or(|m| m >= -deficit))
     }
