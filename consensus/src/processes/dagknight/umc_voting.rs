@@ -67,7 +67,7 @@ pub mod test_fixtures {
     use std::{collections::HashMap, sync::Arc};
 
     use kaspa_consensus_core::{
-        BlockHashMap, HashKTypeMap, HashMapCustomHasher, KType,
+        KType,
         blockhash::{BlockHashes, ORIGIN},
     };
     use kaspa_hashes::Hash;
@@ -116,7 +116,6 @@ pub mod test_fixtures {
             sp,
             BlockHashes::new(blues),
             BlockHashes::new(reds),
-            HashKTypeMap::new(BlockHashMap::new()),
             Default::default(),
         )
     }

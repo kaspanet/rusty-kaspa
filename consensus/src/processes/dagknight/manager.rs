@@ -7,7 +7,7 @@ use dashmap::DashMap;
 use parking_lot::RwLock;
 
 use kaspa_consensus_core::{
-    BlockHashMap, BlockHashSet, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType,
+    BlockHashSet, BlueWorkType, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashes},
 };
 use kaspa_database::prelude::{StoreError, StoreResultUnitExt};
@@ -187,12 +187,6 @@ impl<
         let key = self.get_key(pov_hash);
 
         Ok(self.coloring_store.get_data(key)?.selected_anchor)
-    }
-
-    pub fn get_blues_anticone_sizes(&self, pov_hash: Hash) -> Result<Arc<BlockHashMap<KType>>, StoreError> {
-        let key = self.get_key(pov_hash);
-
-        Ok(self.coloring_store.get_data(key)?.blues_anticone_sizes.clone())
     }
 
     pub fn get_data(&self, pov_hash: Hash) -> Result<Arc<ColoringData>, StoreError> {
@@ -428,7 +422,6 @@ impl<
             anchor,
             BlockHashes::new(blues.to_vec()),
             BlockHashes::new(reds),
-            HashKTypeMap::new(BlockHashMap::new()),
             historical_max_work,
         )
     }
@@ -448,7 +441,6 @@ impl<
                     blockhash::ORIGIN,
                     BlockHashes::new(vec![self.root]),
                     BlockHashes::new(Vec::new()),
-                    HashKTypeMap::new(BlockHashMap::new()),
                     cg_work, // H(root) = w(root): the conflict genesis initializes the running max
                 )),
             )

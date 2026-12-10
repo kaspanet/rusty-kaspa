@@ -3,7 +3,7 @@
 
 use std::{cell::RefCell, collections::HashMap, fmt, sync::Arc};
 
-use kaspa_consensus_core::{BlockHashMap, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType, blockhash::BlockHashes};
+use kaspa_consensus_core::{BlueWorkType, KType, blockhash::BlockHashes};
 use kaspa_database::prelude::{BatchDbWriter, CachePolicy, CachedDbAccess, DB};
 use kaspa_database::{
     prelude::{DbKey, StoreError},
@@ -29,7 +29,6 @@ pub struct ColoringData {
     /// All blue blocks: the core (anchor + diamond packet).
     pub blues: BlockHashes,
     pub reds: BlockHashes,
-    pub blues_anticone_sizes: HashKTypeMap,
     /// The historical max work `H(x)`: the largest individual block work in this block's inclusive
     /// past within the conflict context. Maintained per block so the guaranteed packet-work bound
     /// `Δ = q · max H(p)` is a cheap lookup rather than a past scan.
@@ -43,17 +42,14 @@ impl ColoringData {
         selected_anchor: Hash,
         blues: BlockHashes,
         reds: BlockHashes,
-        blues_anticone_sizes: HashKTypeMap,
         historical_max_work: BlueWorkType,
     ) -> Self {
-        Self { blue_score, blue_work, selected_anchor, blues, reds, blues_anticone_sizes, historical_max_work }
+        Self { blue_score, blue_work, selected_anchor, blues, reds, historical_max_work }
     }
 
     pub fn new_with_selected_anchor(selected_anchor: Hash, k: KType) -> Self {
         let mut blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
-        let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
         blues.push(selected_anchor);
-        blues_anticone_sizes.insert(selected_anchor, 0);
 
         Self {
             blue_score: Default::default(),
@@ -61,35 +57,8 @@ impl ColoringData {
             selected_anchor,
             blues: BlockHashes::new(blues),
             reds: Default::default(),
-            blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
             historical_max_work: Default::default(),
         }
-    }
-
-    pub fn add_blue(&mut self, block: Hash, blue_anticone_size: KType, block_blues_anticone_sizes: &BlockHashMap<KType>) {
-        // Add the new blue block to blues
-        BlockHashes::make_mut(&mut self.blues).push(block);
-
-        // Get a mut ref to internal anticone size map
-        let blues_anticone_sizes = HashKTypeMap::make_mut(&mut self.blues_anticone_sizes);
-
-        // Insert the new blue block with its blue anticone size to the map
-        blues_anticone_sizes.insert(block, blue_anticone_size);
-
-        // Insert/update map entries for blocks affected by this insertion
-        for (blue, size) in block_blues_anticone_sizes {
-            blues_anticone_sizes.insert(*blue, size + 1);
-        }
-    }
-
-    pub fn add_red(&mut self, block: Hash) {
-        // Add the new red block to reds
-        BlockHashes::make_mut(&mut self.reds).push(block);
-    }
-
-    pub fn finalize_coloring_data(&mut self, blue_score: u64, blue_work: BlueWorkType) {
-        self.blue_score = blue_score;
-        self.blue_work = blue_work;
     }
 }
 
@@ -97,7 +66,6 @@ impl MemSizeEstimator for ColoringData {
     fn estimate_mem_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>();
         bytes += (self.blues.len() + self.reds.len()) * size_of::<Hash>();
-        bytes += self.blues_anticone_sizes.len() * size_of::<(Hash, KType)>();
         bytes
     }
 }
@@ -405,7 +373,6 @@ mod tests {
             selected_anchor: Hash::from_u64_word(1),
             blues: Default::default(),
             reds: Default::default(),
-            blues_anticone_sizes: Default::default(),
             historical_max_work: Default::default(),
         };
         let cd2 = ColoringData {
@@ -414,7 +381,6 @@ mod tests {
             selected_anchor: Hash::from_u64_word(2),
             blues: Default::default(),
             reds: Default::default(),
-            blues_anticone_sizes: Default::default(),
             historical_max_work: Default::default(),
         };
 
