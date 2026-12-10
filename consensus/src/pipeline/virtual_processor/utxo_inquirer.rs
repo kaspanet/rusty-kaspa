@@ -341,7 +341,7 @@ impl VirtualStateProcessor {
                     break hash;
                 }
                 cmp::Ordering::Greater => {
-                    high_index = mid - 1;
+                    high_index = mid.checked_sub(1).ok_or(UtxoInquirerError::NoTxAtScore)?;
                 }
                 cmp::Ordering::Less => {
                     low_index = mid + 1;

@@ -22,7 +22,7 @@ use std::ops::Deref;
 
 use crate::caches::Cache;
 use crate::covenants::CovenantsContext;
-use crate::data_stack::{Stack, StackEntry};
+use crate::data_stack::Stack;
 use crate::opcodes::{OpCodeImplementation, deserialize_next_opcode};
 use crate::zk_precompiles::compute_zk_cost;
 use crate::zk_precompiles::tags::ZkTag;
@@ -44,7 +44,7 @@ use script_class::ScriptClass;
 pub mod prelude {
     pub use super::standard::*;
 }
-pub use crate::data_stack::{deserialize_i64, serialize_i64};
+pub use crate::data_stack::{StackEntry, deserialize_i64, serialize_i64};
 use crate::runtime_resource_meter::RuntimeResourceMeter;
 pub use crate::seq_commit_accessor::SeqCommitAccessor;
 pub use standard::*;
@@ -606,7 +606,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             return;
         };
 
-        let format_stack = |stack: &Stack| stack.iter().map(|element| format!("0x{}", element.to_hex())).collect::<Vec<_>>();
+        let format_stack =
+            |stack: &Stack| stack.iter().map(|element| format!("0x{}", element.as_slice().to_hex())).collect::<Vec<_>>();
 
         writeln!(
             buffer,
@@ -908,12 +909,22 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
 }
 
 trait SpkEncoding {
+    fn encoded_parts(&self) -> ([u8; 2], &[u8]);
     fn to_bytes(&self) -> Vec<u8>;
+    fn encoded_len(&self) -> usize;
 }
 
 impl SpkEncoding for ScriptPublicKey {
+    fn encoded_parts(&self) -> ([u8; 2], &[u8]) {
+        (self.version.to_be_bytes(), self.script())
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         self.version.to_be_bytes().into_iter().chain(self.script().iter().copied()).collect()
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.version.to_be_bytes().len() + self.script().len()
     }
 }
 

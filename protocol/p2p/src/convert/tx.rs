@@ -201,7 +201,15 @@ impl TryFrom<protowire::TransactionMessage> for Transaction {
                 .into_iter()
                 .map(|i| ProtoInputWithVersion { version, input: i }.try_into())
                 .collect::<Result<Vec<TransactionInput>, Self::Error>>()?,
-            tx.outputs.into_iter().map(|i| i.try_into()).collect::<Result<Vec<TransactionOutput>, Self::Error>>()?,
+            tx.outputs
+                .into_iter()
+                .map(|mut output| {
+                    if version == 0 {
+                        output.covenant = None;
+                    }
+                    output.try_into()
+                })
+                .collect::<Result<Vec<TransactionOutput>, Self::Error>>()?,
             tx.lock_time,
             tx.subnetwork_id.try_into_ex()?,
             tx.gas,
@@ -215,6 +223,29 @@ impl TryFrom<protowire::TransactionMessage> for Transaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_transaction_message_ignores_v0_covenant() {
+        let binding = CovenantBinding::new(0, Hash::from_bytes([7; 32]));
+        let output = TransactionOutput::with_covenant(1000, ScriptPublicKey::default(), Some(binding));
+        let tx = Transaction::new(0, vec![], vec![output.clone()], 0, SubnetworkId::default(), 0, vec![]);
+
+        let inbound: protowire::TransactionMessage = (&tx).into();
+        assert!(inbound.outputs[0].covenant.is_some());
+        let received = Transaction::try_from(inbound).unwrap();
+        assert!(received.outputs[0].covenant.is_none());
+
+        let mut malformed: protowire::TransactionMessage = (&tx).into();
+        malformed.outputs[0].covenant = Some(protowire::CovenantBinding { authorizing_input: u32::MAX, covenant_id: None });
+        assert!(Transaction::try_from(malformed).unwrap().outputs[0].covenant.is_none());
+
+        let mut v1 = tx;
+        v1.version = 1;
+        let outbound_v1: protowire::TransactionMessage = (&v1).into();
+        assert!(outbound_v1.outputs[0].covenant.is_some());
+        let received_v1 = Transaction::try_from(outbound_v1).unwrap();
+        assert_eq!(received_v1.outputs[0].covenant, Some(binding));
+    }
 
     #[test]
     fn test_transaction_message_compute_budget_roundtrip() {

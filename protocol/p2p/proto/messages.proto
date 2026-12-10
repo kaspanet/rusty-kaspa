@@ -6,6 +6,7 @@ option go_package = "github.com/kaspanet/kaspad/protowire";
 import "p2p.proto";
 
 message KaspadMessage {
+  reserved 30, 31, 35, 36;
   uint32 response_id = 101;
   uint32 request_id = 102;
   oneof payload {
@@ -28,12 +29,8 @@ message KaspadMessage {
     PruningPointUtxoSetChunkMessage pruningPointUtxoSetChunk = 25;
     RequestIBDBlocksMessage requestIBDBlocks = 26;
     UnexpectedPruningPointMessage unexpectedPruningPoint = 27;
-    IbdBlockLocatorMessage ibdBlockLocator = 30;
-    IbdBlockLocatorHighestHashMessage ibdBlockLocatorHighestHash = 31;
     RequestNextPruningPointUtxoSetChunkMessage requestNextPruningPointUtxoSetChunk = 33;
     DonePruningPointUtxoSetChunksMessage donePruningPointUtxoSetChunks = 34;
-    IbdBlockLocatorHighestHashNotFoundMessage ibdBlockLocatorHighestHashNotFound = 35;
-    BlockWithTrustedDataMessage blockWithTrustedData = 36;
     DoneBlocksWithTrustedDataMessage doneBlocksWithTrustedData = 37;
     RequestPruningPointAndItsAnticoneMessage requestPruningPointAndItsAnticone = 40;
     BlockHeadersMessage blockHeaders = 41;
