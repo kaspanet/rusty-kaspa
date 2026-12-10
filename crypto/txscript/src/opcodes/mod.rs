@@ -8,7 +8,7 @@ use crate::{
     data_stack::{OpcodeData, StackEntry, serialize_i64},
 };
 use blake2b_simd::Params;
-use kaspa_consensus_core::hashing::sighash::SigHashReusedValues;
+use kaspa_consensus_core::hashing::sighash::{SigHashReusedValues, calc_schnorr_signature_hash};
 use kaspa_consensus_core::hashing::sighash_type::SigHashType;
 use kaspa_consensus_core::mass::ScriptUnits;
 use kaspa_consensus_core::tx::VerifiableTransaction;
@@ -16,6 +16,7 @@ use kaspa_hashes::Hash;
 use kaspa_hashes::ZERO_HASH;
 use kaspa_utils::hex::FromHex;
 use sha2::{Digest, Sha256};
+use slh_dsa::{Sha2_128s, Signature, VerifyingKey, signature::Verifier};
 use std::{
     fmt::{Debug, Formatter},
     num::TryFromIntError,
@@ -31,6 +32,9 @@ pub const OP_DATA_MIN_VAL: u8 = self::codes::OpData1;
 pub const OP_DATA_MAX_VAL: u8 = self::codes::OpData75;
 /// Minus 1 value
 pub const OP_1_NEGATE_VAL: u8 = 0x81;
+
+const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
+const SIGHASH_SCRIPT_UNITS: ScriptUnits = ScriptUnits(100_000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {
@@ -1487,8 +1491,38 @@ opcode_list! {
 
     }
 
-    opcode OpUnknown219<0xdb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown220<0xdc, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // Stack order is signature, 32-byte message hash, public key.
+    // Verify with the pure SLH-DSA-SHA2-128s variant and an empty context.
+    opcode OpSphincsPlus<0xdb, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [signature, msg_hash, pubkey] = vm.dstack.pop_raw()?;
+        let msg_hash = Hash::try_from(msg_hash.as_slice()).map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
+        vm.consume_script_units(SPHINCS_PLUS_SCRIPT_UNITS)?;
+        let pubkey = VerifyingKey::<Sha2_128s>::try_from(pubkey.as_slice()).map_err(|_| TxScriptError::InvalidSphincsPlusPublicKey)?;
+        let signature = Signature::<Sha2_128s>::try_from(signature.as_slice()).map_err(|_| TxScriptError::InvalidSphincsPlusSignature)?;
+        vm.dstack.push_item(pubkey.verify(msg_hash.as_bytes().as_slice(), &signature).is_ok())
+    }
+
+    // Consume the raw one-byte flag and push the current input's OpCheckSig digest.
+    opcode OpSigHash<0xdc, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let ScriptSource::TxInput { tx, idx, .. } = vm.script_source else {
+            return Err(TxScriptError::NotATransactionInput);
+        };
+        let [flag] = vm.dstack.pop_raw()?;
+        let &[flag_byte] = flag.as_slice() else {
+            return Err(TxScriptError::InvalidSigHashTypeLength(flag.len()));
+        };
+        let hash_type = SigHashType::from_u8(flag_byte).map_err(|_| TxScriptError::InvalidSigHashType(flag_byte))?;
+        vm.consume_script_units(SIGHASH_SCRIPT_UNITS)?;
+        let hash = calc_schnorr_signature_hash(tx, idx, hash_type, vm.reused_values);
+        vm.dstack.push_item(hash)
+    }
+
     opcode OpUnknown221<0xdd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown222<0xde, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown223<0xdf, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1660,8 +1694,8 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown219::empty().expect("Should accept empty"),
-            opcodes::OpUnknown220::empty().expect("Should accept empty"),
+            opcodes::OpSphincsPlus::empty().expect("Should accept empty"),
+            opcodes::OpSigHash::empty().expect("Should accept empty"),
             opcodes::OpUnknown221::empty().expect("Should accept empty"),
             opcodes::OpUnknown222::empty().expect("Should accept empty"),
             opcodes::OpUnknown223::empty().expect("Should accept empty"),
