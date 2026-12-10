@@ -3,7 +3,7 @@ use kaspa_core::kaspad_env::version;
 use std::{ffi::OsString, net::SocketAddr};
 
 pub struct Args {
-    pub password: String,
+    pub password: Option<String>,
     pub name: Option<String>,
     pub rpc_server: Option<String>,
     pub network_id: Option<String>,
@@ -24,10 +24,7 @@ impl Args {
         let matches = cli().try_get_matches_from(itr)?;
 
         Ok(Args {
-            password: matches
-                .get_one::<String>("password")
-                .cloned()
-                .ok_or_else(|| cli().error(ErrorKind::MissingRequiredArgument, "the --password argument is required"))?,
+            password: matches.get_one::<String>("password").cloned(),
             name: matches.get_one::<String>("name").cloned(),
             rpc_server: matches.get_one::<String>("rpc-server").cloned(),
             network_id: matches.get_one::<String>("network-id").cloned(),
@@ -44,7 +41,7 @@ pub fn cli() -> Command {
     Command::new("kaspawalletd")
         .about(format!("{} (kaspawalletd) v{}", env!("CARGO_PKG_DESCRIPTION"), version()))
         .version(env!("CARGO_PKG_VERSION"))
-        .arg(Arg::new("password").long("password").short('p').help("Wallet password").required(true))
+        .arg(Arg::new("password").long("password").short('p').help("Wallet password"))
         .arg(Arg::new("name").long("name").short('n').help("Name of wallet"))
         .arg(Arg::new("rpc-server").long("rpc-server").short('s').help("Private RPC server URL"))
         .arg(
@@ -82,7 +79,7 @@ mod tests {
         let args = parse(&["-p", "x", "--network-id", "mainnet"]).unwrap();
         assert_eq!(args.listen_address, "127.0.0.1:8082".parse::<SocketAddr>().unwrap());
         assert!(!args.ecdsa);
-        assert_eq!(args.password, "x");
+        assert_eq!(args.password.as_deref(), Some("x"));
         assert_eq!(args.network_id.as_deref(), Some("mainnet"));
         assert!(args.rpc_server.is_none());
         assert!(args.name.is_none());
@@ -106,9 +103,9 @@ mod tests {
     }
 
     #[test]
-    fn password_required() {
-        let err = parse(&["--network-id", "mainnet"]).err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    fn password_optional() {
+        let args = parse(&["--network-id", "mainnet"]).unwrap();
+        assert!(args.password.is_none());
     }
 
     #[test]
