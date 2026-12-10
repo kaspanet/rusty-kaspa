@@ -27,8 +27,8 @@ use crate::{
     },
     processes::{
         dagknight::{
+            stores::DagKnightStores,
             umc_tree::{Capacities, UmcTreeStores},
-            umc_voting::SignedWork,
         },
         ghostdag::ordering::SortableBlock,
         reachability::inquirer as reachability,
@@ -67,9 +67,9 @@ pub struct ConsensusStorage {
     pub pruning_meta_stores: Arc<RwLock<PruningMetaStores>>,
     pub virtual_stores: Arc<RwLock<VirtualStores>>,
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
-    pub coloring_store: Arc<DbConflictZoneColoringStore>,
-    /// UMC tree facade over the same database, sharing the conflict-zone version map.
-    pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+
+    /// The DagKnight stores: the conflict-zone coloring store and the UMC tree facade over one version map.
+    pub dagknight_stores: DagKnightStores,
 
     // Append-only stores
     pub topology_ghostdag_store: Arc<DbGhostdagStore>,
@@ -291,6 +291,7 @@ impl ConsensusStorage {
         let coloring_store =
             Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build(), conflict_zone_versions.clone()));
         let umc_tree_store = Arc::new(UmcTreeStores::new(db.clone(), conflict_zone_versions, Capacities::PRODUCTION));
+        let dagknight_stores = DagKnightStores::new(coloring_store, umc_tree_store);
 
         Arc::new(Self {
             _db: db,
@@ -320,8 +321,7 @@ impl ConsensusStorage {
             smt_stores,
             smt_metadata_store,
             lkg_virtual_state,
-            coloring_store,
-            umc_tree_store,
+            dagknight_stores,
         })
     }
 }

@@ -42,7 +42,6 @@ impl<K: Ord + Copy, V> BoundedCache<K, V> {
     }
 
     /// Drop every entry whose key satisfies `is_dead`, returning the count.
-    #[cfg(test)]
     pub(crate) fn remove_versions(&mut self, is_dead: impl Fn(&K) -> bool) -> usize {
         let dead: Vec<K> = self.entries.iter().filter(|(key, _)| is_dead(key)).map(|(key, _)| *key).collect();
         let count = dead.len();
