@@ -19,10 +19,16 @@ use kaspa_consensus::{
         },
     },
     processes::{
-        dagknight::{DagknightCounters, protocol::DagknightExecutor, umc_cascade_persistence::MemoryUmcCascadeStore},
+        dagknight::{
+            DagknightCounters,
+            protocol::DagknightExecutor,
+            umc_tree::{Capacities, UmcTreeStores},
+        },
         reachability::tests::{DagBlock, DagBuilder},
     },
 };
+use kaspa_database::create_temp_db;
+use kaspa_database::prelude::{ConnBuilder, VersionMap, VersionNamespaces};
 
 /// Block data used for tie-breaking benchmarks.
 #[derive(Clone)]
@@ -93,6 +99,14 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
     let mut relations = MemoryRelationsStore::new();
     let headers_store = Arc::new(MemoryHeaderStore::new());
 
+    // The committed fills inside the benchmark build UMC states into this
+    // facade; the benchmark reads none of them.
+    let (_tree_store_lifetime, tree_store) = {
+        let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)))
+    };
+
     let dk_executor = DagknightExecutor {
         genesis_hash: ORIGIN,
         coloring_store: coloring_store.clone(),
@@ -100,7 +114,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
         reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
         relations_store: Arc::new(RwLock::new(relations.clone())),
         counters: Arc::new(DagknightCounters::new()),
-        umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+        umc_tree_store: tree_store,
     };
 
     // Build DAG: sort blocks by blue_work, insert into stores
@@ -121,7 +135,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
         builder.add_block_with_selected_parent(DagBlock::new(block.hash, block.parents.clone()), block.selected_parent);
     }
 
-    // Run dagknight on tips — this triggers tie_breaking internally
+    // Run dagknight on tips; this triggers tie_breaking internally
     let dk_data = dk_executor.dagknight(&tips);
 
     (dk_data.selected_parent, dk_data.conflict_ordered_parents.len())

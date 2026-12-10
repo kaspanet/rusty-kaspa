@@ -4,9 +4,15 @@ use kaspa_consensus_core::{BlueWorkType, KType};
 use kaspa_hashes::Hash;
 use kaspa_math::int::SignedInteger;
 
-use crate::model::stores::conflict_zone_coloring::ColoringData;
+use crate::{
+    model::{
+        services::reachability::{MTReachabilityService, ReachabilityService},
+        stores::{conflict_zone_coloring::ColoringData, reachability::ReachabilityStoreReader},
+    },
+    processes::dagknight::umc_tree::Arrival,
+};
 
-/// Signed blue work — `SignedInteger<BlueWorkType>` with sign, used for cascade score
+/// Signed blue work: `SignedInteger<BlueWorkType>` with sign, used for UMC score
 /// accumulation (Uint192-safe).
 pub type SignedWork = SignedInteger<BlueWorkType>;
 
@@ -21,13 +27,45 @@ pub trait ColoringReader {
     fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData>;
 }
 
+/// The blues a coloring merges beyond its selected parent, as positive arrivals.
+pub(crate) fn merged_blues<'a>(
+    cd: &'a ColoringData,
+    work: &'a impl Fn(Hash) -> SignedWork,
+) -> impl Iterator<Item = Arrival<Hash, SignedWork>> + 'a {
+    cd.mergeset_blues.iter().skip(1).map(move |&blue| Arrival { block: blue, blue: true, work: work(blue) })
+}
+
+/// The reds of `cd` that vote against the side of `side_block`, as negative
+/// arrivals.
+///
+/// A side roots at the next chain ancestor of its blocks above the conflict
+/// genesis. A mergeset red of the own side is gray for that side and never
+/// votes, so only the other sides' reds arrive.
+pub(crate) fn foreign_reds<R: ReachabilityStoreReader + Clone>(
+    cd: &ColoringData,
+    side_block: Hash,
+    conflict_genesis: Hash,
+    reachability: &MTReachabilityService<R>,
+    work: &impl Fn(Hash) -> SignedWork,
+) -> Vec<Arrival<Hash, SignedWork>> {
+    if cd.mergeset_reds.is_empty() {
+        return Vec::new();
+    }
+    let own_side_root = reachability.get_next_chain_ancestor(side_block, conflict_genesis);
+    cd.mergeset_reds
+        .iter()
+        .filter(|&red| !reachability.is_chain_ancestor_of(own_side_root, *red))
+        .map(|&red| Arrival { block: red, blue: false, work: work(red) })
+        .collect()
+}
+
 /// Input to a single UMC voting call, shared by all `UmcVoter` implementations.
 pub struct UmcVotingContext<'a> {
     /// The latest common chain ancestor of the zone (conflict genesis).
     pub conflict_genesis: Hash,
     /// Tips of the subgroup being evaluated (virtual block conditioned on these).
     pub subgroup: &'a [Hash],
-    /// The k-coloring data of the virtual GD — head of the virtual GD chain.
+    /// The k-coloring data of the virtual GD: head of the virtual GD chain.
     pub virtual_cd: &'a ColoringData,
     /// The rank `k` under test.
     pub k: KType,
@@ -35,30 +73,23 @@ pub struct UmcVotingContext<'a> {
     pub coloring_reader: &'a dyn ColoringReader,
 }
 
-/// Trait for UMC cascade voting, isolating the voting strategy from the DAGKnight
+/// Trait for UMC voting, isolating the voting strategy from the DAGKnight
 /// executor for testability. Mirrors the `TieBreaker` trait in `tie_breaking.rs`.
 pub trait UmcVoter {
     /// Runs UMC voting for the zone described by `ctx`.
-    fn vote(&self, ctx: &UmcVotingContext<'_>) -> CascadeResult;
+    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult;
 }
 
-/// Cascade result including flip statistics for performance monitoring.
+/// Outcome of one UMC vote: the decision, the root minimum it rests on, and
+/// how many arrivals the vote applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CascadeResult {
-    pub virtual_score: SignedWork,
+pub struct VoteResult {
+    /// The working tree's root minimum over the voted zone.
+    pub root_minimum: SignedWork,
+    /// Whether the zone passed the UMC test at the deficit.
     pub accepted: bool,
-    pub flips: u64,
+    /// Arrivals the vote applied: the virtual mergeset.
     pub voting_blocks: u64,
-    /// Whether this cascade started from a persisted checkpoint state.
-    pub from_checkpoint: bool,
-    /// Estimated blue blocks skipped by loading from checkpoint.
-    /// Calculated as virtual_cd.blue_score - checkpoint_block.blue_score,
-    /// representing the number of blue blocks we didn't need to visit.
-    /// Zero if cascade started from scratch.
-    pub estimated_effort_saved: u64,
-    /// Total blue blocks in the conflict zone (virtual_cd.blue_score).
-    /// Used as denominator for effort_saved percentage.
-    pub estimated_effort_total: u64,
 }
 
 #[cfg(test)]
@@ -70,24 +101,32 @@ pub mod test_fixtures {
         BlockHashMap, HashKTypeMap, HashMapCustomHasher, KType,
         blockhash::{BlockHashes, ORIGIN},
     };
+    use kaspa_database::create_temp_db;
+    use kaspa_database::prelude::{ConnBuilder, DB, VersionMap, VersionNamespaces};
+    use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
     use parking_lot::RwLock;
     use serde::Deserialize;
 
-    use super::{SignedWork, UmcVotingContext};
-    use crate::processes::{
-        difficulty::calc_work,
-        reachability::tests::{DagBlock, DagBuilder},
-    };
+    use super::{SignedWork, UmcVotingContext, foreign_reds, merged_blues};
     use crate::{
         model::{
-            services::reachability::MTReachabilityService,
+            services::reachability::{MTReachabilityService, ReachabilityService},
             stores::{
-                conflict_zone_coloring::ColoringData, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
+                conflict_zone_coloring::{ColoringData, ConflictZoneColoringKey},
+                headers::{HeaderStoreReader, MemoryHeaderStore},
+                reachability::MemoryReachabilityStore,
                 relations::MemoryRelationsStore,
             },
         },
-        processes::dagknight::umc_voting::ColoringReader,
+        processes::{
+            dagknight::{
+                umc_tree::{AncestryProbe, Arrival, Capacities, OpenTree, UmcTreeStore, UmcTreeStores},
+                umc_voting::ColoringReader,
+            },
+            difficulty::calc_work,
+            reachability::tests::{DagBlock, DagBuilder},
+        },
         test_helpers::insert_header,
     };
 
@@ -164,6 +203,9 @@ pub mod test_fixtures {
     /// See `expected_score()` for the protocol-independent oracle of the expected score.
     pub struct Fixture {
         pub reachability: MTReachabilityService<MemoryReachabilityStore>,
+        /// The stores behind the services, for tests that add blocks.
+        pub reachability_store: Arc<RwLock<MemoryReachabilityStore>>,
+        pub relations_store: Arc<RwLock<MemoryRelationsStore>>,
         pub headers: Arc<MemoryHeaderStore>,
         pub reader: MemoryColoringReader,
         pub virtual_cd: Arc<ColoringData>,
@@ -222,8 +264,13 @@ pub mod test_fixtures {
                 data.virtual_cd.blue_score,
             ));
 
+            let reachability_store = Arc::new(RwLock::new(reachability));
+            let reachability = MTReachabilityService::new(reachability_store.clone());
+            let relations_store = Arc::new(RwLock::new(relations));
             Self {
-                reachability: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
+                reachability,
+                reachability_store,
+                relations_store,
                 headers,
                 reader,
                 virtual_cd,
@@ -243,11 +290,11 @@ pub mod test_fixtures {
             }
         }
 
-        /// Expected `virtual_score`, hand-calculated from the zone (loaded from
+        /// Expected `root_minimum`, hand-calculated from the zone (loaded from
         /// `umc_fixture.json`) as a protocol-independent oracle (the voters must agree
         /// with this without being able to read it):
         ///
-        ///   virtual_score = Σ_blue vote(B) + deficit − Σ_red work(R)
+        ///   root_minimum = Σ_blue vote(B) + deficit − Σ_red work(R)
         ///
         /// Voting blues: 11, 10, 9, 7, 6, 5, 4, 3, 2 + CG(1);
         /// Voting reds: 12..17
@@ -264,13 +311,881 @@ pub mod test_fixtures {
         ///   vote(2)  = +w  future blues +8w, reds {17} = 1w,       8w − 1w ≥ 0
         ///   vote(1)  = +w  future blues +9w, reds {12..17} = 6w,   9w − 6w ≥ 0
         ///
-        /// (Gray red 8 never votes although it is a red in the futures of 2 (the NCA) — the NCA
+        /// (Gray red 8 never votes although it is a red in the futures of 2 (the NCA); the NCA
         /// filter removes it. Reds come from blocks extending NCA=12
         ///
-        /// virtual_score = (10 × +w) + 0 − 6w = 4w
+        /// root_minimum = (10 × +w) + 0 − 6w = 4w
         pub fn expected_score(&self) -> SignedWork {
             let w = calc_work(0x207fffff);
             SignedWork::from(w * 4u64)
         }
+
+        /// Add `block` with `parents` and `selected_parent`, with a header of
+        /// the uniform bits: a genuinely new arrival for a test that grows the
+        /// virtual mergeset.
+        pub fn add_block(&self, block: Hash, parents: &[Hash], selected_parent: Hash) {
+            let mut reachability = self.reachability_store.write();
+            let mut relations = self.relations_store.write();
+            DagBuilder::new(&mut *reachability, &mut *relations)
+                .add_block_with_selected_parent(DagBlock::new(block, parents.to_vec()), selected_parent);
+            insert_header(&self.headers, block, parents.to_vec(), calc_work(0x207fffff));
+        }
+
+        /// Add `block` as a chain child of `parent`: the one-parent case of
+        /// [`Self::add_block`].
+        pub fn add_child(&self, block: Hash, parent: Hash) {
+            self.add_block(block, &[parent], parent);
+        }
+
+        /// The subgroup's next chain ancestor above the conflict genesis: the
+        /// side's identity in the speculative key.
+        pub fn nca(&self) -> Hash {
+            self.reachability.get_next_chain_ancestor(self.subgroup[0], self.conflict_genesis)
+        }
+
+        /// DAG ancestry through the fixture's reachability: the closure the state builds
+        /// and the from-scratch replays hand to the builder.
+        pub fn ancestry_probe(&self) -> impl Fn(AncestryProbe<'_, Hash>) -> bool + '_ {
+            |probe: AncestryProbe<'_, Hash>| self.reachability.is_dag_ancestor_of(*probe.leaf, *probe.block)
+        }
+
+        /// One chain block's coloring arrivals, exactly the events a state build
+        /// applies: the block's merged blues beyond its selected parent, the
+        /// block itself, and the reds of the sides the block does not belong to.
+        pub fn block_arrivals(&self, block: Hash) -> Vec<Arrival<Hash, SignedWork>> {
+            let cd = self.reader.get_coloring_data(block);
+            let work = |hash: Hash| SignedWork::from(calc_work(self.headers.get_bits(hash).unwrap()));
+            let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(&cd, &work).collect();
+            events.push(Arrival { block, blue: true, work: work(block) });
+            events.extend(foreign_reds(&cd, block, self.conflict_genesis, &self.reachability, &work));
+            events
+        }
+
+        /// The virtual mergeset's arrivals: the merged blues beyond the selected
+        /// parent and the reds of the sides the subgroup does not belong to.
+        pub fn virtual_arrivals(&self) -> Vec<Arrival<Hash, SignedWork>> {
+            let work = |hash: Hash| SignedWork::from(calc_work(self.headers.get_bits(hash).unwrap()));
+            let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(self.virtual_cd.as_ref(), &work).collect();
+            events.extend(foreign_reds(self.virtual_cd.as_ref(), self.subgroup[0], self.conflict_genesis, &self.reachability, &work));
+            events
+        }
+
+        /// The selected-parent chain from the conflict genesis to the virtual selected
+        /// parent, genesis included, bottom-up: the order the states build in.
+        pub fn chain(&self) -> Vec<Hash> {
+            let mut chain = Vec::new();
+            let mut current = self.virtual_cd.selected_parent;
+            while current != self.conflict_genesis {
+                chain.push(current);
+                current = self.reader.get_coloring_data(current).selected_parent;
+            }
+            chain.push(self.conflict_genesis);
+            chain.reverse();
+            chain
+        }
+
+        /// Every arrival the zone applies, in arrival order: the chain blocks' events
+        /// bottom-up, then the virtual mergeset's. A from-scratch builder fed these
+        /// lands on the tree a vote resumes to.
+        pub fn zone_events(&self) -> Vec<Arrival<Hash, SignedWork>> {
+            let mut events = Vec::new();
+            for block in self.chain() {
+                events.extend(self.block_arrivals(block));
+            }
+            events.extend(self.virtual_arrivals());
+            events
+        }
+
+        /// A DB-backed UMC tree facade carrying the fixture zone's states: each chain
+        /// block's state is published at the id its anchor key registers, extending its
+        /// selected parent's state with its coloring arrivals, exactly the state image
+        /// a vote resumes from.
+        pub fn tree_rig(&self) -> TreeRig {
+            let (lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+            let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+            let tree_store = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
+            let chain = self.chain();
+            let mut state_ids: HashMap<Hash, u64> = HashMap::new();
+            for &block in &chain {
+                let id =
+                    tree_store.register_version(ConflictZoneColoringKey::new(self.conflict_genesis, block, self.k, false)).unwrap();
+                let extends = state_ids.get(&self.reader.get_coloring_data(block).selected_parent).copied();
+                let mut builder = tree_store.begin(self.k, OpenTree { extends, publishes_at: id });
+                for arrival in self.block_arrivals(block) {
+                    builder.apply(arrival, &self.ancestry_probe());
+                }
+                builder.publish().unwrap();
+                state_ids.insert(block, id);
+            }
+            TreeRig { tree_store, state_ids, chain, db, _lifetime: lifetime }
+        }
+    }
+
+    /// The DB-backed state image the tree votes run over: the facade, the published
+    /// state id of every chain block, and the chain the states were built along.
+    pub struct TreeRig {
+        /// The facade the votes run over.
+        pub tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        /// Published state id of every chain block, conflict genesis included.
+        pub state_ids: HashMap<Hash, u64>,
+        /// The selected-parent chain from the conflict genesis to the virtual selected
+        /// parent, bottom-up.
+        pub chain: Vec<Hash>,
+        /// The rig's database, for checks that read around the facade.
+        pub db: Arc<DB>,
+        /// Keeps the database alive; declared last so it drops after the stores.
+        _lifetime: DbLifetime,
+    }
+}
+
+/// Tree-vote tests over the fixture zone: `TreeUmcVoter` and `umc_deficit_work`.
+#[cfg(test)]
+#[allow(clippy::arc_with_non_send_sync)]
+mod tree_voter_tests {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
+
+    use kaspa_consensus_core::{BlueWorkType, KType, blockhash::ORIGIN, header::Header};
+    use kaspa_database::create_temp_db;
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DB, VersionMap, VersionNamespaces};
+    use kaspa_database::registry::DatabaseStorePrefixes;
+    use kaspa_hashes::Hash;
+    use kaspa_math::Uint192;
+    use num_traits::Zero;
+    use parking_lot::RwLock;
+    use rocksdb::WriteBatch;
+
+    use super::test_fixtures::{Fixture, MemoryColoringReader, make_cd};
+    use super::{ColoringReader, SignedWork, UmcVoter, UmcVotingContext};
+    use crate::model::services::reachability::{MTReachabilityService, ReachabilityService};
+    use crate::model::stores::{
+        conflict_zone_coloring::{ConflictZoneColoringKey, DbConflictZoneColoringStore},
+        headers::MemoryHeaderStore,
+        reachability::MemoryReachabilityStore,
+        relations::MemoryRelationsStore,
+    };
+    use crate::processes::dagknight::stores::DagKnightStores;
+    use crate::processes::dagknight::umc_tree::{
+        AncestryProbe, Arrival, Capacities, MemoryUmcTreeStore, OpenTree, SpeculativeKey, UmcTreeStore, UmcTreeStoreReader,
+        UmcTreeStores, test_support::test_facade,
+    };
+    use crate::processes::dagknight::umc_tree_voter::{TreeUmcVoter, umc_deficit_work};
+    use crate::processes::difficulty::calc_work;
+    use crate::processes::reachability::tests::{DagBlock, DagBuilder};
+
+    /// The fixture zone (k = 0, deficit zero) is accepted from the tip's
+    /// published state: only the virtual mergeset's reds are applied, the tip
+    /// itself being a leaf of that state already.
+    #[test]
+    fn tree_vote_accepts_the_fixture_zone_from_the_tip_state() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let voter = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            rig.tree_store.clone(),
+            umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
+        );
+        let result = voter.vote(&fixture.context());
+
+        assert!(result.accepted, "the fixture zone qualifies at the k=0 deficit of zero");
+        assert_eq!(result.voting_blocks, 6, "the virtual mergeset only: reds 12..17 vote");
+        assert_eq!(result.root_minimum, SignedWork::zero(), "the tip leaf sits at zero and no leaf is below it");
+    }
+
+    /// The vote equals a from-scratch replay of the same events over an exact
+    /// memory store: the resumed tip state plus the virtual mergeset lands on
+    /// the tree the full replay lands on, in root minimum and qualification.
+    #[test]
+    fn tree_vote_matches_a_from_scratch_replay_of_the_zone_events() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        let result = voter.vote(&fixture.context());
+
+        let store = MemoryUmcTreeStore::<Hash, SignedWork>::new();
+        let probe = fixture.ancestry_probe();
+        let publishes_at = store.allocate().unwrap();
+        let mut builder = store.begin(fixture.k, OpenTree { extends: None, publishes_at });
+        assert!(builder.apply_delta(fixture.zone_events(), deficit, &probe).accepted, "the replayed zone qualifies at the deficit");
+        let minimum = builder.minimum_score().expect("the replayed zone has leaves");
+        assert_eq!(minimum, SignedWork::zero(), "hand-derived: the tip leaf sits at zero and no leaf below it");
+
+        assert_eq!(result.root_minimum, minimum, "the vote's root minimum equals the replay's");
+        assert_eq!(result.accepted, builder.qualifies(deficit), "the vote decides like the replay at the same deficit");
+    }
+
+    /// The state's `anchor_version`: the id it extends, or `None` from scratch.
+    fn anchor_version(store: &UmcTreeStores<Hash, SignedWork>, k: KType, id: u64) -> Option<u64> {
+        store.metadata(k, id).unwrap().expect("the state is published").anchor_version
+    }
+
+    /// `prefix` followed by `suffix`.
+    fn prefixed(prefix: u8, suffix: &[u8]) -> Vec<u8> {
+        let mut key = vec![prefix];
+        key.extend_from_slice(suffix);
+        key
+    }
+
+    /// Number of raw database keys starting with `prefix`.
+    fn count_prefixed(db: &Arc<DB>, prefix: &[u8]) -> usize {
+        let mut iter = db.raw_iterator();
+        iter.seek(prefix);
+        let mut count = 0;
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
+            if !key.starts_with(prefix) {
+                break;
+            }
+            count += 1;
+            iter.next();
+        }
+        count
+    }
+
+    /// The vote's speculative publish: exactly one unanchored state per fresh
+    /// run, nothing further on a pure repeat, the committed registrations
+    /// untouched, and the id durable with that publish.
+    #[test]
+    fn tree_vote_publishes_one_speculative_state_per_run() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let index = [u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex)];
+        let reserved =
+            VersionMap::<ConflictZoneColoringKey>::new(rig.db.clone(), VersionNamespaces::CONFLICT_ZONES, 0).reserve().unwrap();
+        assert_eq!(count_prefixed(&rig.db, &index), 0, "the rig published no speculative state");
+
+        let voter = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            rig.tree_store.clone(),
+            umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
+        );
+        let first = voter.vote(&fixture.context());
+        assert!(first.accepted, "the vote answered");
+
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the vote published a speculative entry");
+        assert_eq!(entry.sp, fixture.virtual_cd.selected_parent, "the entry names the run's selected parent");
+        assert_eq!(entry.events.len() as u64, first.voting_blocks, "the entry carries the run's whole event list");
+        assert_eq!(entry.id, reserved, "the vote published at the id it reserved off the shared image");
+        assert!(rig.tree_store.metadata(fixture.k, entry.id).unwrap().is_some(), "the speculative state is published");
+        assert_eq!(count_prefixed(&rig.db, &index), 1, "one existence key per speculative state");
+        let marker = prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &entry.id.to_be_bytes());
+        assert!(rig.db.get(marker).unwrap().is_some(), "the id became durable with its publish");
+
+        let repeat = voter.vote(&fixture.context());
+        assert_eq!(repeat, first, "a pure repeat answers from the published state");
+        let entry_after = rig.tree_store.speculative_entry(&key).unwrap().expect("the entry stands");
+        assert_eq!(entry_after.id, entry.id, "a pure repeat publishes nothing new");
+        assert_eq!(count_prefixed(&rig.db, &index), 1, "a pure repeat leaves no second existence key");
+
+        for &block in rig.chain.iter() {
+            let id = rig.state_ids[&block];
+            assert!(rig.tree_store.metadata(fixture.k, id).unwrap().is_some(), "state of block {block:?} stands");
+        }
+    }
+
+    /// A blue arrival extends the previous run as a red one does: with the
+    /// selected parent standing and one more blue in the virtual mergeset (a
+    /// fresh child of the tip), the second vote extends the first run's
+    /// published state and lands exactly on the from-scratch rebuild of the
+    /// grown run.
+    #[test]
+    fn tree_vote_extends_the_previous_run_on_a_new_blue() {
+        let fixture = Fixture::new();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let new_blue: Hash = 101_u64.into();
+        fixture.add_child(new_blue, fixture.virtual_cd.selected_parent);
+        let grown = {
+            let reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent, new_blue], reds, 0))
+        };
+        let grown_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &grown,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+
+        let incremental_rig = fixture.tree_rig();
+        let incremental =
+            TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), incremental_rig.tree_store.clone(), deficit);
+        let first = incremental.vote(&fixture.context());
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let first_head = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the first run published").id;
+        let second = incremental.vote(&grown_ctx);
+
+        let fresh_rig = fixture.tree_rig();
+        let fresh = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
+        let rebuilt = fresh.vote(&grown_ctx);
+
+        assert_eq!(second.root_minimum, rebuilt.root_minimum, "the extension equals the from-scratch rebuild");
+        assert_eq!(second.accepted, rebuilt.accepted, "the extension decides like the rebuild");
+        assert_eq!(second.voting_blocks, first.voting_blocks + 1, "the grown run votes one more arrival");
+        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
+        assert_eq!(
+            anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
+            Some(first_head),
+            "the new blue extends the first run's head, not a rebuild"
+        );
+    }
+
+    /// A new arrival that is an ancestor of one already applied is not an
+    /// extension. A block that was gray for the previous vote (own side, so
+    /// never an event) turns blue while a foreign red descending from it stays
+    /// in the mergeset: applying that blue after the red would lose the red's
+    /// vote on it. The vote rebuilds on the committed state, equals a vote that
+    /// never saw the first run, and charges the new blue for the red.
+    #[test]
+    fn tree_vote_rebuilds_when_a_new_arrival_is_an_ancestor_of_an_applied_one() {
+        let fixture = Fixture::new();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let tip = fixture.virtual_cd.selected_parent;
+        let gray_turned_blue: Hash = 102_u64.into();
+        let red_above_it: Hash = 103_u64.into();
+        let red17: Hash = 17_u64.into();
+        fixture.add_child(gray_turned_blue, tip);
+        fixture.add_block(red_above_it, &[gray_turned_blue, red17], red17);
+        let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        reds.extend([gray_turned_blue, red_above_it]);
+        // Vote 1: the chain child of the tip is gray for this side; the red above it is foreign.
+        let first_cd = Arc::new(make_cd(tip, vec![tip], reds.clone(), 0));
+        // Vote 2, same selected parent: the former gray is blue now, the red above it still foreign.
+        let reds_now: Vec<Hash> = reds.iter().copied().filter(|red| *red != gray_turned_blue).collect();
+        let second_cd = Arc::new(make_cd(tip, vec![tip, gray_turned_blue], reds_now, 0));
+        let first_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &first_cd,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        let second_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &second_cd,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+
+        let rig = fixture.tree_rig();
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        voter.vote(&first_ctx);
+        let second = voter.vote(&second_ctx);
+
+        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the side published its run");
+        assert_eq!(
+            anchor_version(&rig.tree_store, fixture.k, entry.id),
+            Some(rig.state_ids[&tip]),
+            "the run rebuilt on the committed state instead of extending the first vote"
+        );
+        // From scratch the red above the new blue votes on it.
+        let unit = SignedWork::from(calc_work(0x207fffff));
+        let scores = rig.tree_store.scores(fixture.k, entry.id).unwrap();
+        assert_eq!(scores.iter().find(|leaf| leaf.value == gray_turned_blue).map(|leaf| leaf.score), Some(SignedWork::zero() - unit));
+        assert_eq!(second.root_minimum, SignedWork::zero() - unit, "the new blue is the lowest leaf");
+        assert!(!second.accepted, "a blue leaf below zero fails the zero deficit");
+
+        let fresh_rig = fixture.tree_rig();
+        let fresh = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
+        assert_eq!(second, fresh.vote(&second_ctx), "the rebuilt vote equals a vote that never saw the first run");
+    }
+
+    /// A block that changed color rebuilds the run: the same selected parent
+    /// and the same blocks, one of them red where the previous run had it
+    /// blue, is not an extension, and the vote still equals the from-scratch
+    /// rebuild.
+    #[test]
+    fn tree_vote_rebuilds_when_an_arrival_changed_color() {
+        let fixture = Fixture::new();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let moved: Hash = 17_u64.into();
+        let blue_first = {
+            let reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().filter(|red| *red != moved).collect();
+            Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent, moved], reds, 0))
+        };
+        let original = fixture.context();
+        let blue_first_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &blue_first,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+
+        let rig = fixture.tree_rig();
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        voter.vote(&blue_first_ctx);
+        let second = voter.vote(&original);
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        assert_eq!(
+            anchor_version(&rig.tree_store, fixture.k, entry.id),
+            Some(rig.state_ids[&fixture.virtual_cd.selected_parent]),
+            "a changed color is not an extension: the run rebuilds on the committed state"
+        );
+
+        let fresh_rig = fixture.tree_rig();
+        let fresh = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
+        assert_eq!(second, fresh.vote(&original), "the rebuilt vote equals a vote that never saw the other run");
+    }
+
+    /// Every speculative state a zone ever published leaves with the zone,
+    /// replaced runs included. Three runs for one side (the selected parent
+    /// moves away and back, so two runs are replaced) and the zone prune
+    /// through the DagKnight stores leave no record, metadata, marker, side row
+    /// or existence key of any of them.
+    #[test]
+    fn replaced_runs_leave_with_the_zone() {
+        let fixture = Fixture::new();
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+        let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
+        let tree = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
+        let dk = DagKnightStores::new(coloring, tree.clone());
+        let k = fixture.k;
+        let root = fixture.conflict_genesis;
+        // Committed states, published the way the manager publishes them.
+        let mut state_ids: HashMap<Hash, u64> = HashMap::new();
+        for &block in fixture.chain().iter() {
+            let id = tree.register_version(ConflictZoneColoringKey::new(root, block, k, false)).unwrap();
+            let extends = state_ids.get(&fixture.reader.get_coloring_data(block).selected_parent).copied();
+            let mut builder = tree.begin(k, OpenTree { extends, publishes_at: id });
+            builder.apply_delta(fixture.block_arrivals(block), SignedWork::zero(), &fixture.ancestry_probe());
+            builder.publish().unwrap();
+            state_ids.insert(block, id);
+        }
+        let voter = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            tree.clone(),
+            umc_deficit_work(k, root, &fixture.headers),
+        );
+        let side = SpeculativeKey::new(root, k, fixture.nca());
+        let moved: Hash = 10_u64.into();
+        let other_virtual = Arc::new(make_cd(moved, vec![moved], fixture.virtual_cd.mergeset_reds.iter().copied().collect(), 0));
+        let other_ctx = UmcVotingContext {
+            conflict_genesis: root,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &other_virtual,
+            k,
+            coloring_reader: &fixture.reader,
+        };
+
+        let run_1 = voter.vote(&fixture.context());
+        let head_1 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        voter.vote(&other_ctx);
+        let head_2 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        // Back on the first selected parent: a third run replaces the second.
+        let run_3 = voter.vote(&fixture.context());
+        let head_3 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        assert!(head_1 < head_2 && head_2 < head_3, "each run takes a fresh id");
+        assert_eq!(run_3, run_1, "the third run lands where the first did");
+
+        let namespaces = [
+            DatabaseStorePrefixes::DagKnightUmcNodes,
+            DatabaseStorePrefixes::DagKnightUmcVersions,
+            DatabaseStorePrefixes::DagKnightConflictZoneVersions,
+            DatabaseStorePrefixes::DagKnightConflictZoneCounter,
+            DatabaseStorePrefixes::DagKnightUmcSpeculative,
+            DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex,
+        ];
+        for namespace in namespaces {
+            assert!(count_prefixed(&db, &[u8::from(namespace)]) > 0, "the zone holds keys in {namespace:?} before the prune");
+        }
+
+        // The pruning processor's sequence: one batch, one commit, then the
+        // caches are forgotten.
+        let mut batch = WriteBatch::default();
+        let pruned = dk.prune_rooted_into(&mut batch, root).unwrap();
+        db.write(batch).unwrap();
+        dk.forget(&pruned);
+
+        assert_eq!(pruned.registrations.len(), fixture.chain().len(), "every committed registration of the zone is pruned");
+        assert_eq!(pruned.speculative.iter().map(|(_, id)| *id).collect::<HashSet<_>>(), HashSet::from([head_1, head_2, head_3]));
+        for namespace in namespaces {
+            assert_eq!(count_prefixed(&db, &[u8::from(namespace)]), 0, "{namespace:?} is empty after the zone prune");
+        }
+        for id in [head_1, head_2, head_3] {
+            assert!(tree.metadata(k, id).unwrap().is_none(), "speculative state {id} is gone");
+        }
+        assert!(tree.speculative_entry(&side).unwrap().is_none(), "the side row left with the zone");
+    }
+
+    /// The gray appended to the virtual mergeset grows the event run while the
+    /// selected parent stands: the second vote must extend the first's published
+    /// state by the suffix alone and land exactly on the from-scratch rebuild of
+    /// the grown run. Kills the prefix validation: an extension without the
+    /// entry's exact event prefix double-applies, and a rebuild that ignores a
+    /// valid prefix wastes the run.
+    #[test]
+    fn tree_vote_extends_the_previous_run_on_a_growing_event_run() {
+        let fixture = Fixture::new();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let new_red: Hash = 100_u64.into();
+        fixture.add_child(new_red, 17_u64.into());
+        let grown_virtual = {
+            let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            reds.push(new_red);
+            Arc::new(make_cd(fixture.virtual_cd.selected_parent, fixture.virtual_cd.mergeset_blues.iter().copied().collect(), reds, 0))
+        };
+        let grown_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &grown_virtual,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+
+        let incremental_rig = fixture.tree_rig();
+        let incremental =
+            TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), incremental_rig.tree_store.clone(), deficit);
+        let first = incremental.vote(&fixture.context());
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let first_head = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the first run published").id;
+        let second = incremental.vote(&grown_ctx);
+
+        let fresh_rig = fixture.tree_rig();
+        let fresh = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
+        let rebuilt = fresh.vote(&grown_ctx);
+
+        assert_eq!(second.root_minimum, rebuilt.root_minimum, "the extension equals the from-scratch rebuild");
+        assert_eq!(second.accepted, rebuilt.accepted, "the extension decides like the rebuild");
+        assert_eq!(second.voting_blocks, first.voting_blocks + 1, "the grown run votes one more arrival");
+
+        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
+        assert_eq!(
+            anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
+            Some(first_head),
+            "the suffix state extends the first run's head, not a rebuild"
+        );
+        let fresh_entry = fresh_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        assert_eq!(fresh_entry.events, entry.events, "both rigs describe the same run");
+        assert_ne!(fresh_entry.id, entry.id, "the rigs published distinct states");
+    }
+
+    /// A failing deficit still stores the state, and the next vote extends it:
+    /// reuse never depends on the UMC outcome.
+    #[test]
+    fn tree_vote_stores_failing_states_and_extends_them() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        // Zero root minimum against a negative allowance: every leaf fails.
+        let deficit = -SignedWork::from(calc_work(0x207fffff));
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        let first = voter.vote(&fixture.context());
+        assert!(!first.accepted, "the fixture zone fails at the negative allowance");
+
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let first_id = rig.tree_store.speculative_entry(&key).unwrap().expect("the failing state is stored").id;
+
+        let new_red: Hash = 100_u64.into();
+        fixture.add_child(new_red, 17_u64.into());
+        let grown_virtual = {
+            let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            reds.push(new_red);
+            Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent], reds, 0))
+        };
+        let grown_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &grown_virtual,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        voter.vote(&grown_ctx);
+        let extended = rig.tree_store.speculative_entry(&key).unwrap().expect("the entry stands");
+        assert_ne!(extended.id, first_id, "the run after a failing state extends it");
+        assert_eq!(
+            anchor_version(&rig.tree_store, fixture.k, extended.id),
+            Some(first_id),
+            "the extension chains to the failing state"
+        );
+        assert_eq!(extended.events.len() as u64, 7, "the entry carries the grown run: six reds plus the appended one");
+    }
+
+    /// The sidecar is durable: a restarted voter validates the stored entry and
+    /// answers a pure repeat from the published state without publishing again.
+    /// Kills the in-memory fingerprint: a voter that lost its memory and rebuilds
+    /// anyway burns a state per restart.
+    #[test]
+    fn tree_vote_speculative_resume_survives_a_restart() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let first_voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        let first = first_voter.vote(&fixture.context());
+        let head = rig.tree_store.speculative_entry(&key).unwrap().expect("the first run published").id;
+        drop(first_voter);
+
+        let second_voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        let second = second_voter.vote(&fixture.context());
+        assert_eq!(second, first, "the restarted voter answers identically");
+
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the entry stands");
+        assert_eq!(entry.id, head, "the restart published nothing new: a rebuild would have taken a fresh id");
+    }
+
+    /// A different selected parent is a different run: the entry is replaced,
+    /// never extended across runs.
+    #[test]
+    fn tree_vote_rebuilds_when_the_run_builds_on_another_selected_parent() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        voter.vote(&fixture.context());
+
+        let sp: Hash = 10_u64.into();
+        let other_sp_virtual = Arc::new(make_cd(sp, vec![sp], fixture.virtual_cd.mergeset_reds.iter().copied().collect(), 0));
+        let other_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &other_sp_virtual,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        voter.vote(&other_ctx);
+
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        assert_eq!(entry.sp, sp, "the entry names the new run's selected parent");
+        assert_eq!(
+            entry.events.len(),
+            fixture.virtual_cd.mergeset_reds.len(),
+            "the other-parent run replaced the entry, it did not extend it"
+        );
+    }
+
+    /// The contested-zone streak, end to end: the selected parent stands while
+    /// arrival after arrival lands in the virtual mergeset, so every re-vote
+    /// extends the previous run's published state by its suffix alone. The root
+    /// minimum slips one work unit per arriving red until the zone fails the
+    /// deficit mid-streak (the failing run still chains), and a selected-parent
+    /// advance finally ends the streak with a rebuild from that parent's
+    /// committed state. The streak's last answer equals a from-scratch voter
+    /// that only ever saw the final mergeset.
+    /// Kills the streak reuse: a voter that rebuilds per arrival re-applies the
+    /// whole run at every evaluation and never chains heads, so a contested
+    /// zone pays quadratically and loses its failing runs' work.
+    #[test]
+    fn tree_vote_streak_of_arrivals_chains_suffixes_until_the_parent_moves() {
+        let fixture = Fixture::new();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let unit = SignedWork::from(calc_work(0x207fffff));
+        let tip = fixture.virtual_cd.selected_parent;
+        let rig = fixture.tree_rig();
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+
+        // The opening vote: the tip's committed state plus the six foreign
+        // reds. Its published head is the streak's first link. The root
+        // minimum sits at the newest leaf (zero); the red load lands on the
+        // genesis leaf, the observable the streak steps below.
+        let first = voter.vote(&fixture.context());
+        assert!(first.accepted, "the fixture zone qualifies at the zero deficit");
+        assert_eq!(first.root_minimum, SignedWork::zero(), "the newest leaf pins the root minimum");
+        assert_eq!(first.voting_blocks, 6, "the virtual mergeset only: the six foreign reds");
+        let genesis_leaf = |id: u64| {
+            rig.tree_store
+                .scores(fixture.k, id)
+                .unwrap()
+                .into_iter()
+                .find(|leaf| leaf.value == fixture.conflict_genesis)
+                .expect("the genesis leaf stands in every state")
+                .score
+        };
+        let mut head = rig.tree_store.speculative_entry(&key).unwrap().expect("the opening vote published").id;
+        assert_eq!(
+            anchor_version(&rig.tree_store, fixture.k, head),
+            Some(rig.state_ids[&tip]),
+            "the opening run extends the tip's committed state"
+        );
+        assert_eq!(
+            genesis_leaf(head),
+            fixture.expected_score() - unit,
+            "the oracle score less the leaf's own vote: nine chain blues minus the six reds"
+        );
+
+        // Five arrivals on the standing parent: each adds one foreign red to
+        // the mergeset beyond the tip, and the next vote applies only it.
+        let mut expected_genesis = fixture.expected_score() - unit;
+        // What a committed-only voter re-applies: the whole run, per evaluation.
+        let mut re_applied = first.voting_blocks;
+        // Five arrivals on the standing parent, each a fresh foreign red: a
+        // chain hanging off the red 17.
+        for i in 0..5u64 {
+            fixture.add_child(Hash::from_u64_word(100 + i), Hash::from_u64_word(if i == 0 { 17 } else { 99 + i }));
+        }
+        let mut last = first;
+        for step in 0..5u64 {
+            let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            reds.extend((0..=step).map(|i| Hash::from_u64_word(100 + i)));
+            let grown_virtual = Arc::new(make_cd(tip, vec![tip], reds, 0));
+            let grown_ctx = UmcVotingContext {
+                conflict_genesis: fixture.conflict_genesis,
+                subgroup: &fixture.subgroup,
+                virtual_cd: &grown_virtual,
+                k: fixture.k,
+                coloring_reader: &fixture.reader,
+            };
+            last = voter.vote(&grown_ctx);
+            expected_genesis = expected_genesis - unit;
+
+            let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the arrival's run published");
+            assert!(entry.id > head, "each arrival takes a fresh head");
+            assert_eq!(
+                anchor_version(&rig.tree_store, fixture.k, entry.id),
+                Some(head),
+                "the arrival's state extends the previous head, not a rebuild"
+            );
+            assert_eq!(entry.events.len() as u64, 7 + step, "the entry carries the grown run");
+            assert_eq!(last.voting_blocks, 7 + step, "the vote still reports the whole run");
+            assert_eq!(genesis_leaf(entry.id), expected_genesis, "each red lands exactly once: the suffixes compose");
+            // The root minimum sits at the newest leaf until the loaded
+            // genesis leaf sinks below zero and takes over as the minimum.
+            assert_eq!(
+                last.root_minimum,
+                std::cmp::min(SignedWork::zero(), expected_genesis),
+                "the root minimum follows the loaded genesis leaf down"
+            );
+            assert_eq!(
+                last.accepted,
+                expected_genesis >= SignedWork::zero(),
+                "the zone slips over the deficit once the genesis leaf goes negative, and the failing runs still chain"
+            );
+            head = entry.id;
+            re_applied += last.voting_blocks;
+        }
+        // The streak applied each arrival once (eleven events total); a
+        // committed-only voter re-applies the run per evaluation.
+        assert_eq!(re_applied, 6 + 7 + 8 + 9 + 10 + 11, "the re-applied total grows quadratically with the streak");
+
+        // A from-scratch voter that only ever saw the final mergeset answers
+        // identically: the chained extensions composed into the same state.
+        let fresh_rig = fixture.tree_rig();
+        let fresh_voter =
+            TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
+        let mut final_reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        final_reds.extend((0..5u64).map(|i| Hash::from_u64_word(100 + i)));
+        let final_virtual = Arc::new(make_cd(tip, vec![tip], final_reds.clone(), 0));
+        let fresh_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &final_virtual,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        let fresh = fresh_voter.vote(&fresh_ctx);
+        assert_eq!(last.root_minimum, fresh.root_minimum, "the streak's final state equals the from-scratch rebuild");
+        assert_eq!(last.accepted, fresh.accepted, "the streak's final decision equals the from-scratch rebuild");
+        let fresh_entry = fresh_rig.tree_store.speculative_entry(&key).unwrap().expect("the fresh voter published");
+        assert_eq!(fresh_entry.events, rig.tree_store.speculative_entry(&key).unwrap().expect("the streak entry stands").events);
+        assert!(rig.tree_store.metadata(fixture.k, head).unwrap().is_some(), "the streak's states stay published");
+
+        // The parent finally moves: a heavier same-side block becomes the
+        // selected parent, the entry misses, and the vote rebuilds from that
+        // parent's committed state rather than the streak's head.
+        let sp: Hash = 10_u64.into();
+        let moved_virtual = Arc::new(make_cd(sp, vec![sp, tip], final_reds, 0));
+        let moved_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &moved_virtual,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        voter.vote(&moved_ctx);
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        assert_eq!(entry.sp, sp, "the entry names the new selected parent");
+        assert_eq!(
+            anchor_version(&rig.tree_store, fixture.k, entry.id),
+            Some(rig.state_ids[&sp]),
+            "the moved run rebuilds on the new parent's committed state, not on the streak's head"
+        );
+        assert_eq!(entry.events.len(), 12, "the tip's blue plus the eleven reds");
+    }
+
+    /// The deficit boundary at k = 4: umc_deficit_work is isqrt(4) units of the
+    /// genesis work, the zone's root minimum sits exactly at minus that, and
+    /// one SignedWork unit of allowance either side flips the acceptance. The
+    /// zone: a genesis leaf, the tip as its child, and three reds off the
+    /// genesis, so the genesis leaf lands at minus two units of work exactly.
+    #[test]
+    fn deficit_boundary_of_umc_deficit_work_flips_acceptance_at_k_four() {
+        let g: Hash = 1_u64.into();
+        let c: Hash = 2_u64.into();
+        let r1: Hash = 3_u64.into();
+        let r2: Hash = 4_u64.into();
+        let r3: Hash = 5_u64.into();
+        let k: KType = 4;
+
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        {
+            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
+            builder.init();
+            builder.add_block(DagBlock::new(g, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(c, vec![g]), g);
+            builder.add_block_with_selected_parent(DagBlock::new(r1, vec![g]), g);
+            builder.add_block_with_selected_parent(DagBlock::new(r2, vec![g]), g);
+            builder.add_block_with_selected_parent(DagBlock::new(r3, vec![g]), g);
+        }
+        let headers = Arc::new(MemoryHeaderStore::new());
+        for (hash, parents, blue_work) in [(g, vec![], 0u64), (c, vec![g], 1), (r1, vec![g], 1), (r2, vec![g], 1), (r3, vec![g], 1)] {
+            let mut header = Header::from_precomputed_hash(hash, parents);
+            header.bits = 0x207fffff;
+            header.blue_work = BlueWorkType::from_u64(blue_work);
+            headers.insert(Arc::new(header));
+        }
+        let mut reader = MemoryColoringReader::default();
+        reader.add(g, make_cd(ORIGIN, vec![], vec![], 0));
+        reader.add(c, make_cd(g, vec![g], vec![], 1));
+
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let is_ancestor = |probe: AncestryProbe<'_, Hash>| reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
+
+        let unit = SignedWork::from(calc_work(0x207fffff));
+        let (_lifetime, tree_store) = test_facade();
+        let publish = |extends: Option<u64>, block: Hash| {
+            let id = tree_store.register_version(ConflictZoneColoringKey::new(g, block, k, false)).unwrap();
+            let mut builder = tree_store.begin(k, OpenTree { extends, publishes_at: id });
+            builder.apply(Arrival { block, blue: true, work: unit }, &is_ancestor);
+            builder.publish().unwrap()
+        };
+        let id_g = publish(None, g);
+        publish(Some(id_g), c);
+
+        let virtual_cd = Arc::new(make_cd(c, vec![c], vec![r1, r2, r3], 2));
+        let subgroup = vec![c];
+        let ctx = UmcVotingContext { conflict_genesis: g, subgroup: &subgroup, virtual_cd: &virtual_cd, k, coloring_reader: &reader };
+        let vote = |deficit: SignedWork| {
+            TreeUmcVoter::new(headers.clone(), reachability_service.clone(), tree_store.clone(), deficit).vote(&ctx)
+        };
+
+        let deficit = umc_deficit_work(k, g, &headers);
+        assert_eq!(deficit, SignedWork::from(calc_work(0x207fffff) * 2u64), "isqrt(4) is two units of the genesis work");
+
+        let one_unit = SignedWork::from(Uint192::from_u64(1));
+        let probe_result = vote(SignedWork::zero());
+        assert!(!probe_result.accepted, "at zero allowance the zone is rejected");
+        assert_eq!(
+            probe_result.root_minimum,
+            SignedWork::zero() - unit - unit,
+            "the root minimum is minus two units of work: the genesis leaf carried the tip's work and paid three red votes"
+        );
+
+        let at_boundary = vote(deficit);
+        assert!(!vote(deficit - one_unit).accepted, "one unit less allowance rejects the minimum at minus the deficit");
+        assert!(at_boundary.accepted, "the root minimum sits exactly at minus the deficit");
+        assert!(vote(deficit + one_unit).accepted, "one unit more allowance accepts it");
+        assert_eq!(at_boundary.voting_blocks, 3, "the three reds vote; the virtual mergeset holds the tip alone");
     }
 }
