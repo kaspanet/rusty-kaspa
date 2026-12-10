@@ -4,10 +4,12 @@
 use std::collections::HashMap;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{DbKey, StoreError, StoreResult};
-use kaspa_database::registry::DatabaseStorePrefixes;
+use kaspa_database::prelude::{StoreError, StoreResult};
+use rocksdb::WriteBatch;
 
-use super::records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata, VersionedNode, collect_scores};
+#[cfg(test)]
+use super::records::{LeafScore, collect_scores};
+use super::records::{NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
 
 /// One immutable published version: metadata plus the frozen buffer contents,
@@ -25,35 +27,28 @@ pub struct PublishedVersion<T, S> {
 /// Read-only storage contract for published UMC tree records.
 pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     /// Version registered for `anchor`; `None` when no conflict inserted it. A
-    /// registered version may have no published state yet.
+    /// registered version may have no published state.
     fn resolve_anchor(&self, anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>>;
-
-    /// Id an anchored publish into partition `k` publishes at: the id
-    /// registered for `anchor`. A missing registration is `KeyNotFound`, an id
-    /// that already names a published state of this `k` is `KeyAlreadyExists`,
-    /// and an anchor of another k panics. Reads only, and fails fast.
-    fn resolve_publish_id(&self, k: KType, anchor: &ConflictZoneColoringKey) -> StoreResult<u64> {
-        assert!(anchor.k == k, "anchor {anchor} names k {}, but the state publishes into k {k}", anchor.k);
-        let version = self.resolve_anchor(anchor)?.ok_or_else(|| {
-            StoreError::KeyNotFound(DbKey::new(DatabaseStorePrefixes::DagKnightConflictZoneVersions.as_ref(), anchor.as_ref()))
-        })?;
-        if self.metadata(k, version)?.is_some() {
-            return Err(StoreError::KeyAlreadyExists(anchor.to_string()));
-        }
-        Ok(version)
-    }
 
     /// Exact record at `(k, node.h, node.j, node.version)`; `None` if absent.
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>>;
 
-    /// Newest record at coordinate `(k, coord)`, newest-first scan; `None` if never written.
-    fn latest_node(&self, k: KType, coord: NodeCoord) -> StoreResult<Option<VersionedNode<T, S>>>;
-
     /// Metadata of a published version; `None` for unknown versions.
     fn metadata(&self, k: KType, version: u64) -> StoreResult<Option<VersionMetadata>>;
 
-    /// Most recently published version in partition `k`, or `None` if it is empty.
-    fn latest_version(&self, k: KType) -> StoreResult<Option<u64>>;
+    /// All leaf scores of a published state in leaf order; costs O(n). An unknown
+    /// version is a `DataInconsistency` error, never an empty vector.
+    #[cfg(test)]
+    fn scores(&self, k: KType, version: u64) -> StoreResult<Vec<LeafScore<T, S>>> {
+        let Some(metadata) = self.metadata(k, version)? else {
+            return Err(StoreError::DataInconsistency(format!("unknown umc version {version} (k {k})")));
+        };
+        let root = metadata.root_version.map(|v| NodeRef { version: v, h: metadata.root_height, j: 0 });
+        collect_scores(root, |r| {
+            self.get_node(k, r)?
+                .ok_or_else(|| StoreError::DataInconsistency(format!("missing published record at ({}, {}, {})", r.h, r.j, r.version)))
+        })
+    }
 
     /// Root minimum of a published state; `None` only for a published state with
     /// no leaves. An unknown version is a `DataInconsistency` error, never a
@@ -78,22 +73,10 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
     fn qualifies(&self, k: KType, version: u64, deficit: S) -> StoreResult<bool> {
         Ok(self.minimum_score(k, version)?.is_none_or(|m| m >= -deficit))
     }
-
-    /// All leaf scores of a published state in leaf order; costs O(n). An unknown
-    /// version is a `DataInconsistency` error, never an empty vector.
-    fn scores(&self, k: KType, version: u64) -> StoreResult<Vec<LeafScore<T, S>>> {
-        let Some(metadata) = self.metadata(k, version)? else {
-            return Err(StoreError::DataInconsistency(format!("unknown umc version {version} (k {k})")));
-        };
-        let root = metadata.root_version.map(|v| NodeRef { version: v, h: metadata.root_height, j: 0 });
-        collect_scores(root, |r| {
-            self.get_node(k, r)?
-                .ok_or_else(|| StoreError::DataInconsistency(format!("missing published record at ({}, {}, {})", r.h, r.j, r.version)))
-        })
-    }
 }
 
-/// Write-side contract: test-only registration/allocation and atomic publication.
+/// Write-side contract: atomic publication, alone or joined with a caller's
+/// batch, and the registration and id allocation test rigs use.
 pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     /// Register `key` and return the version id reserved for it: durable once
     /// this returns, and the id a later publish under `key` publishes at. A key
@@ -101,9 +84,17 @@ pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64>;
 
-    /// Reserve the next id off the store's id space, for unanchored states.
+    /// Reserve the next id off the store's id space and mark it, for an unanchored state.
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64>;
+
+    /// Publish `publish` together with the writes already staged in `batch`, and
+    /// return the version id it published at. A store over a database commits
+    /// the whole batch as one unit; a store without one cannot see the batch,
+    /// so the caller's staged writes are its own to make durable first.
+    fn publish_joined(&self, k: KType, publish: PublishedVersion<T, S>, _batch: &mut WriteBatch) -> StoreResult<u64> {
+        self.publish(k, publish)
+    }
 
     /// Freeze one immutable version into partition `k` and return the version
     /// id it published at. An id that already names a published state of this

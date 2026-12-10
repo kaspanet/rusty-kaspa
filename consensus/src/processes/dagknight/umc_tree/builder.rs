@@ -33,7 +33,7 @@ pub struct OpenTree {
 /// `begin`. Publishing consumes the builder. The version id is the one passed
 /// at `begin`, so every record and reference the builder buffers already
 /// carries the real published id.
-pub struct TreeBuilder<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> {
+pub struct TreeBuilder<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> {
     /// Store the builder reads published records from and publishes into.
     store: &'a St,
     /// K-partition of every store query this builder issues.
@@ -81,7 +81,7 @@ pub struct DeltaOutcome<S> {
     pub minimum: Option<S>,
 }
 
-impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
+impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T, S, St> {
     /// Open a builder over `store` in partition `k`: from scratch, or
     /// extending the published state named by `open.extends`, publishing at
     /// `open.publishes_at`.
@@ -184,18 +184,14 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
         self.blue_count += 1;
     }
 
-    /// Apply one supplied arrival and return whether the resulting state passes
-    /// the UMC test at `deficit`: a blue arrival adds its work to every existing
+    /// Apply one supplied arrival: a blue arrival adds its work to every existing
     /// leaf and appends its own leaf at score zero; a red one subtracts its work
     /// from the leaves up to its latest blue ancestor; a red with no blue
     /// ancestor changes nothing.
     ///
-    /// `deficit` is a nonnegative work allowance and a pure query parameter: a
-    /// failed qualification never stops state maintenance.
-    ///
     /// The blue set, the arrival included, must stay a K-cluster, and arrivals
     /// must come in topological order. Probes `is_ancestor` O(k + log n) times.
-    pub fn process_block(&mut self, arrival: Arrival<T, S>, deficit: S, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) -> bool {
+    pub fn apply(&mut self, arrival: Arrival<T, S>, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) {
         if arrival.blue {
             let n = self.blue_count;
             let holes = self.holes_before(n, &arrival.block, is_ancestor);
@@ -211,7 +207,6 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
             self.range_add(0, p + 1, -arrival.work);
             self.correct_holes(&holes, arrival.work);
         }
-        self.qualifies(deficit)
     }
 
     /// Apply a run of arrivals in order and return the final state's
@@ -227,7 +222,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
         is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool,
     ) -> DeltaOutcome<S> {
         for arrival in events {
-            self.process_block(arrival, deficit, is_ancestor);
+            self.apply(arrival, is_ancestor);
         }
         let minimum = self.minimum_score();
         DeltaOutcome { accepted: Self::meets_deficit(minimum, deficit), minimum }
@@ -244,19 +239,25 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S>> TreeBuilder<'a, T, S, St> {
         minimum.is_none_or(|m| m >= -deficit)
     }
 
-    /// Publish buffered records, close the builder, and return the version id,
-    /// the one passed at `begin`. Fails with `KeyAlreadyExists` when that id
-    /// already names a published state of this `k`; no new state is exposed
-    /// either way.
-    pub fn publish(mut self) -> StoreResult<u64> {
+    /// Freeze the buffered records into the version to publish and close the
+    /// builder. The caller publishes the result at the id passed at `begin`.
+    pub fn finish(mut self) -> PublishedVersion<T, S> {
         let metadata = VersionMetadata {
             anchor_version: self.anchor_version,
             root_version: self.root.map(|r| r.version),
             root_height: self.root_height,
             blue_count: self.blue_count,
         };
-        let publish = PublishedVersion { version: self.version, metadata, records: std::mem::take(&mut self.buffer) };
-        self.store.publish(self.k, publish)
+        PublishedVersion { version: self.version, metadata, records: std::mem::take(&mut self.buffer) }
+    }
+
+    /// Publish the buffered records, close the builder, and return the version id,
+    /// the one passed at `begin`. Fails with `KeyAlreadyExists` when that id
+    /// already names a published state of this `k`; no new state is exposed
+    /// either way.
+    pub fn publish(self) -> StoreResult<u64> {
+        let k = self.k;
+        self.store.publish(k, self.finish())
     }
 
     /// Record at `r`, owned: buffered ones clone out, published ones come from
@@ -611,7 +612,6 @@ mod tests {
     use super::*;
     use kaspa_database::create_temp_db;
     use kaspa_database::prelude::ConnBuilder;
-    use kaspa_database::registry::DatabaseStorePrefixes;
     use rand::rngs::SmallRng;
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
@@ -621,7 +621,7 @@ mod tests {
     use super::super::stores::{Capacities, UmcTreeStores};
     use super::super::test_support::{AnchorInput, anchor_key};
     use crate::processes::dagknight::umc_voting::SignedWork;
-    use kaspa_database::prelude::{StoreError, VersionMap, VersionNamespaces};
+    use kaspa_database::prelude::{VersionMap, VersionNamespaces};
 
     type Store = MemoryUmcTreeStore<u64, i64>;
 
@@ -747,17 +747,17 @@ mod tests {
         // The inherited pending addition reaches only the anchor's leaves.
         assert_eq!(store.scores(0, v1).unwrap(), leaf_scores(&[(10, 5), (11, 5), (12, 0)]));
         assert_eq!(store.minimum_score(0, v1).unwrap(), Some(0));
-        assert_eq!(store.latest_version(0).unwrap(), Some(v1));
 
-        // Newest-first reads: the latest version wins; v0's published records are unchanged.
-        assert_eq!(store.latest_node(0, NodeCoord { h: 0, j: 0 }).unwrap().map(|vn| vn.version), Some(v0));
+        // The inherited leaf is shared, not copied: v1 wrote no record at it, and
+        // v0's published records are unchanged.
+        assert_eq!(store.get_node(0, NodeRef { version: v1, h: 0, j: 0 }).unwrap(), None, "v1 wrote no record at the inherited leaf");
+        assert!(matches!(store.get_node(0, NodeRef { version: v1, h: 0, j: 2 }).unwrap(), Some(NodeRecord::Leaf { value: 12, .. })));
         assert_eq!(store.scores(0, v0).unwrap(), leaf_scores(&[(10, 5), (11, 5)]));
     }
 
-    /// A publish under a registered key publishes at its resolved id, so a
-    /// later builder opens it through `resolve_anchor`; resolving an
-    /// unregistered key fails before any building; two keys publish at
-    /// independent ids.
+    /// A state publishes at the id its registration reserved, so a later
+    /// builder opens it through `resolve_anchor`; nothing registers an
+    /// uninserted conflict; two keys publish at independent ids.
     #[test]
     fn registered_anchor_publishes_at_its_id() {
         let store = Store::new();
@@ -768,27 +768,27 @@ mod tests {
         };
         let unregistered = anchor_key(AnchorInput { root: 1, pov: 1, k: 0 });
         assert_eq!(store.resolve_anchor(&unregistered).unwrap(), None, "nothing registers an uninserted conflict");
-        assert!(matches!(store.resolve_publish_id(0, &unregistered).unwrap_err(), StoreError::KeyNotFound(_)));
-        assert_eq!(store.latest_version(0).unwrap(), Some(v0), "a failed resolve exposes no state");
+        assert_eq!(store.metadata(0, v0).unwrap().map(|m| m.blue_count), Some(1), "the earlier state stands");
 
         let first = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
-        store.register_version(first.clone()).unwrap();
+        let first_id = store.register_version(first.clone()).unwrap();
         let v1 = {
-            let publishes_at = store.resolve_publish_id(0, &first).unwrap();
+            let publishes_at = first_id;
             let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(v0), publishes_at });
             b.append_leaf(2);
             b.publish().unwrap()
         };
         let second = anchor_key(AnchorInput { root: 1, pov: 3, k: 0 });
-        store.register_version(second.clone()).unwrap();
+        let second_id = store.register_version(second.clone()).unwrap();
         let v2 = {
-            let publishes_at = store.resolve_publish_id(0, &second).unwrap();
+            let publishes_at = second_id;
             let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(v1), publishes_at });
             b.append_leaf(3);
             b.publish().unwrap()
         };
         assert_eq!(store.resolve_anchor(&first).unwrap(), Some(v1));
         assert_eq!(store.resolve_anchor(&second).unwrap(), Some(v2));
+        assert_eq!((v1, v2), (first_id, second_id), "each state publishes at the id its registration reserved");
         assert_eq!(store.scores(0, v1).unwrap(), leaf_scores(&[(1, 0), (2, 0)]), "the first registered state is unchanged");
         let resumed = store.resolve_anchor(&first).unwrap();
         let b = begin_fresh(&store, 0, resumed);
@@ -816,14 +816,7 @@ mod tests {
         let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let stores = UmcTreeStores::<u64, i64>::new(
             db.clone(),
-            VersionMap::new(
-                db,
-                VersionNamespaces {
-                    entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                    counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-                },
-                0,
-            ),
+            VersionMap::new(db, VersionNamespaces::CONFLICT_ZONES, 0),
             Capacities { nodes: 100, metadata: 100 },
         );
         let v0 = {
@@ -847,7 +840,6 @@ mod tests {
         };
         assert_eq!(stores.scores(3, v1).unwrap(), leaf_scores(&[(0, 7), (1, 6), (2, 5), (3, 5), (4, 5)]));
         assert_eq!(stores.minimum_score(3, v1).unwrap(), Some(5));
-        assert_eq!(stores.latest_version(3).unwrap(), Some(v1));
     }
 
     /// An empty tree has no blue ancestor to find, whatever the closure says.
@@ -1122,7 +1114,8 @@ mod tests {
         probe: &impl Fn(AncestryProbe<'_, u64>) -> bool,
     ) -> bool {
         events.push(e);
-        let result = b.process_block(e, deficit, probe);
+        b.apply(e, probe);
+        let result = b.qualifies(deficit);
         let minimum = oracle.minimum(events);
         assert_eq!(result, minimum.is_none_or(|m| m >= -deficit), "block {} answered {result} at minimum {minimum:?}", e.block);
         check_builder(b, oracle, events);
@@ -1472,11 +1465,10 @@ mod tests {
     }
 
     /// Feeding a run of arrivals through `apply_delta` lands on the same state
-    /// as feeding them one by one through `process_block`: a mid-run failed
-    /// qualification does not stop maintenance, and a later blue descendant
-    /// restores it.
+    /// as applying them one by one: a mid-run failed qualification does not
+    /// stop maintenance, and a later blue descendant restores it.
     #[test]
-    fn apply_delta_matches_stepwise_process_block() {
+    fn apply_delta_matches_stepwise_applications() {
         let oracle = DagOracle::default();
         for (_, parents) in [(0u64, vec![]), (1, vec![0]), (2, vec![0]), (3, vec![1, 2]), (4, vec![2]), (5, vec![3, 4])] {
             oracle.add(&parents);
@@ -1520,10 +1512,12 @@ mod tests {
         let store = MemoryUmcTreeStore::<u64, SignedWork>::new();
         let publishes_at = store.allocate().unwrap();
         let mut b = TreeBuilder::begin(&store, 1, OpenTree { extends: None, publishes_at });
-        assert!(b.process_block(Arrival { block: 0, blue: true, work: work(7) }, work(0), &chain_ancestry));
-        assert!(b.process_block(Arrival { block: 1, blue: true, work: work(3) }, work(0), &chain_ancestry));
+        b.apply(Arrival { block: 0, blue: true, work: work(7) }, &chain_ancestry);
+        b.apply(Arrival { block: 1, blue: true, work: work(3) }, &chain_ancestry);
+        assert!(b.qualifies(work(0)), "the two blues sit at zero");
         // A red over both blues subtracts its full work from each of them.
-        assert!(!b.process_block(Arrival { block: 2, blue: false, work: work(5) }, work(3), &chain_ancestry));
+        b.apply(Arrival { block: 2, blue: false, work: work(5) }, &chain_ancestry);
+        assert!(!b.qualifies(work(3)), "one blue sits below the allowance");
         assert_eq!(
             b.scores(),
             vec![LeafScore { value: 0, score: work(0) - work(2) }, LeafScore { value: 1, score: work(0) - work(5) }]

@@ -264,7 +264,6 @@ impl<
             self.headers_store.clone(),
             self.relations_store.clone(),
             self.reachability_service.clone(),
-            self.umc_tree_store.clone(),
         )
         .tie_break(&TieBreakContext { conflict_genesis, all_tips, subgroups, k: m });
 

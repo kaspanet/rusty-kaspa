@@ -11,9 +11,10 @@ use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashExtensions, BlockHashes},
 };
-use kaspa_database::prelude::{StoreError, StoreErrorPredicates};
+use kaspa_database::prelude::StoreError;
 use kaspa_hashes::Hash;
 use num_traits::Zero;
+use rocksdb::WriteBatch;
 
 use crate::{
     model::{
@@ -30,8 +31,8 @@ use crate::{
     processes::{
         dagknight::{
             topology_iterator::TopologyIterator,
-            umc_tree::{AncestryProbe, Arrival, OpenTree, UmcTreeStoreReader, UmcTreeStores},
-            umc_voting::{ColoringReader, SignedWork},
+            umc_tree::{AncestryProbe, Arrival, OpenTree, PublishedVersion, TreeBuilder, UmcTreeStore},
+            umc_voting::{ColoringReader, SignedWork, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
         ghostdag::{
@@ -131,8 +132,9 @@ pub struct ConflictZoneManager<
     headers_store: Arc<O>,
     relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
     reachability_service: MTReachabilityService<R>,
-    /// UMC tree facade every committed coloring's state publishes through.
-    tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+    /// UMC tree store every committed coloring's state publishes through. Free
+    /// search registers colorings only and holds none.
+    tree_store: Option<Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync>>,
 }
 
 impl<
@@ -149,12 +151,20 @@ impl<
         headers_store: Arc<O>,
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
-        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+        tree_store: Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync>,
     ) -> Self {
-        Self { k, root, free_search: false, coloring_store, headers_store, reachability_service, relations_store, tree_store }
+        Self {
+            k,
+            root,
+            free_search: false,
+            coloring_store,
+            headers_store,
+            reachability_service,
+            relations_store,
+            tree_store: Some(tree_store),
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn with_free_search(
         k: KType,
         root: Hash,
@@ -163,9 +173,8 @@ impl<
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
         free_search: bool,
-        tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     ) -> Self {
-        Self { k, root, free_search, coloring_store, headers_store, reachability_service, relations_store, tree_store }
+        Self { k, root, free_search, coloring_store, headers_store, reachability_service, relations_store, tree_store: None }
     }
 
     pub fn has(&self, pov_hash: Hash) -> bool {
@@ -174,75 +183,60 @@ impl<
         self.coloring_store.has(key).unwrap()
     }
 
-    /// Commit one block's coloring, allocating the conflict's version id at
-    /// this evaluation point, and publish the block's UMC state under that id
-    /// (committed mode only). A duplicate insert keeps the existing entry and
-    /// its id; the loser's reserved id burns.
+    /// Commit the coloring of an uncolored block, allocating the conflict's
+    /// version id at this evaluation point. Callers check `has` first: the
+    /// store refuses a key that already has data.
+    ///
+    /// A committed manager publishes the block's UMC state under the same id
+    /// in the same batch, so a colored block always has its state. A failed
+    /// commit propagates, and callers treat it as fatal: the coloring read
+    /// cache takes the entry when it is staged.
     pub fn insert(&self, pov_hash: Hash, coloring: Arc<ColoringData>) -> Result<(), StoreError> {
         let key = self.get_key(pov_hash);
-
-        if self.coloring_store.has(key.clone())? {
-            return Ok(());
-        }
         let version = self.coloring_store.allocate_version()?;
-        match self.coloring_store.insert(key, coloring.clone(), version) {
-            Ok(()) => self.publish_state(pov_hash, &coloring, version),
-            Err(err) if err.is_already_exists() => Ok(()),
-            Err(err) => Err(err),
+        match &self.tree_store {
+            Some(tree) => {
+                let state = self.state_of(pov_hash, &coloring, version, tree.as_ref());
+                let mut batch = WriteBatch::default();
+                self.coloring_store.insert_into(&mut batch, key, coloring, version)?;
+                tree.publish_joined(self.k, state, &mut batch)?;
+                Ok(())
+            }
+            None => self.coloring_store.insert(key, coloring, version),
         }
     }
 
-    /// Build and publish the UMC state of a freshly colored block under the id
-    /// its coloring registration allocated: the selected parent's published
-    /// state extended by the coloring's merged blues, the block itself, and
-    /// the opposing sides' reds. Free search registers ids but builds no
-    /// state.
+    /// The UMC state of a freshly colored block, to publish at `version`: the
+    /// selected parent's published state extended by the coloring's merged
+    /// blues, the block itself, and the reds of the other chain sides.
     ///
-    /// A selected parent whose registration stands but whose state is missing
-    /// (a crash hole below) skips the build: the hole propagates to this
-    /// block's descendants, and a later vote heals by resuming deeper.
-    fn publish_state(&self, pov_hash: Hash, coloring: &ColoringData, version: u64) -> Result<(), StoreError> {
-        if self.free_search {
-            return Ok(());
-        }
-        let tree = &self.tree_store;
-        let extends = match tree.resolve_anchor(&self.get_key(coloring.selected_parent))? {
-            // The genesis coloring's selected parent (ORIGIN) is never
-            // registered: state(root) starts from scratch. The fill colors
-            // bottom-up, so every committed non-genesis SP is colored before
-            // its dependent and resolves here.
-            None => None,
-            Some(id) => match tree.metadata(self.k, id)? {
-                Some(_) => Some(id),
-                // Hole below: the registration stands, the state does not.
-                None => return Ok(()),
-            },
-        };
-        let deficit = SignedWork::zero();
+    /// The root's selected parent (ORIGIN) is never registered, so the root's
+    /// state starts from scratch. The fill colors bottom-up, so every other
+    /// selected parent is colored, and its state published, before its
+    /// dependents.
+    fn state_of(
+        &self,
+        pov_hash: Hash,
+        coloring: &ColoringData,
+        version: u64,
+        tree: &dyn UmcTreeStore<Hash, SignedWork>,
+    ) -> PublishedVersion<Hash, SignedWork> {
+        let extends = tree.resolve_anchor(&self.get_key(coloring.selected_parent)).expect("anchor resolution failed");
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
-        let mut builder = tree.begin(self.k, OpenTree { extends, publishes_at: version });
-        for &blue in coloring.mergeset_blues.iter().skip(1) {
-            let work = SignedWork::from(calc_work(self.headers_store.get_bits(blue)?));
-            builder.process_block(Arrival { block: blue, blue: true, work }, deficit, &is_ancestor);
-        }
-        let work = SignedWork::from(calc_work(self.headers_store.get_bits(pov_hash)?));
-        builder.process_block(Arrival { block: pov_hash, blue: true, work }, deficit, &is_ancestor);
-        if !coloring.mergeset_reds.is_empty() {
-            // The zone splits into chain sides under the root; the chain child
-            // of the root on this block's chain roots its own side. A mergeset
-            // red of the own side is gray for this state and never votes, so
-            // only the other sides' reds arrive.
-            let own_side_root = self.reachability_service.get_next_chain_ancestor(pov_hash, self.root);
-            let is_own_side = |block: Hash| self.reachability_service.is_chain_ancestor_of(own_side_root, block);
-            for &red in coloring.mergeset_reds.iter() {
-                if !is_own_side(red) {
-                    let work = SignedWork::from(calc_work(self.headers_store.get_bits(red)?));
-                    builder.process_block(Arrival { block: red, blue: false, work }, deficit, &is_ancestor);
-                }
-            }
-        }
-        builder.publish()?;
-        Ok(())
+        let mut builder = TreeBuilder::begin(tree, self.k, OpenTree { extends, publishes_at: version });
+        builder.apply_delta(self.state_arrivals(pov_hash, coloring), SignedWork::zero(), &is_ancestor);
+        builder.finish()
+    }
+
+    /// The arrivals that turn the selected parent's state into `pov_hash`'s:
+    /// the coloring's merged blues beyond the selected parent, the block
+    /// itself, and the reds of the sides the block does not belong to.
+    fn state_arrivals(&self, pov_hash: Hash, coloring: &ColoringData) -> Vec<Arrival<Hash, SignedWork>> {
+        let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
+        let mut arrivals: Vec<Arrival<Hash, SignedWork>> = merged_blues(coloring, &work).collect();
+        arrivals.push(Arrival { block: pov_hash, blue: true, work: work(pov_hash) });
+        arrivals.extend(foreign_reds(coloring, pov_hash, self.root, &self.reachability_service, &work));
+        arrivals
     }
 
     fn get_key(&self, pov_hash: Hash) -> ConflictZoneColoringKey {
@@ -649,30 +643,28 @@ impl<
     fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData> {
         self.get_data(hash).expect("zone coloring data missing for a chain block that was filled")
     }
-
-    fn anchor_key(&self, hash: Hash) -> ConflictZoneColoringKey {
-        self.get_key(hash)
-    }
 }
 
 #[cfg(test)]
 #[allow(clippy::arc_with_non_send_sync)]
 mod tests {
     use super::*;
-    use crate::model::stores::conflict_zone_coloring::{DbConflictZoneColoringStore, PrunedRegistration};
+    use crate::model::stores::conflict_zone_coloring::DbConflictZoneColoringStore;
     use crate::model::stores::{
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
-    use crate::processes::dagknight::umc_tree::test_support::test_facade;
-    use crate::processes::dagknight::umc_tree::{Capacities, LeafScore, UmcTreeStoreReader, UmcTreeStores};
+    use crate::processes::dagknight::stores::DagKnightStores;
+    use crate::processes::dagknight::umc_tree::{
+        Capacities, LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores,
+        VersionMetadata,
+    };
     use crate::processes::dagknight::umc_voting::SignedWork;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DB, VersionMap, VersionNamespaces};
-    use kaspa_database::registry::DatabaseStorePrefixes;
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DB, StoreResult, VersionMap, VersionNamespaces};
     use kaspa_database::utils::DbLifetime;
     use kaspa_math::Uint192;
     use num_traits::Zero;
@@ -855,7 +847,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), hash_a);
 
         // Create both managers sharing the same stores
-        let (_lt, tree_store) = test_facade();
+        let tree_store = bare_tree();
         let manager_committed = ConflictZoneManager::new(
             0,
             hash_a,
@@ -874,7 +866,6 @@ mod tests {
             relations_service,
             reachability_service,
             true,
-            tree_store,
         );
 
         // Initialize root and fill records for all blocks except tips F and W
@@ -895,11 +886,6 @@ mod tests {
             manager_committed.insert(hash, Arc::new(cd.clone())).unwrap();
             manager_free.insert(hash, Arc::new(cd)).unwrap();
         }
-
-        // A re-visit through the wrapper keeps its id and burns none.
-        let probe = coloring_store.allocate_version().unwrap();
-        manager_committed.insert(hash_b, Arc::new(ColoringData::new_with_selected_parent(hash_a, 0))).unwrap();
-        assert_eq!(coloring_store.allocate_version().unwrap(), probe + 1, "a re-visit burns no id");
 
         // Tips are F and W (no records yet)
         let tips = vec![hash_f, hash_w];
@@ -996,7 +982,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations_store.clone(), reachability_service.clone(), hash_a);
 
         // Create committed manager (free_search = false)
-        let (_lt, tree_store) = test_facade();
+        let tree_store = bare_tree();
         let manager_committed = ConflictZoneManager::new(
             0,
             hash_a,
@@ -1016,7 +1002,6 @@ mod tests {
             relations_service,
             reachability_service,
             true,
-            tree_store,
         );
         assert!(manager_free.is_free_search(), "Manager should have free_search=true");
 
@@ -1113,7 +1098,7 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
-        let (_lt, tree_store) = test_facade();
+        let tree_store = bare_tree();
         let czm = ConflictZoneManager::new(
             1,
             conflict_genesis,
@@ -1223,7 +1208,7 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let fir_relations = FutureIntersectRelations::new(relations, reachability_service.clone(), conflict_genesis);
 
-        let (_lt, tree_store) = test_facade();
+        let tree_store = bare_tree();
         let czm = ConflictZoneManager::new(
             5,
             conflict_genesis,
@@ -1304,7 +1289,7 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
 
-        let (_lt, tree_store) = test_facade();
+        let tree_store = bare_tree();
         let czm = ConflictZoneManager::new(0, r, coloring_store, headers_store, relations_service, reachability_service, tree_store);
 
         // One fill over all tips colors both sides (an NCA-scoped fill would have left
@@ -1333,68 +1318,6 @@ mod tests {
         (czm.find_last_known_tips(lkt_tips).0, czm.find_last_known_tips(zone_tips).0)
     }
 
-    /// Store stub that loses a race at the store edge: `has` answers false (so
-    /// the wrapper allocates) while `insert` rejects with `KeyAlreadyExists`,
-    /// the state a concurrent writer of the same key would leave behind.
-    struct RacingColoringStore;
-
-    impl ConflictZoneColoringStoreReader for RacingColoringStore {
-        fn get_selected_parent(&self, _key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-            unimplemented!()
-        }
-
-        fn get_data(&self, _key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
-            unimplemented!()
-        }
-
-        fn has(&self, _key: ConflictZoneColoringKey) -> Result<bool, StoreError> {
-            Ok(false)
-        }
-    }
-
-    impl ConflictZoneColoringStore for RacingColoringStore {
-        fn allocate_version(&self) -> Result<u64, StoreError> {
-            Ok(7)
-        }
-
-        fn insert(&self, _key: ConflictZoneColoringKey, _data: Arc<ColoringData>, _version: u64) -> Result<(), StoreError> {
-            Err(StoreError::KeyAlreadyExists("raced".to_string()))
-        }
-
-        fn delete(&self, _key: ConflictZoneColoringKey) -> Result<(), StoreError> {
-            unimplemented!()
-        }
-
-        fn delete_rooted_range(&self, _batch: &mut rocksdb::WriteBatch, _hash: Hash) -> Result<Vec<PrunedRegistration>, StoreError> {
-            unimplemented!()
-        }
-    }
-
-    /// A duplicate that slips between the wrapper's has-check and the store's
-    /// edge is a success, not an error: the racer's entry and its id stand,
-    /// the loser's reserved id burns, and the caller keeps filling.
-    #[test]
-    fn test_racy_duplicate_insert_maps_to_ok() {
-        let hash_a: Hash = 1_u64.into();
-        let reachability = MemoryReachabilityStore::new();
-        let relations = MemoryRelationsStore::new();
-        let reachability_service = MTReachabilityService::new(Arc::new(parking_lot::RwLock::new(reachability)));
-        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), hash_a);
-        let (_lt, tree_store) = test_facade();
-        let manager = ConflictZoneManager::new(
-            0,
-            hash_a,
-            Arc::new(RacingColoringStore),
-            Arc::new(MemoryHeaderStore::new()),
-            relations_service,
-            reachability_service,
-            tree_store,
-        );
-
-        let data = Arc::new(ColoringData::new_with_selected_parent(hash_a, 0));
-        manager.insert(2_u64.into(), data).expect("a racy duplicate keeps the winner's entry and reports success");
-    }
-
     // States at coloring time: the insert wrapper publishes each colored
     // block's UMC state under the id the coloring registration allocated, and
     // init_root publishes the genesis state the same way. The tests observe
@@ -1402,17 +1325,23 @@ mod tests {
     // recomputed from the fixture DAG and the colorings, never from the
     // state-building path.
 
+    /// A committed manager's tree store over nothing in particular, for tests
+    /// that color blocks but never look at a UMC state.
+    fn bare_tree() -> Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync> {
+        Arc::new(MemoryUmcTreeStore::<Hash, SignedWork>::new())
+    }
+
     /// The shared-id-image store rig for the state-building tests: one
     /// temporary database carries the conflict-zone coloring store and the UMC
     /// tree facade over one cloned version map, so a coloring insert's
     /// registration is the id the tree resolves and publishes at.
     struct ZoneStores {
-        /// Shared database handle, for committing caller-built batches.
+        /// Shared database handle, for checks that read around the stores' caches.
         db: Arc<DB>,
         coloring_store: Arc<DbConflictZoneColoringStore>,
         tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
-        /// Keeps the facade's database alive; declared last so it drops after
-        /// the stores that hold database references.
+        /// Keeps the database alive; declared last so it drops after the stores
+        /// that hold database references.
         _lt: DbLifetime,
     }
 
@@ -1423,16 +1352,9 @@ mod tests {
 
     fn zone_stores() -> ZoneStores {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let versions = VersionMap::new(
-            db.clone(),
-            VersionNamespaces {
-                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-            },
-            16,
-        );
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
         let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        let tree_store = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities { nodes: 4096, metadata: 1024 }));
+        let tree_store = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
         ZoneStores { db, coloring_store, tree_store, _lt }
     }
 
@@ -1742,6 +1664,96 @@ mod tests {
         assert!(!leaves.contains(&zone.e2), "the own-side red is not leafed");
     }
 
+    /// A tree store that refuses every publish.
+    struct RefusingTree;
+
+    impl UmcTreeStoreReader<Hash, SignedWork> for RefusingTree {
+        fn resolve_anchor(&self, _anchor: &ConflictZoneColoringKey) -> StoreResult<Option<u64>> {
+            Ok(None)
+        }
+
+        fn get_node(&self, _k: KType, _node: NodeRef) -> StoreResult<Option<NodeRecord<Hash, SignedWork>>> {
+            Ok(None)
+        }
+
+        fn metadata(&self, _k: KType, _version: u64) -> StoreResult<Option<VersionMetadata>> {
+            Ok(None)
+        }
+    }
+
+    impl UmcTreeStore<Hash, SignedWork> for RefusingTree {
+        fn register_version(&self, _key: ConflictZoneColoringKey) -> StoreResult<u64> {
+            unimplemented!()
+        }
+
+        fn allocate(&self) -> StoreResult<u64> {
+            unimplemented!()
+        }
+
+        fn publish(&self, _k: KType, _publish: PublishedVersion<Hash, SignedWork>) -> StoreResult<u64> {
+            unimplemented!()
+        }
+
+        fn publish_joined(
+            &self,
+            _k: KType,
+            _publish: PublishedVersion<Hash, SignedWork>,
+            _batch: &mut WriteBatch,
+        ) -> StoreResult<u64> {
+            Err(StoreError::KeyAlreadyExists("refused".to_string()))
+        }
+    }
+
+    /// A refused state publish commits no coloring either: the two ride one
+    /// batch, so nothing of a block whose state cannot publish is durable. The
+    /// registering store's read cache already holds the staged coloring, which
+    /// is why callers treat a failed insert as fatal; a store over the same
+    /// database with an empty cache sees neither the coloring nor its
+    /// registration.
+    #[test]
+    fn test_a_refused_state_publish_commits_no_coloring() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_merge_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = ConflictZoneManager::new(
+            0,
+            zone.g,
+            stores.coloring_store.clone(),
+            headers,
+            relations_service,
+            reachability_service,
+            Arc::new(RefusingTree),
+        );
+
+        let root_coloring = Arc::new(ColoringData::new_with_selected_parent(ORIGIN, 0));
+        let error = manager.insert(zone.g, root_coloring.clone()).unwrap_err();
+        assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
+        let key = ConflictZoneColoringKey::new(zone.g, zone.g, 0, false);
+        let fresh =
+            DbConflictZoneColoringStore::new(stores.db.clone(), CachePolicy::Count(16), stores.coloring_store.versions().clone());
+        assert!(!fresh.has(key.clone()).unwrap(), "the coloring did not commit");
+        assert!(fresh.get_data(key.clone()).is_err(), "the coloring does not read back");
+        assert_eq!(fresh.versions().get(&key).unwrap(), None, "the registration did not commit");
+
+        // The same insert over a store that publishes lands both.
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_merge_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service);
+        manager.insert(zone.g, root_coloring).unwrap();
+        assert!(manager.has(zone.g));
+        let id = stores.tree_store.resolve_anchor(&key).unwrap().expect("the registration committed with the coloring");
+        assert!(stores.tree_store.metadata(0, id).unwrap().is_some(), "the state committed with the coloring");
+    }
+
     /// state(g) is the single genesis leaf with score zero, and an init_root
     /// re-visit burns no id and rebuilds nothing.
     #[test]
@@ -1775,76 +1787,11 @@ mod tests {
             assert_eq!(tree.metadata(0, id_g).unwrap().map(|metadata| metadata.blue_count), Some(1), "state(g) carries one leaf");
         }
 
-        // A re-visit burns no id and rebuilds nothing.
-        let latest = stores.tree_store.latest_version(0).unwrap();
+        // A re-visit burns no id and rebuilds nothing: `init_root` colors the root once.
         let probe = stores.coloring_store.allocate_version().unwrap();
         manager.init_root();
         assert_eq!(stores.coloring_store.allocate_version().unwrap(), probe + 1, "a re-visit burns no id");
-        assert_eq!(stores.tree_store.latest_version(0).unwrap(), latest, "a re-visit rebuilds nothing");
         assert_eq!(stores.tree_store.resolve_anchor(&key_g).unwrap(), Some(id_g), "the genesis registration stands");
-    }
-
-    /// A crash hole below never panics a build: with the selected parent's
-    /// published state erased (its registration standing, the state reading as
-    /// never published), the block's state is skipped, the hole propagates to
-    /// the next block's build, and the coloring entries and the intact states
-    /// stand. Kills the hole-skip branch: without it the build panics on the
-    /// unknown anchor version.
-    #[test]
-    fn test_missing_selected_parent_state_skips_the_build() {
-        struct Chain {
-            g: Hash,
-            c1: Hash,
-            c2: Hash,
-            c3: Hash,
-        }
-        let stores = zone_stores();
-        let mut reachability = MemoryReachabilityStore::new();
-        let mut relations = MemoryRelationsStore::new();
-        let headers = Arc::new(MemoryHeaderStore::new());
-        let zone = Chain { g: 1_u64.into(), c1: 2_u64.into(), c2: 3_u64.into(), c3: 4_u64.into() };
-        {
-            let mut builder = DagBuilder::new(&mut reachability, &mut relations);
-            builder.init();
-            builder.add_block(DagBlock::new(zone.g, vec![ORIGIN]));
-            builder.add_block_with_selected_parent(DagBlock::new(zone.c1, vec![zone.g]), zone.g);
-            builder.add_block_with_selected_parent(DagBlock::new(zone.c2, vec![zone.c1]), zone.c1);
-            builder.add_block_with_selected_parent(DagBlock::new(zone.c3, vec![zone.c2]), zone.c2);
-        }
-        insert_weighted_headers(
-            &headers,
-            &[(zone.g, vec![], 0), (zone.c1, vec![zone.g], 1), (zone.c2, vec![zone.c1], 2), (zone.c3, vec![zone.c2], 3)],
-        );
-        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
-        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service);
-
-        manager.fill_zone_data(&[zone.c1]);
-
-        let key_of = |block: Hash| ConflictZoneColoringKey::new(zone.g, block, 0, false);
-        let id_g = stores.tree_store.resolve_anchor(&key_of(zone.g)).unwrap().unwrap();
-        let id_c1 = stores.tree_store.resolve_anchor(&key_of(zone.c1)).unwrap().unwrap();
-        assert!(stores.tree_store.metadata(0, id_c1).unwrap().is_some(), "the selected parent's state exists before the hole");
-
-        // The crash hole: erase the selected parent's published state; its
-        // registration stands and the id reads as never published.
-        stores.tree_store.erase_published_state(0, id_c1).unwrap();
-        assert!(stores.tree_store.metadata(0, id_c1).unwrap().is_none(), "the erased state reads as never published");
-
-        // The fill continues: c2 and c3 color, their states are skipped, and
-        // nothing panics.
-        manager.fill_zone_data(&[zone.c3]);
-
-        assert!(manager.has(zone.c2) && manager.has(zone.c3), "the coloring entries below the hole stand");
-        let id_c2 = stores.tree_store.resolve_anchor(&key_of(zone.c2)).unwrap().expect("c2's coloring registered an id");
-        let id_c3 = stores.tree_store.resolve_anchor(&key_of(zone.c3)).unwrap().expect("c3's coloring registered an id");
-        let tree = &stores.tree_store;
-        assert!(tree.metadata(0, id_c2).unwrap().is_none(), "c2's state is skipped on the hole");
-        assert!(tree.metadata(0, id_c3).unwrap().is_none(), "the hole propagates: c3's state is skipped too");
-        assert!(tree.metadata(0, id_g).unwrap().is_some(), "the intact genesis state stands");
-        // The hole faked no publish: with id_c1's metadata erased, the latest
-        // published state of k=0 is still the genesis's.
-        assert_eq!(tree.latest_version(0).unwrap(), Some(id_g), "nothing published past the hole");
     }
 
     /// The zone for the deepest-chain gray bound: x colors directly above the
@@ -1924,12 +1871,12 @@ mod tests {
         assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &[zone.g, zone.x], unit_work);
     }
 
-    /// A pruned zone refills fresh: the whole-root prune empties the zone's
-    /// registrations and their tree records in one committed batch and the
-    /// forgets empty the caches; afterwards the manager no longer has the
-    /// block, its re-insert registers a fresh strictly greater id and
-    /// publishes a readable state under it, while the old id reads as never
-    /// published.
+    /// A pruned zone refills fresh: the whole-root prune through the DagKnight
+    /// stores empties the zone's registrations and their tree records in one
+    /// committed batch, and the forget empties the caches. Afterwards the
+    /// manager no longer has the block, its re-insert registers a fresh
+    /// strictly greater id and publishes a readable state under it, while the
+    /// old id reads as never published.
     #[test]
     fn pruned_zone_refills_fresh() {
         let stores = zone_stores();
@@ -1949,19 +1896,14 @@ mod tests {
         let old_id = tree.resolve_anchor(&key).unwrap().expect("the fill registered the pov's id");
         assert!(tree.metadata(0, old_id).unwrap().is_some(), "the fill published the pov's state");
 
-        // The processor's rooted prune: both reclaims ride one batch, one
-        // commit, then the caches are forgotten.
+        // The pruning processor's rooted prune: one batch, one commit, then the
+        // caches are forgotten.
+        let dk = DagKnightStores::new(stores.coloring_store.clone(), stores.tree_store.clone());
         let mut batch = rocksdb::WriteBatch::default();
-        let dk_pruned = stores.coloring_store.delete_rooted_range(&mut batch, zone.g).unwrap();
-        assert_eq!(dk_pruned.len(), 6, "every registration of the zone's root is pruned");
-        let umc_deleted = tree.prune_versions_into(&mut batch, &dk_pruned).unwrap();
-        assert!(umc_deleted > 0, "the zone's states owned records");
-        let spec_deleted = tree.prune_speculative_into(&mut batch, zone.g).unwrap();
-        assert!(spec_deleted.is_empty(), "this zone published no speculative states");
+        let pruned = dk.prune_rooted_into(&mut batch, zone.g).unwrap();
+        assert_eq!(pruned.registrations.len(), 6, "every registration of the zone's root is pruned");
         stores.db.write(batch).unwrap();
-        stores.coloring_store.forget_rooted(&dk_pruned);
-        tree.forget_versions(&dk_pruned);
-        tree.forget_speculative(&spec_deleted);
+        dk.forget(&pruned);
 
         assert!(!manager.has(pov), "the pruned pov is gone");
         assert_eq!(tree.resolve_anchor(&key).unwrap(), None, "the pruned key resolves to nothing");

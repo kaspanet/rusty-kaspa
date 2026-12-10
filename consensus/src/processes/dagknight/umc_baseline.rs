@@ -1,3 +1,6 @@
+//! The baseline UMC voter: the reference the tree vote is checked against in
+//! tests. It is not wired into the executor.
+
 use std::{collections::HashMap, sync::Arc};
 
 use kaspa_consensus_core::BlueWorkType;
@@ -10,10 +13,7 @@ use crate::{
         stores::{headers::HeaderStoreReader, reachability::ReachabilityStoreReader},
     },
     processes::{
-        dagknight::{
-            Bucket,
-            umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult},
-        },
+        dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult},
         difficulty::calc_work,
         ghostdag::ordering::SortableBlock,
     },
@@ -77,16 +77,9 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         let voting_blocks = (blues.len() + reds.len()) as u64;
         let is_ancestor = |a: Hash, b: Hash| self.reachability_service.is_dag_ancestor_of(a, b);
         let helper = BaselineCascadeHelper::new(blues, reds, deficit_work, &is_ancestor, conflict_genesis);
-        let (total_vote, root_minimum, _per_blue_buckets) = helper.compute_all_votes();
+        let (total_vote, root_minimum) = helper.compute_all_votes();
 
-        VoteResult {
-            root_minimum,
-            accepted: total_vote >= SignedWork::zero(),
-            voting_blocks,
-            resumed_from_tip: false,
-            estimated_effort_saved: 0,
-            estimated_effort_total: 0,
-        }
+        VoteResult { root_minimum, accepted: total_vote >= SignedWork::zero(), voting_blocks }
     }
 }
 
@@ -111,7 +104,7 @@ impl<'a> BaselineCascadeHelper<'a> {
         Self { blues, reds, deficit, is_ancestor, conflict_genesis }
     }
 
-    fn compute_all_votes(&self) -> (SignedWork, SignedWork, HashMap<Hash, Bucket>) {
+    fn compute_all_votes(&self) -> (SignedWork, SignedWork) {
         use std::collections::BinaryHeap;
 
         let mut votes: HashMap<Hash, SignedWork> = HashMap::new();
@@ -145,21 +138,11 @@ impl<'a> BaselineCascadeHelper<'a> {
             votes.insert(bh, v);
         }
 
-        // Convert votes to buckets for each blue based on vote sign.
-        // CG's bucket is determined by its actual vote (same as all other blues).
-        let per_blue_buckets: HashMap<Hash, Bucket> = votes
-            .iter()
-            .map(|(hash, vote)| {
-                let bucket = if *vote >= SignedWork::zero() { Bucket::Positive } else { Bucket::Negative };
-                (*hash, bucket)
-            })
-            .collect();
-
         let signed_blue_work = votes.values().copied().fold(SignedWork::zero(), |total, vote| total + vote);
         let red_work: BlueWorkType = self.reds.iter().map(|&(_, work, _)| work).sum();
         let root_minimum = signed_blue_work + SignedWork::from(self.deficit) - SignedWork::from(red_work);
 
-        (votes[&self.conflict_genesis], root_minimum, per_blue_buckets)
+        (votes[&self.conflict_genesis], root_minimum)
     }
 }
 

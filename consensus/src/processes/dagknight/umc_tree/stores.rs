@@ -5,34 +5,35 @@
 //! level is safe for concurrent use on its own, and the two bounded caches sit
 //! behind one interior lock.
 //!
-//! # Newest-suffix invariant
-//!
-//! For every coordinate, the versions retained in each cache are the newest
-//! suffix of that coordinate's published history, so a cache hit of
-//! [`UmcTreeStores::latest_node`] or `latest_version` is authoritative without
-//! consulting the DB. A late publish of an old registered id stays DB-only,
-//! and after a restart every record is DB-only until republished; a miss is
-//! always answered by the DB's newest-first range scan.
+//! The caches are filled by publishes only, never by reads, so a cached record
+//! is always a committed one. Keys sort by version first and eviction drops the
+//! lowest versions, whatever their k or coordinate; a miss is answered by the
+//! database, so eviction only costs a read.
 //!
 //! The open builder's working buffer never enters the store, so eviction
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
 //! shared with the coloring store; a read refills that map's own cache.
+//!
+//! Speculative vote states publish unanchored. Each carries its own id marker
+//! and an existence key under its zone root, so the zone prune finds every
+//! state the zone ever published by enumerating those keys; a superseded run
+//! leaves with the zone exactly like the current one does.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, StoreResult, VersionMap};
+use kaspa_database::prelude::{DB, StoreResult, VersionMap};
 use kaspa_hashes::Hash;
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 use super::builder::{OpenTree, TreeBuilder};
+use super::cache::BoundedCache;
 use super::db::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
-use super::mem::BoundedCache;
-use super::records::{NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata, VersionedNode};
+use super::records::{NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata};
 use super::speculative::{SpeculativeEntry, SpeculativeKey, SpeculativeStore};
 use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};
 
@@ -45,18 +46,18 @@ pub struct Capacities {
     pub metadata: usize,
 }
 
+impl Capacities {
+    /// The production capacities.
+    pub const PRODUCTION: Capacities = Capacities { nodes: 4096, metadata: 1024 };
+}
+
 /// Bounded-memory UMC tree store with DB fallback: the production singleton across all k.
-///
-/// Capacities count entries (at the `T = Hash`, `S = SignedWork` instantiation one node entry
-/// costs roughly 250 to 350 bytes across both cache indexes).
-// TODO(dk): switch to byte budgets if profiling demands it
 pub struct UmcTreeStores<T, S> {
     /// DB level answering every cache miss.
     db: DbUmcTreeStore<T, S>,
-    /// Both bounded caches under one lock, so a publish's commit and
-    /// write-through are atomic against every probe.
+    /// Both bounded caches under one lock.
     caches: Mutex<Caches<T, S>>,
-    /// One row per conflict-zone side: the side's latest speculative vote state.
+    /// The side rows and the existence keys of speculative vote states.
     speculative_store: SpeculativeStore,
 }
 
@@ -90,105 +91,89 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         TreeBuilder::begin(self, k, open)
     }
 
+    /// Reserve the next id off the shared image, in memory only. The id
+    /// becomes durable with the batch that publishes under it
+    /// ([`Self::publish_speculative`]); a reserved id nothing publishes under
+    /// is handed out again after a restart.
+    pub fn reserve_id(&self) -> StoreResult<u64> {
+        self.db.reserve_id()
+    }
+
     /// The side's latest speculative vote state, or `None` when it has none.
     pub fn speculative_entry(&self, key: &SpeculativeKey) -> StoreResult<Option<SpeculativeEntry<S>>> {
         self.speculative_store.get(key)
     }
 
-    /// Replace the side's speculative entry.
-    pub fn put_speculative_entry(&self, key: &SpeculativeKey, entry: &SpeculativeEntry<S>) -> StoreResult<()> {
-        self.speculative_store.put(key, entry)
+    /// Publish `publish` as the speculative state of the side `key`, in one
+    /// batch with everything that makes it findable again: the id's marker, the
+    /// side's row and the state's existence key. The id must come from
+    /// [`Self::reserve_id`]. A failed batch exposes nothing, and a read that
+    /// misses the caches before the write-through is answered by the database.
+    pub fn publish_speculative(
+        &self,
+        k: KType,
+        publish: PublishedVersion<T, S>,
+        key: &SpeculativeKey,
+        entry: &SpeculativeEntry<S>,
+    ) -> StoreResult<u64> {
+        let mut batch = WriteBatch::default();
+        self.db.mark_id_into(&mut batch, publish.version)?;
+        self.db.write_publish(&mut batch, k, &publish)?;
+        self.speculative_store.write_into(&mut batch, key, entry)?;
+        self.db.write(batch)?;
+        self.write_through(k, &publish);
+        Ok(publish.version)
     }
 
-    /// Reserve the next id off the shared image with a durable marker, for a
-    /// speculative state no anchor names: reclaimed through the speculative
-    /// entry that holds it, never through a registration.
-    pub fn allocate_speculative_id(&self) -> StoreResult<u64> {
-        self.db.anchors.allocate()
-    }
-
-    /// Delete every speculative entry rooted at `root`, plus the records,
-    /// metadata and id markers of the publish chains they head, from `batch`;
-    /// returns the pruned ids. Nothing becomes durable until the batch commits;
-    /// call `forget_speculative` with the returned ids after it committed.
-    pub fn prune_speculative_into(&self, batch: &mut WriteBatch, root: Hash) -> StoreResult<Vec<u64>> {
-        let pruned = self.speculative_store.delete_rooted_into::<S>(batch, root)?;
-        // Walk the publish chains before taking the cache lock: every metadata
-        // read along the walk locks the caches itself.
-        let chain: Vec<(KType, u64)> =
-            pruned.into_iter().flat_map(|(k, entry)| self.speculative_chain(k, entry.id).into_iter().map(move |id| (k, id))).collect();
-        // The caches stay locked across the deletes so no publish interleaves
-        // its commit and write-through with the reclaim.
-        let _caches = self.caches.lock();
-        let mut ids = Vec::new();
-        for (k, id) in chain {
-            self.db.prune_version_into(batch, k, id)?;
-            self.db.anchors.delete_marker_into(&mut BatchDbWriter::new(batch), id)?;
-            ids.push(id);
+    /// Delete the zone's speculative states with their markers, side rows and
+    /// existence keys into `batch`, and return the states as `(k, version)`.
+    /// Nothing becomes visible until the caller's batch commits; pass the
+    /// result to [`Self::forget_versions`] afterwards.
+    pub fn prune_speculative_into(&self, batch: &mut WriteBatch, root: Hash) -> StoreResult<Vec<(KType, u64)>> {
+        let states = self.speculative_store.prune_rooted_into(batch, root)?;
+        for &(k, version) in &states {
+            self.db.prune_version_into(batch, k, version)?;
+            self.db.delete_marker_into(batch, version)?;
         }
-        Ok(ids)
+        Ok(states)
     }
 
-    /// The publish chain below `head`: `head` and every state its
-    /// `anchor_version` descends through. Ids descend strictly along the
-    /// chain, so the walk terminates; it may reach into the zone's committed
-    /// states, which the same zone prune deletes anyway.
-    fn speculative_chain(&self, k: KType, head: u64) -> Vec<u64> {
-        let mut chain = vec![head];
-        let mut current = head;
-        while let Some(metadata) = self.metadata(k, current).expect("speculative metadata read failed") {
-            let Some(next) = metadata.anchor_version else { break };
-            chain.push(next);
-            current = next;
+    /// Enter a published state into both caches. Eviction is a pure drop
+    /// because the database copy is durable.
+    fn write_through(&self, k: KType, publish: &PublishedVersion<T, S>) {
+        let mut caches = self.caches.lock();
+        for (coord, record) in &publish.records {
+            caches.nodes.insert(NodeKey::new(self.db.node_prefix, publish.version, k, coord.h, coord.j), record.clone());
         }
-        chain
+        caches.versions.insert(VersionKey::new(self.db.version_prefix, publish.version, k), publish.metadata.clone());
     }
 
-    /// Drop the pruned speculative ids from both facade caches. Only valid
-    /// after the pruning batch committed: called earlier, a concurrent read
-    /// could refill a cache with rows the database still serves.
-    pub fn forget_speculative(&self, ids: &[u64]) {
-        let dead: HashSet<u64> = ids.iter().copied().collect();
+    /// Delete the records and the metadata of the pruned registrations' states
+    /// into `batch`. Records are deleted outright, not reference-counted: prune
+    /// only states no surviving state extends. Nothing becomes visible until
+    /// the caller's batch commits; call [`Self::forget_versions`] afterwards.
+    pub fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<()> {
+        for registration in pruned {
+            self.db.prune_version_into(batch, registration.key.k, registration.version)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the given versions from both caches and clear the version map's entry
+    /// cache. Only valid after the batch that removed them committed: called earlier,
+    /// a read could refill a cache with rows the database still serves.
+    pub fn forget_versions(&self, versions: impl IntoIterator<Item = u64>) {
+        let dead: HashSet<u64> = versions.into_iter().collect();
+        if dead.is_empty() {
+            return;
+        }
         let mut caches = self.caches.lock();
-        caches.nodes.remove_versions(|v| dead.contains(&v));
-        caches.versions.remove_versions(|v| dead.contains(&v));
-    }
-
-    /// Delete the pruned registrations' records, metadata and index entries from
-    /// `batch`. Records are deleted outright, not reference-counted: a record
-    /// shared with a surviving state leaves with the pruned version, so prune
-    /// only versions no surviving state extends. Call `forget_versions` after
-    /// that batch committed.
-    pub fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<usize> {
-        // The deletes are database-only, but the caches stay locked across them
-        // so no publish interleaves its commit and write-through with the
-        // reclaim.
-        let _caches = self.caches.lock();
-        self.db.prune_versions_into(batch, pruned)
-    }
-
-    /// Drop the pruned versions from both facade caches and clear the shared
-    /// anchor map's entry cache. Only valid after the pruning batch committed:
-    /// called earlier, a concurrent read could refill a cache with rows the
-    /// database still serves.
-    pub fn forget_versions(&self, pruned: &[PrunedRegistration]) {
-        let dead: HashSet<u64> = pruned.iter().map(|reg| reg.version).collect();
-        let mut caches = self.caches.lock();
-        caches.nodes.remove_versions(|v| dead.contains(&v));
-        caches.versions.remove_versions(|v| dead.contains(&v));
+        caches.nodes.remove_versions(|key| dead.contains(&key.version()));
+        caches.versions.remove_versions(|key| dead.contains(&key.version()));
         // The map cache is cleared wholesale rather than per key: it is bounded,
         // over-invalidation is safe, and per-key removal would need to
         // reconstruct key objects the prune scan already discarded.
         self.db.anchors.clear_entry_cache();
-    }
-
-    /// Test hook: erases a published state's metadata, leaving its registration
-    /// and node records in place, so the id reads exactly like a registration
-    /// whose state never published (the crash-hole shape).
-    #[cfg(test)]
-    pub fn erase_published_state(&self, k: KType, version: u64) -> StoreResult<()> {
-        self.caches.lock().versions.remove_versions(|v| v == version);
-        self.db.erase_state_metadata(k, version)
     }
 }
 
@@ -198,37 +183,19 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
     }
 
     fn get_node(&self, k: KType, node: NodeRef) -> StoreResult<Option<NodeRecord<T, S>>> {
-        let key = NodeKey::new(self.db.node_prefix, k, node.h, node.j, node.version);
+        let key = NodeKey::new(self.db.node_prefix, node.version, k, node.h, node.j);
         if let Some(record) = self.caches.lock().nodes.get(&key) {
             return Ok(Some(record.clone()));
         }
         self.db.get_node(k, node)
     }
 
-    fn latest_node(&self, k: KType, coord: NodeCoord) -> StoreResult<Option<VersionedNode<T, S>>> {
-        let seek = NodeKey::seek_latest(self.db.node_prefix, k, coord.h, coord.j);
-        // Cache hit is authoritative per the newest-suffix invariant.
-        if let Some((key, record)) = self.caches.lock().nodes.latest_matching(&seek, NodeKey::COORDINATE_PREFIX_LEN) {
-            return Ok(Some(VersionedNode { version: key.version(), record: record.clone() }));
-        }
-        self.db.latest_node(k, coord)
-    }
-
     fn metadata(&self, k: KType, version: u64) -> StoreResult<Option<VersionMetadata>> {
-        let key = VersionKey::new(self.db.version_prefix, k, version);
+        let key = VersionKey::new(self.db.version_prefix, version, k);
         if let Some(metadata) = self.caches.lock().versions.get(&key) {
             return Ok(Some(metadata.clone()));
         }
         self.db.metadata(k, version)
-    }
-
-    fn latest_version(&self, k: KType) -> StoreResult<Option<u64>> {
-        let seek = VersionKey::seek_latest(self.db.version_prefix, k);
-        // Cache hit is authoritative per the per-k analogue of the invariant.
-        if let Some((key, _)) = self.caches.lock().versions.latest_matching(&seek, VersionKey::K_PREFIX_LEN) {
-            return Ok(Some(key.version()));
-        }
-        self.db.latest_version(k)
     }
 }
 
@@ -244,33 +211,37 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
     }
 
     fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
-        // One lock across the batch and the write-through: no probe lands
-        // between the commit and the matching cache inserts.
-        let mut caches = self.caches.lock();
-        // DB batch first; a failed batch exposes no new state.
-        let version = self.db.commit_publish(k, &publish)?;
-        // Write-through inserts; eviction is a pure drop because the DB copy is durable.
-        for (coord, record) in publish.records {
-            caches.nodes.insert(NodeKey::new(self.db.node_prefix, k, coord.h, coord.j, version), record);
-        }
-        caches.versions.insert(VersionKey::new(self.db.version_prefix, k, version), publish.metadata);
-        Ok(version)
+        self.publish_joined(k, publish, &mut WriteBatch::default())
+    }
+
+    fn publish_joined(&self, k: KType, publish: PublishedVersion<T, S>, batch: &mut WriteBatch) -> StoreResult<u64> {
+        // One commit for the state and whatever the caller staged with it: a
+        // failed batch exposes none of it, and a read that misses the cache
+        // before the write-through is answered by the database.
+        self.db.write_publish(batch, k, &publish)?;
+        self.db.write(std::mem::take(batch))?;
+        self.write_through(k, &publish);
+        Ok(publish.version)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use kaspa_database::create_temp_db;
     use kaspa_database::prelude::{CachePolicy, ConnBuilder, StoreError, VersionNamespaces};
-    use kaspa_database::registry::DatabaseStorePrefixes;
-    use kaspa_hashes::Hash;
 
-    use super::super::ANCHOR_CACHE_ENTRIES;
-    use super::super::builder::Arrival;
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
+    use super::super::records::NodeCoord;
     use super::super::test_support::{AnchorInput, anchor_key, register};
+    use kaspa_database::prelude::DbKey;
+    use kaspa_database::registry::DatabaseStorePrefixes;
+
+    use kaspa_hashes::Hash;
+
     use crate::model::stores::conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, DbConflictZoneColoringStore};
 
     type Facade = UmcTreeStores<u64, i64>;
@@ -279,66 +250,10 @@ mod tests {
         pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
     }
 
-    /// The zone's rooted prune reclaims the speculative publish chain whole:
-    /// the sidecar row, the head state and every state its `anchor_version`
-    /// descends through leave in one batch, and the entry's wire form
-    /// round-trips through the store. Kills the unanchored leak: a speculative
-    /// id no registration names must still die with the zone.
-    #[test]
-    fn speculative_states_leave_with_the_zone() {
-        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let stores = facade(db.clone(), 100, 100, 0);
-        let root = Hash::from_u64_word(11);
-        let key = SpeculativeKey::new(root, 0, Hash::from_u64_word(22));
-
-        // A two-state chain: the head extends an earlier speculative state.
-        let first = stores.allocate_speculative_id().unwrap();
-        let mut builder = stores.begin(0, OpenTree { extends: None, publishes_at: first });
-        builder.append_leaf(0);
-        builder.publish().unwrap();
-        let head = stores.allocate_speculative_id().unwrap();
-        let mut builder = stores.begin(0, OpenTree { extends: Some(first), publishes_at: head });
-        builder.append_leaf(1);
-        builder.publish().unwrap();
-
-        let entry = SpeculativeEntry {
-            id: head,
-            sp: Hash::from_u64_word(33),
-            events: vec![
-                Arrival { block: Hash::from_u64_word(44), blue: true, work: 7 },
-                Arrival { block: Hash::from_u64_word(45), blue: false, work: -2 },
-            ],
-        };
-        stores.put_speculative_entry(&key, &entry).unwrap();
-        let round_tripped = stores.speculative_entry(&key).unwrap().expect("the entry is stored");
-        assert_eq!(round_tripped.id, entry.id, "the head id round-trips");
-        assert_eq!(round_tripped.sp, entry.sp, "the selected parent round-trips");
-        assert_eq!(round_tripped.events, entry.events, "the event run round-trips through the wire form");
-
-        let mut batch = WriteBatch::default();
-        let mut pruned = stores.prune_speculative_into(&mut batch, root).unwrap();
-        pruned.sort_unstable();
-        assert_eq!(pruned, vec![first, head], "the walk from the head reclaimed the whole chain");
-        db.write(batch).unwrap();
-        stores.forget_speculative(&pruned);
-
-        assert!(stores.speculative_entry(&key).unwrap().is_none(), "the sidecar row left with the zone");
-        assert!(stores.metadata(0, head).unwrap().is_none(), "the head state left with the zone");
-        assert!(stores.metadata(0, first).unwrap().is_none(), "the chain's earlier state left with the zone");
-    }
-
-    /// Facade over `db` with the conflict-zone namespaces' version map (the
-    /// anchor index) cached at `anchors` entries; each call builds its own id
-    /// image over its database.
+    /// Facade over `db` whose version map (the anchor index) caches `anchors`
+    /// entries; each call builds its own id image over its database.
     fn facade(db: Arc<DB>, nodes: usize, metadata: usize, anchors: usize) -> Facade {
-        let map = VersionMap::new(
-            db.clone(),
-            VersionNamespaces {
-                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-            },
-            anchors,
-        );
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, anchors);
         Facade::new(db, map, Capacities { nodes, metadata })
     }
 
@@ -375,31 +290,79 @@ mod tests {
             let expected: Vec<LeafScore<u64, i64>> = (0..=i as u64).map(|value| LeafScore { value, score: 0 }).collect();
             assert_eq!(stores.scores(0, version).unwrap(), expected, "version {version}");
         }
-        assert_eq!(stores.latest_version(0).unwrap(), Some(*versions.last().unwrap()));
+        assert!(stores.metadata(0, *versions.last().unwrap()).unwrap().is_some(), "the newest state's metadata is served");
     }
 
-    /// The facade's authoritative cache hits agree with an exact memory store
-    /// fed the same publish sequence.
+    /// Every read the facade answers from its caches equals what an exact
+    /// memory store holds for the same publish sequence.
     #[test]
-    fn latest_node_cache_hit_authoritative() {
+    fn cached_reads_match_an_exact_store() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let facade = facade(db, 100, 100, 0);
         let memory = MemoryUmcTreeStore::<u64, i64>::new();
         let mut anchor_f = None;
         let mut anchor_m = None;
+        let mut versions = Vec::new();
         for step in 0..3u64 {
             anchor_f = Some(publish_leaves(&facade, 2, anchor_f, step * 2, step * 2 + 1));
             anchor_m = Some(publish_leaves(&memory, 2, anchor_m, step * 2, step * 2 + 1));
+            assert_eq!(anchor_f, anchor_m, "both stores publish at the same id");
+            versions.push(anchor_f.unwrap());
         }
-        for coord in [NodeCoord { h: 0, j: 0 }, NodeCoord { h: 0, j: 1 }, NodeCoord { h: 1, j: 0 }] {
-            let f = facade.latest_node(2, coord).unwrap().map(|vn| vn.version);
-            let m = memory.latest_node(2, coord).unwrap().map(|vn| vn.version);
-            assert_eq!(f, m, "latest_node at {coord:?}");
+        for coord in [
+            NodeCoord { h: 0, j: 0 },
+            NodeCoord { h: 0, j: 1 },
+            NodeCoord { h: 0, j: 2 },
+            NodeCoord { h: 0, j: 3 },
+            NodeCoord { h: 0, j: 4 },
+            NodeCoord { h: 1, j: 0 },
+            NodeCoord { h: 1, j: 1 },
+            NodeCoord { h: 2, j: 0 },
+        ] {
+            for &version in &versions {
+                let node = NodeRef { version, h: coord.h, j: coord.j };
+                assert_eq!(facade.get_node(2, node).unwrap(), memory.get_node(2, node).unwrap(), "version {version} at {coord:?}");
+            }
         }
-        let f = facade.latest_version(2).unwrap().unwrap();
-        let m = memory.latest_version(2).unwrap().unwrap();
-        assert_eq!(f, m);
-        assert_eq!(facade.scores(2, f).unwrap(), memory.scores(2, m).unwrap());
+        for &version in &versions {
+            assert_eq!(facade.metadata(2, version).unwrap(), memory.metadata(2, version).unwrap());
+            assert_eq!(facade.scores(2, version).unwrap(), memory.scores(2, version).unwrap());
+        }
+    }
+
+    /// A one-leaf state of value `value`, to publish at `version`.
+    fn leaf_state(version: u64, value: u64) -> PublishedVersion<u64, i64> {
+        let mut records = HashMap::new();
+        records.insert(NodeCoord { h: 0, j: 0 }, NodeRecord::Leaf { minimum: 0, value });
+        PublishedVersion {
+            version,
+            metadata: VersionMetadata { anchor_version: None, root_version: Some(version), root_height: 0, blue_count: 1 },
+            records,
+        }
+    }
+
+    /// A joined publish commits the caller's staged writes with the state, and
+    /// a refused one commits nothing of the batch.
+    #[test]
+    fn publish_joined_commits_or_rejects_the_whole_batch() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let staged = DbKey::new(&[0xFE], [7u8; 3]);
+
+        let mut batch = WriteBatch::default();
+        batch.put(&staged, [1u8; 2]);
+        let version = stores.allocate().unwrap();
+        assert_eq!(stores.publish_joined(0, leaf_state(version, 3), &mut batch).unwrap(), version);
+        assert_eq!(db.get(&staged).unwrap().unwrap(), [1u8; 2], "the staged write committed with the state");
+        assert_eq!(stores.scores(0, version).unwrap(), leaf_scores(&[(3, 0)]));
+        assert!(batch.is_empty(), "the batch was committed, not kept");
+
+        // The same id again: refused, and this time the staged write stays undurable.
+        let mut batch = WriteBatch::default();
+        batch.put(&staged, [9u8; 2]);
+        let error = stores.publish_joined(0, leaf_state(version, 4), &mut batch).unwrap_err();
+        assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
+        assert_eq!(db.get(&staged).unwrap().unwrap(), [1u8; 2], "a refused publish commits nothing of the batch");
     }
 
     /// Two trees, one store, no cross-talk: separate leaf sequences, metadata
@@ -418,8 +381,7 @@ mod tests {
         let w0 = publish_leaves(&stores, 1, None, 20, 21);
         assert_eq!(stores.scores(0, v0).unwrap(), leaf_scores(&[(10, 5), (11, 5)]));
         assert_eq!(stores.scores(1, w0).unwrap(), leaf_scores(&[(20, 0), (21, 0)]));
-        assert_eq!(stores.latest_version(0).unwrap(), Some(v0));
-        assert_eq!(stores.latest_version(1).unwrap(), Some(w0));
+        assert!(stores.metadata(0, v0).unwrap().is_some() && stores.metadata(1, w0).unwrap().is_some());
         // k1 extends its own anchor without seeing k0's leaves.
         let w1 = publish_leaves(&stores, 1, Some(w0), 22, 22);
         assert_eq!(stores.scores(1, w1).unwrap(), leaf_scores(&[(20, 0), (21, 0), (22, 0)]));
@@ -492,8 +454,8 @@ mod tests {
     }
 
     /// Root and near-root records evicted by later publishes never corrupt
-    /// reads: every level's `latest_node` stays authoritative, a full cache
-    /// clear serves identical answers from the DB alone, and a builder
+    /// reads: a record answers by its exact version at every level, a full
+    /// cache clear serves identical answers from the DB alone, and a builder
     /// anchored at an evicted branch continues correctly.
     #[test]
     fn root_record_eviction_db_fallback() {
@@ -524,12 +486,13 @@ mod tests {
         assert_eq!(stores.scores(0, v1).unwrap(), v1_scores);
         assert_eq!(stores.scores(0, v2).unwrap(), v2_scores);
         assert_eq!(stores.minimum_score(0, v2).unwrap(), Some(3));
-        assert_eq!(stores.latest_version(0).unwrap(), Some(v2));
-        // Latest records at three heights written by three different versions: the
-        // v2 growth root, the subtree last rewritten by v1's inserts, and a v0 pair.
-        assert_eq!(stores.latest_node(0, NodeCoord { h: 4, j: 0 }).unwrap().unwrap().version, v2);
-        assert_eq!(stores.latest_node(0, NodeCoord { h: 2, j: 1 }).unwrap().unwrap().version, v1);
-        assert_eq!(stores.latest_node(0, NodeCoord { h: 1, j: 1 }).unwrap().unwrap().version, v0);
+        // Records at three heights, each written by its own version: the v2 growth
+        // root, the subtree last rewritten by v1's inserts, and a v0 pair. Each
+        // answers by its exact version and reads as absent under another.
+        assert!(stores.get_node(0, NodeRef { version: v2, h: 4, j: 0 }).unwrap().is_some());
+        assert!(stores.get_node(0, NodeRef { version: v1, h: 2, j: 1 }).unwrap().is_some());
+        assert!(stores.get_node(0, NodeRef { version: v0, h: 1, j: 1 }).unwrap().is_some());
+        assert!(stores.get_node(0, NodeRef { version: v0, h: 4, j: 0 }).unwrap().is_none());
         // Clear both caches entirely: every answer must come from the DB alone.
         {
             let mut caches = stores.caches.lock();
@@ -541,8 +504,7 @@ mod tests {
         assert_eq!(stores.scores(0, v1).unwrap(), v1_scores);
         assert_eq!(stores.scores(0, v2).unwrap(), v2_scores);
         assert_eq!(stores.minimum_score(0, v2).unwrap(), Some(3));
-        assert_eq!(stores.latest_version(0).unwrap(), Some(v2));
-        assert_eq!(stores.latest_node(0, NodeCoord { h: 2, j: 1 }).unwrap().unwrap().version, v1);
+        assert!(stores.get_node(0, NodeRef { version: v1, h: 2, j: 1 }).unwrap().is_some(), "an exact read after the clear");
         // A builder anchored at the evicted v1 branch (not the newest v2) continues correctly.
         let v3 = {
             let mut b = begin_fresh(&stores, 0, Some(v1));
@@ -555,41 +517,6 @@ mod tests {
         assert_eq!(stores.scores(0, v3).unwrap(), v3_scores);
         // The sibling branch v2 is untouched by the v3 publication.
         assert_eq!(stores.scores(0, v2).unwrap(), v2_scores);
-    }
-
-    /// A capacity-1 cache under repeated publishes rewriting the same
-    /// coordinate: `latest_node` must always answer with the newest record,
-    /// never a stale hit, while untouched coordinates keep their original
-    /// versions and older versions stay readable through the DB.
-    #[test]
-    fn same_coordinate_publishes_never_stale_at_capacity_one() {
-        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let stores = facade(db, 1, 1, 0);
-        let v0 = publish_leaves(&stores, 0, None, 0, 1);
-        let mut anchor = Some(v0);
-        for step in 1..=12u64 {
-            // Each publish adds one to leaf 0 only, rewriting coordinate (0, 0).
-            let version = {
-                let mut b = begin_fresh(&stores, 0, anchor);
-                b.range_add(0, 1, 1);
-                b.publish().unwrap()
-            };
-            anchor = Some(version);
-            let latest = stores.latest_node(0, NodeCoord { h: 0, j: 0 }).unwrap().unwrap();
-            assert_eq!(latest.version, version, "step {step}: stale latest_node");
-            assert!(
-                matches!(latest.record, NodeRecord::Leaf { minimum, value: 0 } if minimum == step as i64),
-                "step {step}: wrong latest record {latest:?}"
-            );
-            // The untouched sibling keeps v0's record (path sharing).
-            assert_eq!(stores.latest_node(0, NodeCoord { h: 0, j: 1 }).unwrap().unwrap().version, v0);
-            assert_eq!(stores.latest_version(0).unwrap(), Some(version));
-            assert_eq!(stores.scores(0, version).unwrap(), leaf_scores(&[(0, step as i64), (1, 0)]));
-            // The previous version still decodes with its historical score.
-            if step > 1 {
-                assert_eq!(stores.scores(0, version - 1).unwrap(), leaf_scores(&[(0, step as i64 - 1), (1, 0)]));
-            }
-        }
     }
 
     /// A builder whose anchor records are fully evicted (both caches cleared
@@ -637,7 +564,7 @@ mod tests {
         let metadata = stores.metadata(0, v1).unwrap().unwrap();
         let oracle_metadata = oracle.metadata(0, o1).unwrap().unwrap();
         assert_eq!((metadata.blue_count, metadata.root_height), (oracle_metadata.blue_count, oracle_metadata.root_height));
-        assert_eq!(stores.latest_version(0).unwrap(), Some(v1));
+        assert!(stores.metadata(0, v1).unwrap().is_some());
     }
 
     /// Hot publishing on one k evicts a cold k's records and metadata
@@ -671,14 +598,13 @@ mod tests {
         // k1's records and metadata are long evicted; reads still work.
         assert_eq!(stores.scores(1, w0).unwrap(), leaf_scores(&[(20, 4), (21, 4)]));
         assert_eq!(stores.minimum_score(1, w0).unwrap(), Some(4));
-        assert_eq!(stores.latest_version(1).unwrap(), Some(w0));
-        assert_eq!(stores.latest_node(1, NodeCoord { h: 0, j: 0 }).unwrap().unwrap().version, w0);
+        assert!(stores.get_node(1, NodeRef { version: w0, h: 0, j: 0 }).unwrap().is_some(), "k1's leaf reads back");
         // k1 continues from its own anchor; k0 is unaffected.
         let w1 = publish_leaves(&stores, 1, Some(w0), 22, 22);
         assert_eq!(stores.scores(1, w1).unwrap(), leaf_scores(&[(20, 4), (21, 4), (22, 0)]));
         assert_eq!(stores.scores(1, w0).unwrap(), leaf_scores(&[(20, 4), (21, 4)]));
-        assert_eq!(stores.latest_version(1).unwrap(), Some(w1));
-        assert_eq!(stores.latest_version(0).unwrap(), hot_last);
+        assert!(stores.metadata(1, w1).unwrap().is_some(), "k1's extended state reads back");
+        assert!(hot_last.is_some_and(|v| stores.metadata(0, v).unwrap().is_some()), "k0's newest state reads back");
         assert_eq!(
             stores.scores(0, hot_last.unwrap()).unwrap(),
             leaf_scores(&[(100, 6), (101, 5), (102, 4), (103, 3), (104, 2), (105, 1)])
@@ -719,11 +645,9 @@ mod tests {
         let mut registered = Vec::new();
         for cycle in 0..60 {
             let key = anchor_key(AnchorInput { root: 1, pov: cycle, k: 2 });
-            stores.register_version(key.clone()).unwrap();
-            oracle.register_version(key.clone()).unwrap();
-            let publishes_at = stores.resolve_publish_id(2, &key).unwrap();
-            let oracle_publishes_at = oracle.resolve_publish_id(2, &key).unwrap();
-            assert_eq!(publishes_at, oracle_publishes_at);
+            let publishes_at = stores.register_version(key.clone()).unwrap();
+            let oracle_publishes_at = oracle.register_version(key.clone()).unwrap();
+            assert_eq!(publishes_at, oracle_publishes_at, "both stores registered the same id");
             let (version, oracle_version) = {
                 let mut b = stores.begin(2, OpenTree { extends: anchor, publishes_at });
                 let mut oracle_builder = oracle.begin(2, OpenTree { extends: anchor, publishes_at: oracle_publishes_at });
@@ -771,7 +695,6 @@ mod tests {
                 oracle.minimum_score(2, oracle_version).unwrap(),
                 "minimum after version {version}"
             );
-            assert_eq!(stores.latest_version(2).unwrap(), Some(version));
             let metadata = stores.metadata(2, version).unwrap().unwrap();
             let oracle_metadata = oracle.metadata(2, oracle_version).unwrap().unwrap();
             assert_eq!(
@@ -820,11 +743,10 @@ mod tests {
         assert_eq!(stores.scores(0, continued).unwrap(), leaf_scores(&[(0, 0), (10, 0)]));
 
         let (uncached, &uncached_version) = keys.iter().zip(&versions).find(|(key, _)| !stores.db.anchors.is_cached(key)).unwrap();
-        let latest = stores.latest_version(0).unwrap();
         let error = register(&stores, 0, uncached.clone()).unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
         assert_eq!(stores.resolve_anchor(uncached).unwrap(), Some(uncached_version));
-        assert_eq!(stores.latest_version(0).unwrap(), latest, "a rejected publish exposes no version");
+        assert!(stores.metadata(0, continued).unwrap().is_some(), "a rejected publish exposes no version");
     }
 
     /// Anchors published through a facade survive its restart: a fresh facade
@@ -882,11 +804,11 @@ mod tests {
         drop(lt);
     }
 
-    /// A late publish of an older registered id is refused admission to the
-    /// bounded caches (the admission guard): it stays DB-only, the facade still
-    /// serves every read of it, and `latest_version` answers with the newer id.
+    /// A late publish of an older registered id is not retained by caches full
+    /// of higher versions, and the facade still serves every read of it from
+    /// the database.
     #[test]
-    fn late_publish_of_older_id_stays_db_only() {
+    fn late_publish_of_an_older_id_reads_from_the_database() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let stores = facade(db, 2, 1, 4);
         // Burn ids 0 through 4 so the registered ids sit clearly above the cache floor.
@@ -897,32 +819,31 @@ mod tests {
         let middle = anchor_key(AnchorInput { root: 1, pov: 2, k: 0 });
         let newer = anchor_key(AnchorInput { root: 1, pov: 9, k: 0 });
         let old_id = stores.register_version(older.clone()).unwrap();
-        let mid_id = stores.register_version(middle.clone()).unwrap();
-        let new_id = stores.register_version(newer.clone()).unwrap();
+        let mid_id = stores.register_version(middle).unwrap();
+        let new_id = stores.register_version(newer).unwrap();
         assert!(old_id < mid_id && mid_id < new_id);
 
-        let publish_leaf = |stores: &Facade, key: ConflictZoneColoringKey, leaf: u64| {
-            let publishes_at = stores.resolve_publish_id(0, &key).unwrap();
+        let publish_leaf = |publishes_at: u64, leaf: u64| {
             let mut b = stores.begin(0, OpenTree { extends: None, publishes_at });
             b.append_leaf(leaf);
             b.publish().unwrap()
         };
-        assert_eq!(publish_leaf(&stores, newer.clone(), 30), new_id);
-        assert_eq!(publish_leaf(&stores, middle, 20), mid_id);
-        assert_eq!(publish_leaf(&stores, older.clone(), 10), old_id);
+        // Newest first, so both caches fill with higher versions.
+        assert_eq!(publish_leaf(new_id, 30), new_id);
+        assert_eq!(publish_leaf(mid_id, 20), mid_id);
+        assert_eq!(publish_leaf(old_id, 10), old_id);
 
-        // The older publish was refused admission: its records and metadata are DB-only.
+        // The older publish dropped out at once: the caches keep the highest versions.
         assert!(
-            stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, old_id)).is_none(),
+            stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, old_id, 0, 0, 0)).is_none(),
             "not in the node cache"
         );
         assert!(
-            stores.caches.lock().versions.get(&VersionKey::new(stores.db.version_prefix, 0, old_id)).is_none(),
+            stores.caches.lock().versions.get(&VersionKey::new(stores.db.version_prefix, old_id, 0)).is_none(),
             "not in the metadata cache"
         );
-        // The newer publishes were admitted, so the refusal is about the old id.
         assert!(
-            stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, mid_id)).is_some(),
+            stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, mid_id, 0, 0, 0)).is_some(),
             "the newer publish is cached"
         );
 
@@ -930,64 +851,73 @@ mod tests {
         assert_eq!(stores.resolve_anchor(&older).unwrap(), Some(old_id));
         assert_eq!(stores.scores(0, old_id).unwrap(), leaf_scores(&[(10, 0)]));
         assert_eq!(stores.minimum_score(0, old_id).unwrap(), Some(0));
-        // The newest answers latest queries, from the authoritative cache hit.
-        assert_eq!(stores.latest_version(0).unwrap(), Some(new_id));
-        assert_eq!(stores.latest_node(0, NodeCoord { h: 0, j: 0 }).unwrap().unwrap().version, new_id);
         assert_eq!(stores.scores(0, new_id).unwrap(), leaf_scores(&[(30, 0)]));
+    }
+
+    /// Forgetting nothing clears nothing: the caches keep what they hold, and
+    /// the version map's cache is not emptied.
+    #[test]
+    fn forget_versions_with_nothing_keeps_the_caches() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db, 100, 100, 4);
+        let v0 = publish_leaves(&stores, 0, None, 0, 0);
+        let key = anchor_key(AnchorInput { root: 1, pov: 1, k: 0 });
+        stores.register_version(key.clone()).unwrap();
+
+        stores.forget_versions([]);
+
+        assert!(stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, v0, 0, 0, 0)).is_some(), "the node cache stands");
+        assert!(
+            stores.caches.lock().versions.get(&VersionKey::new(stores.db.version_prefix, v0, 0)).is_some(),
+            "the metadata cache stands"
+        );
+        assert!(stores.db.anchors.is_cached(&key), "the version map's cache stands");
     }
 
     /// `forget_versions` drops the pruned versions from both facade caches:
     /// until it runs the dead version's record still answers from the cache,
     /// afterwards it reads as absent instead of stale, and the survivor keeps
-    /// answering the latest queries. The survivor owns the coordinates probed
-    /// (its own new leaf and root); the shared leaf record belonged to the
-    /// pruned version and left with it.
+    /// answering.
     #[test]
     fn forget_versions_clears_the_caches() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let stores = facade(db.clone(), 100, 100, 0);
         let v0 = publish_leaves(&stores, 0, None, 0, 0);
         let v1 = publish_leaves(&stores, 0, Some(v0), 1, 1);
-        // Warm the caches: point reads of both versions' own records, plus the
-        // latest probes.
+        // Warm the caches: point reads of both versions' own records.
         assert!(stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().is_some());
         assert!(stores.get_node(0, NodeRef { version: v1, h: 0, j: 1 }).unwrap().is_some());
-        assert_eq!(stores.latest_node(0, NodeCoord { h: 1, j: 0 }).unwrap().unwrap().version, v1);
-        assert_eq!(stores.latest_version(0).unwrap(), Some(v1));
         {
             let caches = stores.caches.lock();
-            assert!(caches.nodes.get(&NodeKey::new(stores.db.node_prefix, 0, 0, 0, v0)).is_some(), "v0's record is cached");
-            assert!(caches.versions.get(&VersionKey::new(stores.db.version_prefix, 0, v0)).is_some(), "v0's metadata is cached");
+            assert!(caches.nodes.get(&NodeKey::new(stores.db.node_prefix, v0, 0, 0, 0)).is_some(), "v0's record is cached");
+            assert!(caches.versions.get(&VersionKey::new(stores.db.version_prefix, v0, 0)).is_some(), "v0's metadata is cached");
         }
 
         let pruned = [PrunedRegistration { key: anchor_key(AnchorInput { root: 1, pov: 1, k: 0 }), version: v0 }];
         let mut batch = WriteBatch::default();
-        let deleted = stores.prune_versions_into(&mut batch, &pruned).unwrap();
+        stores.prune_versions_into(&mut batch, &pruned).unwrap();
         db.write(batch).unwrap();
-        assert_eq!(deleted, 1, "the single-leaf state owns one record");
         assert!(
             stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().is_some(),
             "the dead record still answers from the cache until forget_versions"
         );
 
-        stores.forget_versions(&pruned);
+        stores.forget_versions([v0]);
         assert_eq!(
             stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap(),
             None,
             "the dead version reads as absent, not stale"
         );
-        assert_eq!(stores.latest_node(0, NodeCoord { h: 0, j: 1 }).unwrap().unwrap().version, v1, "the survivor answers latest_node");
-        assert_eq!(
-            stores.latest_node(0, NodeCoord { h: 1, j: 0 }).unwrap().unwrap().version,
-            v1,
-            "the survivor's root answers latest_node"
-        );
-        assert_eq!(stores.latest_version(0).unwrap(), Some(v1), "the survivor answers latest_version");
+        assert!(stores.get_node(0, NodeRef { version: v1, h: 0, j: 1 }).unwrap().is_some(), "the survivor answers");
+        assert!(stores.metadata(0, v1).unwrap().is_some(), "the survivor's metadata answers");
     }
 
-    /// One published state's full read answer: leaf scores, root minimum and
-    /// qualification at a fixed deficit.
-    type StateSnapshot = (Vec<LeafScore<u64, i64>>, Option<i64>, bool);
+    /// `prefix` followed by `suffix`.
+    fn prefixed(prefix: u8, suffix: &[u8]) -> Vec<u8> {
+        let mut key = vec![prefix];
+        key.extend_from_slice(suffix);
+        key
+    }
 
     /// Number of raw database keys starting with `prefix`.
     fn count_prefixed(db: &Arc<DB>, prefix: &[u8]) -> usize {
@@ -1005,27 +935,27 @@ mod tests {
         count
     }
 
-    /// The processor's whole-root prune reclaims every namespace a conflict
-    /// touched: one batch carries the rooted delete and the tree reclaim, one
-    /// commit makes them durable, then the cache forgets run. Afterwards the
-    /// coloring and registration namespaces hold the survivor root's entries
-    /// only, the pruned ids keep no markers and no tree keys, the survivor's
-    /// states answer exactly as before the prune, no cache serves a pruned
-    /// record again, and a re-registered key takes a fresh id whose state
-    /// reads back clean.
+    /// One published state's full read answer: leaf scores, root minimum and
+    /// qualification at a fixed deficit.
+    type StateSnapshot = (Vec<LeafScore<u64, i64>>, Option<i64>, bool);
+
+    fn read_state(tree: &Facade, k: KType, id: u64) -> StateSnapshot {
+        (tree.scores(k, id).unwrap(), tree.minimum_score(k, id).unwrap(), tree.qualifies(k, id, 0).unwrap())
+    }
+
+    /// The whole-root prune reclaims every namespace a conflict touched: one
+    /// batch carries the rooted delete and the tree reclaim, one commit makes
+    /// them durable, then the caches are forgotten. Afterwards the coloring and registration
+    /// namespaces hold the survivor root's entries only, the pruned ids keep
+    /// no markers and no tree keys, the survivor's states answer exactly as
+    /// before the prune, no cache serves a pruned record again, and a
+    /// re-registered key takes a fresh id whose state reads back clean.
     #[test]
     fn pruned_conflict_reclaims_every_namespace() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let anchors = VersionMap::new(
-            db.clone(),
-            VersionNamespaces {
-                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-            },
-            ANCHOR_CACHE_ENTRIES,
-        );
-        let coloring = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), anchors.clone());
-        let tree = Facade::new(db.clone(), anchors, Capacities { nodes: 100, metadata: 100 });
+        let anchors = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), anchors.clone()));
+        let tree = Arc::new(Facade::new(db.clone(), anchors, Capacities { nodes: 100, metadata: 100 }));
         let k = 2;
         // Register `key`'s coloring and publish a chained state under the id
         // the registration allocated, exactly as a committed insert does.
@@ -1033,8 +963,7 @@ mod tests {
             let version = coloring.allocate_version().unwrap();
             let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, k));
             coloring.insert(key.clone(), data, version).unwrap();
-            let publishes_at = tree.resolve_publish_id(k, &key).unwrap();
-            let mut b = tree.begin(k, OpenTree { extends, publishes_at });
+            let mut b = tree.begin(k, OpenTree { extends, publishes_at: version });
             for value in first..=last {
                 b.append_leaf(value);
             }
@@ -1055,43 +984,34 @@ mod tests {
         let x1 = register_state(keys_b[0].clone(), None, 10, 11);
         let x2 = register_state(keys_b[1].clone(), Some(x1), 12, 13);
 
-        // Warm every cache: anchors, node records, latest probes and metadata.
-        for (id, values) in [(s1, 1..=2u64), (s2, 1..=4), (s3, 1..=6), (x1, 10..=11), (x2, 10..=13)] {
-            let want: Vec<_> = values.clone().map(|value| LeafScore { value, score: 0 }).collect();
-            assert_eq!(tree.scores(k, id).unwrap(), want, "state {id} before the prune");
-            // Each state owns the records of the leaves it appended.
-            let newest = values.end() - values.start();
-            assert!(tree.get_node(k, NodeRef { version: id, h: 0, j: newest }).unwrap().is_some(), "a leaf record of {id}");
-        }
-        for (key, id) in keys_a.iter().chain(&keys_b).zip([s1, s2, s3, x1, x2]) {
-            assert_eq!(tree.resolve_anchor(key).unwrap(), Some(id));
+        // Warm every cache: registrations, node records and metadata.
+        for id in [s1, s2, s3, x1, x2] {
+            assert!(!tree.scores(k, id).unwrap().is_empty());
             assert!(tree.metadata(k, id).unwrap().is_some());
         }
-        // The shared coordinate (0, 0) was last written by root b's first
-        // state; coordinate (0, 4) exists in root a's latest state only.
-        assert_eq!(tree.latest_node(k, NodeCoord { h: 0, j: 0 }).unwrap().unwrap().version, x1);
-        assert_eq!(tree.latest_node(k, NodeCoord { h: 0, j: 4 }).unwrap().unwrap().version, s3);
-        let survivor_before: Vec<StateSnapshot> = [x1, x2]
-            .iter()
-            .map(|&id| (tree.scores(k, id).unwrap(), tree.minimum_score(k, id).unwrap(), tree.qualifies(k, id, 0).unwrap()))
-            .collect();
+        for key in keys_a.iter().chain(&keys_b) {
+            assert!(tree.resolve_anchor(key).unwrap().is_some());
+        }
+        assert!(
+            tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap().is_some(),
+            "a leaf record only root a's latest state has"
+        );
+        let survivor_before: Vec<StateSnapshot> = [x1, x2].iter().map(|&id| read_state(&tree, k, id)).collect();
 
-        // The processor's rooted prune: both reclaims ride one batch, one
-        // commit, then the caches are forgotten.
+        // One batch, one commit, then the caches are forgotten.
         let mut batch = WriteBatch::default();
-        let dk_pruned = coloring.delete_rooted_range(&mut batch, Hash::from_u64_word(0xAAAA)).unwrap();
-        let umc_deleted = tree.prune_versions_into(&mut batch, &dk_pruned).unwrap();
+        let registrations = coloring.delete_rooted_range(&mut batch, Hash::from_u64_word(0xAAAA)).unwrap();
+        tree.prune_versions_into(&mut batch, &registrations).unwrap();
         db.write(batch).unwrap();
-        coloring.forget_rooted(&dk_pruned);
-        tree.forget_versions(&dk_pruned);
+        coloring.forget_rooted(&registrations);
+        tree.forget_versions(registrations.iter().map(|registration| registration.version));
 
         let dead: HashSet<u64> = [s1, s2, s3].into();
         assert_eq!(
-            dk_pruned.iter().map(|reg| reg.version).collect::<HashSet<_>>(),
+            registrations.iter().map(|registration| registration.version).collect::<HashSet<_>>(),
             dead,
-            "every root-a registration is pruned at its id"
+            "every root a registration is pruned at its id"
         );
-        assert!(umc_deleted > 0, "root a's states owned records");
 
         // The coloring and registration namespaces hold root b's entries only.
         assert_eq!(count_prefixed(&db, &[u8::from(DatabaseStorePrefixes::DagKnight)]), keys_b.len(), "namespace 80");
@@ -1102,9 +1022,8 @@ mod tests {
         );
 
         // The pruned ids keep no markers; root b's keep theirs.
-        let counter = u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter);
         let marker_of = |id: u64| {
-            let mut marker = vec![counter];
+            let mut marker = vec![u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter)];
             marker.extend_from_slice(&id.to_be_bytes());
             marker
         };
@@ -1115,32 +1034,21 @@ mod tests {
             assert!(db.get(marker_of(id)).unwrap().is_some_and(|value| value.is_empty()), "marker of surviving id {id}");
         }
 
-        // No tree key of a pruned id remains: node and metadata keys store the
-        // version reversed in their last eight bytes, record-index keys store
-        // it ascending right after the prefix. Each namespace decodes to
-        // exactly root b's published ids, pinning the decoders themselves.
+        // No tree key of a pruned id remains: node and metadata keys both carry
+        // the version right after the prefix byte, so each namespace decodes
+        // to exactly root b's published ids.
         let alive: HashSet<u64> = [x1, x2].into();
-        let index_prefix = u8::from(DatabaseStorePrefixes::DagKnightUmcRecordIndex);
-        for prefix in [
-            DatabaseStorePrefixes::DagKnightUmcNodes,
-            DatabaseStorePrefixes::DagKnightUmcVersions,
-            DatabaseStorePrefixes::DagKnightUmcRecordIndex,
-        ] {
+        for prefix in [DatabaseStorePrefixes::DagKnightUmcNodes, DatabaseStorePrefixes::DagKnightUmcVersions] {
             let prefix = u8::from(prefix);
-            let mut seen: HashSet<u64> = HashSet::new();
+            let mut seen = HashSet::new();
             let mut iter = db.raw_iterator();
-            iter.seek(vec![prefix]);
+            iter.seek([prefix]);
             while iter.valid() {
                 let Some(key) = iter.key() else { break };
                 if !key.starts_with(&[prefix]) {
                     break;
                 }
-                let id = if prefix == index_prefix {
-                    u64::from_be_bytes(key[1..9].try_into().unwrap())
-                } else {
-                    u64::MAX - u64::from_be_bytes(key[key.len() - 8..].try_into().unwrap())
-                };
-                seen.insert(id);
+                seen.insert(u64::from_be_bytes(key[1..9].try_into().unwrap()));
                 iter.next();
             }
             iter.status().unwrap();
@@ -1149,10 +1057,7 @@ mod tests {
 
         // Root b's states answer exactly as before the prune.
         for (i, &id) in [x1, x2].iter().enumerate() {
-            let (scores, minimum, qualifies) = &survivor_before[i];
-            assert_eq!(&tree.scores(k, id).unwrap(), scores, "scores of surviving state {id}");
-            assert_eq!(&tree.minimum_score(k, id).unwrap(), minimum, "minimum of surviving state {id}");
-            assert_eq!(&tree.qualifies(k, id, 0).unwrap(), qualifies, "qualifies of surviving state {id}");
+            assert_eq!(&read_state(&tree, k, id), &survivor_before[i], "state of surviving id {id}");
         }
 
         // The caches are honest: no pruned key or record is served again.
@@ -1162,27 +1067,109 @@ mod tests {
         for (key, id) in keys_b.iter().zip([x1, x2]) {
             assert_eq!(tree.resolve_anchor(key).unwrap(), Some(id), "a surviving key still resolves");
         }
-        assert!(tree.latest_node(k, NodeCoord { h: 0, j: 4 }).unwrap().is_none(), "root a's own coordinate serves nothing");
-        assert_eq!(
-            tree.latest_node(k, NodeCoord { h: 0, j: 0 }).unwrap().unwrap().version,
-            x1,
-            "the shared coordinate serves the survivor's record"
-        );
+        assert_eq!(tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap(), None, "root a's own coordinate serves nothing");
+        assert!(tree.get_node(k, NodeRef { version: x1, h: 0, j: 0 }).unwrap().is_some(), "the survivor's leaf answers");
 
         // A re-registration takes a fresh id, and a state published there
         // reads back clean.
         let fresh = tree.register_version(keys_a[0].clone()).unwrap();
         assert!(fresh > x2, "the re-registration takes a new id");
-        let publishes_at = tree.resolve_publish_id(k, &keys_a[0]).unwrap();
-        assert_eq!(publishes_at, fresh);
-        let republished = {
-            let mut b = tree.begin(k, OpenTree { extends: None, publishes_at });
-            b.append_leaf(21);
-            b.append_leaf(22);
-            b.publish().unwrap()
-        };
-        assert_eq!(republished, fresh);
+        let mut b = tree.begin(k, OpenTree { extends: None, publishes_at: fresh });
+        b.append_leaf(21);
+        b.append_leaf(22);
+        assert_eq!(b.publish().unwrap(), fresh);
         assert_eq!(tree.scores(k, fresh).unwrap(), leaf_scores(&[(21, 0), (22, 0)]));
         assert_eq!(tree.minimum_score(k, fresh).unwrap(), Some(0));
+    }
+
+    /// A reserved id is durable only with its speculative publish: a map opened
+    /// over the database hands the id out again until the publish commits, and
+    /// moves past it once the state, its marker, the side row and the existence
+    /// key have committed together.
+    #[test]
+    fn a_reserved_id_becomes_durable_with_its_speculative_publish() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let root = Hash::from_u64_word(11);
+        let key = SpeculativeKey::new(root, 0, Hash::from_u64_word(22));
+        let fresh_map = || VersionMap::<ConflictZoneColoringKey>::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 0);
+        let index = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex), root.as_slice());
+        let marker = |id: u64| prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &id.to_be_bytes());
+
+        let id = stores.reserve_id().unwrap();
+        assert_eq!(fresh_map().reserve().unwrap(), id, "a reserved id is not durable yet");
+        assert_eq!(db.get(marker(id)).unwrap(), None, "no marker before the publish");
+        assert_eq!(count_prefixed(&db, &index), 0, "no existence key before the publish");
+
+        stores
+            .publish_speculative(0, leaf_state(id, 3), &key, &SpeculativeEntry { id, sp: Hash::from_u64_word(33), events: vec![] })
+            .unwrap();
+
+        assert!(db.get(marker(id)).unwrap().is_some(), "the marker committed with the publish");
+        assert_eq!(count_prefixed(&db, &index), 1, "the existence key committed with the publish");
+        assert!(stores.speculative_entry(&key).unwrap().is_some(), "the side row committed with the publish");
+        assert_eq!(stores.scores(0, id).unwrap(), leaf_scores(&[(3, 0)]), "the state committed with the publish");
+        assert_eq!(fresh_map().reserve().unwrap(), id + 1, "the id is durable now");
+    }
+
+    /// A speculative state has no registration, so it is reclaimed by its
+    /// existence key: the zone prune returns every speculative state under the
+    /// root, head and superseded states alike, and deletes their records,
+    /// metadata and markers with the side rows.
+    #[test]
+    fn speculative_states_leave_with_the_zone() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let root = Hash::from_u64_word(11);
+        let key = SpeculativeKey::new(root, 0, Hash::from_u64_word(22));
+        let row = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculative), key.as_ref());
+        let index = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex), root.as_slice());
+        let marker = |id: u64| prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &id.to_be_bytes());
+
+        // Two runs for the side: the second replaces the first.
+        let mut heads = Vec::new();
+        for (value, sp) in [(3u64, 33u64), (4, 44)] {
+            let id = stores.reserve_id().unwrap();
+            stores
+                .publish_speculative(
+                    0,
+                    leaf_state(id, value),
+                    &key,
+                    &SpeculativeEntry { id, sp: Hash::from_u64_word(sp), events: vec![] },
+                )
+                .unwrap();
+            heads.push(id);
+        }
+        assert_eq!(stores.speculative_entry(&key).unwrap().unwrap().id, heads[1], "the second run replaced the side's row");
+        // A speculative state of another zone stays out of the prune.
+        let other = SpeculativeKey::new(Hash::from_u64_word(99), 0, Hash::from_u64_word(22));
+        let other_id = stores.reserve_id().unwrap();
+        stores
+            .publish_speculative(0, leaf_state(other_id, 9), &other, &SpeculativeEntry { id: other_id, sp: root, events: vec![] })
+            .unwrap();
+        assert_eq!(count_prefixed(&db, &index), 2, "one existence key per speculative state of the zone");
+
+        let mut batch = WriteBatch::default();
+        let mut pruned = stores.prune_speculative_into(&mut batch, root).unwrap();
+        assert_eq!(count_prefixed(&db, &index), 2, "nothing is deleted before the batch commits");
+        db.write(batch).unwrap();
+        stores.forget_versions(pruned.iter().map(|(_, id)| *id));
+
+        pruned.sort_unstable();
+        assert_eq!(pruned, vec![(0, heads[0]), (0, heads[1])], "the prune returns the superseded state and the head alike");
+        assert_eq!(count_prefixed(&db, &index), 0, "the zone's existence keys are gone");
+        assert_eq!(db.get(row).unwrap(), None, "the side row is gone");
+        for id in heads {
+            assert!(db.get(marker(id)).unwrap().is_none(), "marker of state {id} is gone");
+            assert!(stores.metadata(0, id).unwrap().is_none(), "state {id} is gone");
+            assert!(
+                matches!(stores.scores(0, id).unwrap_err(), StoreError::DataInconsistency(ref message) if message.contains("unknown umc version")),
+                "state {id} reads as never published"
+            );
+        }
+        assert!(stores.speculative_entry(&key).unwrap().is_none(), "the side has no speculative state");
+        // The other zone's state stands.
+        assert!(stores.metadata(0, other_id).unwrap().is_some(), "another zone's speculative state stands");
+        assert!(stores.speculative_entry(&other).unwrap().is_some());
     }
 }

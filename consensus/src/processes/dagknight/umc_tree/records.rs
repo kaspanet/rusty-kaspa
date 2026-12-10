@@ -11,6 +11,7 @@ use num_traits::Zero;
 use zerocopy::byteorder::big_endian::{I64, U16, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
+#[cfg(test)]
 use kaspa_database::prelude::StoreResult;
 use kaspa_hashes::Hash;
 use kaspa_math::Uint192;
@@ -51,15 +52,6 @@ pub struct LeafScore<T, S> {
     pub score: S,
 }
 
-/// A node record paired with the version that wrote it.
-#[derive(Clone, Debug)]
-pub struct VersionedNode<T, S> {
-    /// Version whose publish wrote `record`.
-    pub version: u64,
-    /// The record itself.
-    pub record: NodeRecord<T, S>,
-}
-
 /// One tree node. Internal records hold child versions only; geometry supplies child coordinates.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeRecord<T, S> {
@@ -93,9 +85,6 @@ pub struct VersionMetadata {
     /// Height of the root; `0` while the tree has at most one leaf.
     pub root_height: u16,
     /// Number of leaves, inherited ones included.
-    // TODO: the voter's resume read feeds only the effort-saved metrics;
-    // consider dropping it. The field itself is load-bearing: opening a
-    // builder over the state seeds the working tree's leaf count from it.
     pub blue_count: u64,
 }
 
@@ -443,6 +432,7 @@ pub(crate) fn min_opt<S: Score>(a: Option<S>, b: Option<S>) -> Option<S> {
 /// node's pending addition down to its leaves. An absent root yields an empty vector.
 /// `load` supplies an owned record per reference; a missing or failing load aborts
 /// the walk with its error.
+#[cfg(test)]
 pub fn collect_scores<T: Clone, S: Score>(
     root: Option<NodeRef>,
     mut load: impl FnMut(NodeRef) -> StoreResult<NodeRecord<T, S>>,

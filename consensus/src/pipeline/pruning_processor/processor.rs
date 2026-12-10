@@ -8,7 +8,6 @@ use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
-            conflict_zone_coloring::ConflictZoneColoringStore,
             ghostdag::{CompactGhostdagData, GhostdagStoreReader},
             headers::HeaderStoreReader,
             past_pruning_points::PastPruningPointsStoreReader,
@@ -504,25 +503,17 @@ impl PruningProcessor {
                 self.smt_metadata_store.delete_batch(&mut batch, current).unwrap();
 
                 // TODO[DK]: Revisit pruning for DagKnight data
+                // Remove everything the conflict zone rooted at this block stored, if
+                // any: its colorings with their registrations, and the UMC states
+                // published under those registrations. The read caches follow once
+                // the batch commits.
                 // TODO[DK]: this can impact DK calls rooted at the current block in the case where the conflict genesis
                 // is already pruned but a new block (obviously should fail) would try to create a conflict.
                 // TODO[DK][Activation]: This PR makes no activation check here. The idea is that if the data isn't there,
                 // this is just a NOOP
-                // Prune the records rooted at this block (may be 0). The coloring entries,
-                // their version registrations and those versions' tree records, and the
-                // zone's speculative vote states, leave in this one batch; the caches
-                // follow after it commits.
-                let dk_pruned = self.coloring_store.delete_rooted_range(&mut batch, current).unwrap();
-                let umc_spec_deleted = self.umc_tree_store.prune_speculative_into(&mut batch, current).unwrap();
-                if !dk_pruned.is_empty() || !umc_spec_deleted.is_empty() {
-                    let umc_deleted = self.umc_tree_store.prune_versions_into(&mut batch, &dk_pruned).unwrap();
-                    trace!(
-                        "[PRUNE::DK] Root: {} | registrations: {} | umc records: {} | speculative: {}",
-                        current,
-                        dk_pruned.len(),
-                        umc_deleted,
-                        umc_spec_deleted.len()
-                    );
+                let dk_pruned = self.dagknight_stores.prune_rooted_into(&mut batch, current).unwrap();
+                if !dk_pruned.is_empty() {
+                    trace!("[PRUNE::DK] Root: {} | registrations: {}", current, dk_pruned.registrations.len());
                 }
 
                 if let Some(&affiliated_proof_level) = keep_relations.get(&current) {
@@ -590,11 +581,7 @@ impl PruningProcessor {
                 self.db.write(batch).unwrap();
 
                 if !dk_pruned.is_empty() {
-                    self.coloring_store.forget_rooted(&dk_pruned);
-                    self.umc_tree_store.forget_versions(&dk_pruned);
-                }
-                if !umc_spec_deleted.is_empty() {
-                    self.umc_tree_store.forget_speculative(&umc_spec_deleted);
+                    self.dagknight_stores.forget(&dk_pruned);
                 }
 
                 // Calling the drops explicitly after the batch is written in order to avoid possible errors.

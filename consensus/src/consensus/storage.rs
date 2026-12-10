@@ -27,8 +27,8 @@ use crate::{
     },
     processes::{
         dagknight::{
-            umc_tree::{ANCHOR_CACHE_ENTRIES, Capacities, UmcTreeStores},
-            umc_voting::SignedWork,
+            stores::DagKnightStores,
+            umc_tree::{Capacities, UmcTreeStores},
         },
         ghostdag::ordering::SortableBlock,
         reachability::inquirer as reachability,
@@ -38,12 +38,19 @@ use crate::{
 
 use super::cache_policy_builder::CachePolicyBuilder as PolicyBuilder;
 use kaspa_consensus_core::{BlockHashSet, blockstatus::BlockStatus};
-use kaspa_database::prelude::{VersionMap, VersionNamespaces};
-use kaspa_database::registry::DatabaseStorePrefixes;
+use kaspa_database::{
+    prelude::{VersionMap, VersionNamespaces},
+    registry::DatabaseStorePrefixes,
+};
 use kaspa_hashes::Hash;
 use kaspa_smt_store::processor::SmtStores;
 use parking_lot::RwLock;
 use std::{ops::DerefMut, sync::Arc};
+
+/// Entry-cache capacity of the shared conflict-zone version map: registrations
+/// arrive one per inserted conflict, so recent ones stay cached while older
+/// entries fall back to the database.
+const ANCHOR_CACHE_ENTRIES: usize = 256;
 
 pub struct ConsensusStorage {
     // DB
@@ -60,9 +67,8 @@ pub struct ConsensusStorage {
     pub pruning_meta_stores: Arc<RwLock<PruningMetaStores>>,
     pub virtual_stores: Arc<RwLock<VirtualStores>>,
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
-    pub coloring_store: Arc<DbConflictZoneColoringStore>,
-    /// UMC tree facade over the same database.
-    pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
+    /// The DagKnight stores: the conflict-zone coloring store and the UMC tree facade over one version map.
+    pub dagknight_stores: DagKnightStores,
 
     // Append-only stores
     pub topology_ghostdag_store: Arc<DbGhostdagStore>,
@@ -277,20 +283,14 @@ impl ConsensusStorage {
 
         // TODO[DK]: Small cache policy for dagknight data; this can be tuned via perf params later
         let coloring_builder = PolicyBuilder::new().bytes_budget(scaled(5_000_000)).tracked_bytes();
-        // One conflict-zone version map carries both the coloring store's
-        // registrations and the UMC tree facade's anchor index: two live
-        // images over these namespaces would break id uniqueness.
-        let conflict_zone_versions = VersionMap::new(
-            db.clone(),
-            VersionNamespaces {
-                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-            },
-            ANCHOR_CACHE_ENTRIES,
-        );
-        let umc_tree_store =
-            Arc::new(UmcTreeStores::new(db.clone(), conflict_zone_versions.clone(), Capacities { nodes: 256, metadata: 256 }));
-        let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build(), conflict_zone_versions));
+        // One conflict-zone version map hands out the ids the coloring store
+        // registers its conflicts under and the UMC tree publishes their states
+        // at. Two live images over these namespaces would break id uniqueness.
+        let conflict_zone_versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, ANCHOR_CACHE_ENTRIES);
+        let coloring_store =
+            Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build(), conflict_zone_versions.clone()));
+        let umc_tree_store = Arc::new(UmcTreeStores::new(db.clone(), conflict_zone_versions, Capacities::PRODUCTION));
+        let dagknight_stores = DagKnightStores::new(coloring_store, umc_tree_store);
 
         Arc::new(Self {
             _db: db,
@@ -320,8 +320,7 @@ impl ConsensusStorage {
             smt_stores,
             smt_metadata_store,
             lkg_virtual_state,
-            coloring_store,
-            umc_tree_store,
+            dagknight_stores,
         })
     }
 }

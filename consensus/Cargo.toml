@@ -81,7 +81,6 @@ harness = false
 html_reports = []
 devnet-prealloc = ["kaspa-consensus-core/devnet-prealloc"]
 test-smt-pruning-diagnostics = ["kaspa-smt-store/test-smt-pruning-diagnostics"]
-baseline-debugging = []
 
 [lints]
 workspace = true

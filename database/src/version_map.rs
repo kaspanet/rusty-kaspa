@@ -4,9 +4,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rocksdb::WriteBatch;
-
-use crate::prelude::{BatchDbWriter, Cache, CachePolicy, DB, DbKey, DbWriter, StoreError, StoreResult};
+use crate::prelude::{Cache, CachePolicy, DB, DbKey, DbWriter, StoreError, StoreResult};
+use crate::registry::DatabaseStorePrefixes;
 
 /// Database namespaces of a version map: the entries and the id markers.
 #[derive(Clone, Copy, Debug)]
@@ -14,8 +13,17 @@ pub struct VersionNamespaces {
     /// Key prefix byte of the entries' namespace: `prefix | key` to the version.
     pub entries: u8,
     /// Key prefix byte of the id-marker namespace: `prefix | id (u64 BE)`, one
-    /// empty-valued marker per reserved id.
+    /// empty-valued marker per id whose batch committed.
     pub counter: u8,
+}
+
+impl VersionNamespaces {
+    /// The conflict-zone pair, shared by the coloring store and the UMC tree:
+    /// one id image must serve both.
+    pub const CONFLICT_ZONES: VersionNamespaces = VersionNamespaces {
+        entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions as u8,
+        counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter as u8,
+    };
 }
 
 /// Value of the counter image before the first reservation reads the database.
@@ -26,15 +34,14 @@ const UNLOADED: u64 = u64::MAX;
 ///
 /// The map owns the id space: a reservation hands out the next id from an
 /// in-memory image over the durable id markers (`counter | id`, one empty-valued
-/// marker per reserved id) and the insert carrying the id puts its marker into
-/// the caller's batch, so a registration commits atomically with the records of
-/// the version it names, and is taken into the cache only once that batch
-/// committed. Markers are additive (no commit order can remove or lower
-/// another batch's marker), so concurrent writers over one database never
-/// regress each other's catch-up. An entry never changes afterwards, so a
-/// cached entry always equals the stored one, and a version read from the
-/// database enters the cache as well. A clone is the same storage as its
-/// original: one entries namespace, one cache and one id image.
+/// marker per id) and the batch that carries the id puts its marker, so an id
+/// becomes durable atomically with the records it names, and is taken into the
+/// cache only once that batch committed. Markers are additive (no commit order
+/// can remove or lower another batch's marker), so concurrent writers over one
+/// database never regress each other's catch-up. An entry never changes
+/// afterwards, so a cached entry always equals the stored one, and a version
+/// read from the database enters the cache as well. A clone is the same storage
+/// as its original: one entries namespace, one cache and one id image.
 ///
 /// Keys that are equal must have equal bytes: the cache identifies a key by
 /// `Hash` and `Eq`, the database by its bytes.
@@ -82,67 +89,48 @@ where
         Ok(Some(version))
     }
 
-    /// Put the registration of `key` at `version` into `writer`. Nothing is
-    /// visible until those writes commit. The entry is written as given: the
-    /// caller rejects a key that is already registered before calling this,
-    /// because an overwritten entry would leave every cache still holding the
-    /// old version.
-    pub fn put(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
+    /// Put the entry of `key` at `version` into `writer`; nothing is visible until those writes commit.
+    fn put(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
         writer.put(DbKey::new(&[self.namespaces.entries], key.as_ref()), version.to_be_bytes()).map_err(StoreError::DbError)
     }
 
     /// Take the registration of `key` at `version` into the cache. Call it only
     /// after the batch that put the entry committed: a cached registration that
     /// was never committed would resolve a version that does not exist.
+    ///
+    /// Test introspection: production never fills the cache ahead of a read.
+    #[cfg(any(test, feature = "test-util"))]
     pub fn write_through(&self, key: &K, version: u64) {
         self.cache.insert(key.clone(), version);
     }
 
     /// Put the registration of `key` at the caller-supplied `version` and its
     /// id marker into `writer`. Nothing is visible until that batch commits,
-    /// and the entry cache is not touched here. The marker rides the same
-    /// batch as the entry, so a crash cannot strand an entry without its
-    /// marker, and markers being additive, no commit order regresses the
-    /// markers a later map instance catches up from.
+    /// and the entry cache is not touched here: a registration enters the cache
+    /// through its first read. The marker rides the same batch as the entry, so
+    /// a crash cannot strand an entry without its marker, and markers being additive,
+    /// no commit order regresses the markers a later map instance catches up from.
     pub fn register_into(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
         self.put(writer, key, version)?;
-        self.put_marker(writer, version)?;
-        Ok(())
+        self.mark_into(writer, version)
     }
 
-    /// Reserve the next id for `key` in a batch of its own, commit it, and
-    /// take the entry into the cache.
-    pub fn register(&self, key: &K) -> StoreResult<u64> {
-        let version = self.reserve()?;
-        let mut batch = WriteBatch::default();
-        self.register_into(&mut BatchDbWriter::new(&mut batch), key, version)?;
-        self.db.write(batch).map_err(StoreError::DbError)?;
-        self.write_through(key, version);
-        Ok(version)
+    /// Put the marker of `version` (an empty value) into `writer`, for an id no
+    /// key is registered under: the batch that carries the marker makes the id durable.
+    pub fn mark_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        writer.put(self.marker_key(version), [0u8; 0]).map_err(StoreError::DbError)
     }
 
-    /// Reserve the next id and put its marker into `writer`, without an entry:
-    /// the caller publishes an unanchored state at the returned id.
-    pub fn allocate_into(&self, writer: &mut impl DbWriter) -> StoreResult<u64> {
-        let id = self.reserve()?;
-        self.put_marker(writer, id)?;
-        Ok(id)
-    }
-
-    /// Reserve the next id and commit its marker in a batch of its own,
-    /// without an entry; returns the id.
-    pub fn allocate(&self) -> StoreResult<u64> {
-        let mut batch = WriteBatch::default();
-        let id = self.allocate_into(&mut BatchDbWriter::new(&mut batch))?;
-        self.db.write(batch).map_err(StoreError::DbError)?;
-        Ok(id)
+    /// Delete the id marker of `version` into `writer`, for an id whose state
+    /// a reclaim removed; an already-absent marker is a no-op.
+    pub fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
+        writer.delete(self.marker_key(version)).map_err(StoreError::DbError)
     }
 
     /// Delete every entry whose key starts with `key_prefix`, and the id marker
     /// of each version it held, from `writer`; returns the removed raw entry
     /// keys (namespace byte stripped) and their versions. Nothing becomes
-    /// visible until the caller's batch commits; the entry cache is not
-    /// touched here.
+    /// visible until the caller's batch commits; the entry cache is not touched.
     pub fn prune_prefix_into(&self, writer: &mut impl DbWriter, key_prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, u64)>> {
         let mut seek = Vec::with_capacity(1 + key_prefix.len());
         seek.push(self.namespaces.entries);
@@ -180,7 +168,7 @@ where
     /// Reserve the next id: install the image from the durable markers on
     /// first use (the largest marked id plus one; an empty namespace counts
     /// from zero) and hand ids out one at a time from the shared in-memory
-    /// image. A reserved id whose insert never commits has neither marker nor
+    /// image. A reserved id whose batch never commits has neither marker nor
     /// entry, so its later re-issue is safe; uniqueness comes from the atomic
     /// increment alone.
     pub fn reserve(&self) -> StoreResult<u64> {
@@ -190,17 +178,6 @@ where
             let _ = self.counter.compare_exchange(UNLOADED, next, Ordering::Acquire, Ordering::Relaxed);
         }
         Ok(self.counter.fetch_add(1, Ordering::Relaxed))
-    }
-
-    /// Put the id marker `counter | version` with an empty value into `writer`.
-    fn put_marker(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
-        writer.put(self.marker_key(version), [0u8; 0]).map_err(StoreError::DbError)
-    }
-
-    /// Delete the id marker of `version` into `writer`, for ids whose states a
-    /// reclaim removed; an already-absent marker is a no-op.
-    pub fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
-        writer.delete(self.marker_key(version)).map_err(StoreError::DbError)
     }
 
     /// Key of the id marker `counter | version (u64 BE)`.
@@ -248,24 +225,55 @@ mod tests {
     /// Test key type: eight bytes, the big-endian image of a `u64`.
     type Key = [u8; 8];
 
-    /// Namespaces of the map under test, mirroring the production pair.
-    fn namespaces() -> VersionNamespaces {
-        VersionNamespaces {
-            entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-            counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-        }
-    }
-
     /// Eight-byte key of `n`.
     fn key(n: u8) -> Key {
         (n as u64).to_be_bytes()
     }
 
-    /// Register `key` at `version` through `map` in a batch of its own.
-    fn commit(db: &DB, map: &VersionMap<Key>, key: &Key, version: u64) {
+    /// Commit `batch`.
+    fn commit(db: &DB, batch: WriteBatch) {
+        db.write(batch).unwrap();
+    }
+
+    /// Commit the entry of `key` at `version`, with no id marker.
+    fn put(db: &DB, map: &VersionMap<Key>, key: &Key, version: u64) {
         let mut batch = WriteBatch::default();
         map.put(&mut BatchDbWriter::new(&mut batch), key, version).unwrap();
-        db.write(batch).unwrap();
+        commit(db, batch);
+    }
+
+    /// Register `key` the way a store inserts on its own: reserve an id, commit
+    /// the entry and its marker as one batch, then fill the cache. Returns the id.
+    fn register(db: &DB, map: &VersionMap<Key>, key: &Key) -> u64 {
+        let version = map.reserve().unwrap();
+        let mut batch = WriteBatch::default();
+        map.register_into(&mut BatchDbWriter::new(&mut batch), key, version).unwrap();
+        commit(db, batch);
+        map.write_through(key, version);
+        version
+    }
+
+    /// Raw id-marker key `counter | id (u64 BE)`.
+    fn marker(id: u64) -> Vec<u8> {
+        let mut raw = vec![u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter)];
+        raw.extend_from_slice(&id.to_be_bytes());
+        raw
+    }
+
+    /// Raw entry key `entries | key`.
+    fn entry(key: &Key) -> Vec<u8> {
+        let mut raw = vec![u8::from(DatabaseStorePrefixes::DagKnightConflictZoneVersions)];
+        raw.extend_from_slice(key);
+        raw
+    }
+
+    /// The production pair names the registry's two conflict-zone namespaces.
+    #[test]
+    fn conflict_zone_namespaces_are_the_registry_pair() {
+        let namespaces = VersionNamespaces::CONFLICT_ZONES;
+        assert_eq!(namespaces.entries, u8::from(DatabaseStorePrefixes::DagKnightConflictZoneVersions));
+        assert_eq!(namespaces.counter, u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter));
+        assert_ne!(namespaces.entries, namespaces.counter);
     }
 
     /// An entry is `prefix | key` to the version as eight big-endian bytes; a
@@ -274,27 +282,23 @@ mod tests {
     #[test]
     fn put_layout_and_restart() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         let version = 0x0102_0304_0506_0708;
-        commit(&db, &map, &key(1), version);
+        put(&db, &map, &key(1), version);
 
-        let mut raw = vec![namespaces.entries];
-        raw.extend_from_slice(&key(1));
-        assert_eq!(db.get(raw).unwrap().unwrap(), version.to_be_bytes());
+        assert_eq!(db.get(entry(&key(1))).unwrap().unwrap(), version.to_be_bytes());
         assert_eq!(map.get(&key(1)).unwrap(), Some(version));
         assert_eq!(map.get(&key(2)).unwrap(), None);
-        assert_eq!(VersionMap::<Key>::new(db, namespaces, 0).get(&key(1)).unwrap(), Some(version));
+        assert_eq!(VersionMap::<Key>::new(db, VersionNamespaces::CONFLICT_ZONES, 0).get(&key(1)).unwrap(), Some(version));
     }
 
     /// A stored value that is not eight bytes is a data inconsistency, never a missing key.
     #[test]
     fn malformed_value_reads_error() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
-        commit(&db, &map, &key(1), 1);
-        db.put(DbKey::new(&[namespaces.entries], key(1)), [0u8; 7].as_slice()).unwrap();
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        put(&db, &map, &key(1), 1);
+        db.put(DbKey::new(&[VersionNamespaces::CONFLICT_ZONES.entries], key(1)), [0u8; 7].as_slice()).unwrap();
 
         let error = map.get(&key(1)).unwrap_err();
         assert!(matches!(error, StoreError::DataInconsistency(ref message) if message.contains("8 big-endian bytes")));
@@ -306,11 +310,10 @@ mod tests {
     #[test]
     fn cache_then_db_fallback_with_refill() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 2);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 2);
         let keys = [key(1), key(2), key(3)];
         for k in &keys {
-            commit(&db, &map, k, 7);
+            put(&db, &map, k, 7);
             map.write_through(k, 7);
         }
         assert_eq!(keys.iter().filter(|k| map.is_cached(k)).count(), 2, "the cache never exceeds its capacity");
@@ -325,52 +328,42 @@ mod tests {
         assert!(map.is_cached(&keys[0]), "a read after the cache is emptied refills it");
     }
 
-    /// Raw id-marker key `counter | id (u64 BE)` of a reservation.
-    fn marker(namespaces: VersionNamespaces, id: u64) -> Vec<u8> {
-        let mut raw = vec![namespaces.counter];
-        raw.extend_from_slice(&id.to_be_bytes());
-        raw
-    }
-
-    /// `register` writes the entry and its id marker as one committed batch:
-    /// raw `entries | key` bytes hold the id, the marker key of the id exists
-    /// with an empty value, and the entry enters the cache only after the
-    /// commit.
+    /// A registration commits the entry and its id marker as one batch, and
+    /// the cache is filled only by the write-through after the commit.
     #[test]
-    fn register_puts_entry_and_marker() {
+    fn register_into_commits_entry_and_marker() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         assert!(!map.is_cached(&key(1)), "nothing is cached before any registration");
 
-        assert_eq!(map.register(&key(1)).unwrap(), 0);
-        let mut raw = vec![namespaces.entries];
-        raw.extend_from_slice(&key(1));
-        assert_eq!(db.get(raw).unwrap().unwrap(), 0u64.to_be_bytes());
-        assert!(db.get(marker(namespaces, 0)).unwrap().is_some_and(|value| value.is_empty()), "the id marker exists");
-        assert!(map.is_cached(&key(1)), "the standalone register fills the cache after the commit");
+        assert_eq!(register(&db, &map, &key(1)), 0);
+        assert_eq!(db.get(entry(&key(1))).unwrap().unwrap(), 0u64.to_be_bytes());
+        assert!(db.get(marker(0)).unwrap().is_some_and(|value| value.is_empty()), "the id marker exists");
+        assert!(map.is_cached(&key(1)), "the write-through after the commit fills the cache");
         assert_eq!(map.get(&key(1)).unwrap(), Some(0));
 
-        assert_eq!(map.register(&key(2)).unwrap(), 1);
-        assert!(db.get(marker(namespaces, 1)).unwrap().is_some(), "the second id is marked too");
+        assert_eq!(register(&db, &map, &key(2)), 1);
+        assert!(db.get(marker(1)).unwrap().is_some(), "the second id is marked too");
+        assert_eq!(db.get([VersionNamespaces::CONFLICT_ZONES.counter]).unwrap(), None, "no singleton counter key exists");
     }
 
-    /// `register_into` rides the caller's batch for a given version: the entry
-    /// and its marker become durable with that batch's commit and nothing is
+    /// `register_into` rides the caller's batch for a given id: the entry and
+    /// its marker become durable with that batch's commit, and nothing is
     /// cached by the map.
     #[test]
-    fn register_into_commits_with_callers_batch() {
+    fn register_into_rides_the_callers_batch() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         let mut batch = WriteBatch::default();
         map.register_into(&mut BatchDbWriter::new(&mut batch), &key(1), 0).unwrap();
         assert_eq!(map.get(&key(1)).unwrap(), None, "nothing is visible before the batch commits");
-        assert_eq!(db.get(marker(namespaces, 0)).unwrap(), None);
+        assert_eq!(db.get(marker(0)).unwrap(), None);
+        assert!(!map.is_cached(&key(1)), "the map caches nothing on its own");
 
-        db.write(batch).unwrap();
+        commit(&db, batch);
         assert_eq!(map.get(&key(1)).unwrap(), Some(0), "a read serves the committed entry");
-        assert!(db.get(marker(namespaces, 0)).unwrap().is_some(), "the marker committed with the batch");
+        assert!(map.is_cached(&key(1)), "the answering read refills the cache");
+        assert!(db.get(marker(0)).unwrap().is_some(), "the marker committed with the batch");
     }
 
     /// Clones are one storage: interleaved registrations through an original
@@ -379,24 +372,22 @@ mod tests {
     #[test]
     fn clones_share_the_counter() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         let left = map.clone();
         let right = map.clone();
         // Macro arguments evaluate left to right, so the calls interleave as written.
         let ids = vec![
-            map.register(&key(1)).unwrap(),
-            left.register(&key(2)).unwrap(),
-            right.register(&key(3)).unwrap(),
-            left.register(&key(4)).unwrap(),
-            map.register(&key(5)).unwrap(),
-            right.register(&key(6)).unwrap(),
+            register(&db, &map, &key(1)),
+            register(&db, &left, &key(2)),
+            register(&db, &right, &key(3)),
+            register(&db, &left, &key(4)),
+            register(&db, &map, &key(5)),
+            register(&db, &right, &key(6)),
         ];
         assert_eq!(ids, vec![0, 1, 2, 3, 4, 5], "ids are strictly increasing with no duplicates");
         for &id in &ids {
-            assert!(db.get(marker(namespaces, id)).unwrap().is_some(), "marker of id {id}");
+            assert!(db.get(marker(id)).unwrap().is_some(), "marker of id {id}");
         }
-        assert_eq!(db.get([namespaces.counter]).unwrap(), None, "no singleton counter key exists");
         for (n, &id) in ids.iter().enumerate() {
             assert_eq!(map.get(&key(n as u8 + 1)).unwrap(), Some(id));
         }
@@ -408,36 +399,38 @@ mod tests {
     #[test]
     fn restart_continues_from_persisted_counter() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
         {
-            let map = VersionMap::new(db.clone(), namespaces, 4);
-            assert_eq!(map.register(&key(1)).unwrap(), 0, "an empty marker namespace counts from zero");
-            assert_eq!(map.register(&key(2)).unwrap(), 1);
+            let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+            assert_eq!(register(&db, &map, &key(1)), 0, "an empty marker namespace counts from zero");
+            assert_eq!(register(&db, &map, &key(2)), 1);
         }
-        let reopened = VersionMap::new(db, namespaces, 4);
-        assert_eq!(reopened.register(&key(3)).unwrap(), 2, "a fresh map resumes from the largest marked id");
+        let reopened = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        assert_eq!(register(&db, &reopened, &key(3)), 2, "a fresh map resumes from the largest marked id");
     }
 
-    /// `allocate_into` reserves an id and marks it without writing an entry;
-    /// the next registration hands out the following id.
+    /// A marker put rides its batch, marks an id no entry names, and moves the
+    /// durable image past it; a marker delete rides its batch the same way.
     #[test]
-    fn allocate_into_reserves_without_an_entry() {
+    fn mark_into_commits_with_its_batch() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         let mut batch = WriteBatch::default();
-        assert_eq!(map.allocate_into(&mut BatchDbWriter::new(&mut batch)).unwrap(), 0);
-        db.write(batch).unwrap();
-        assert!(db.get(marker(namespaces, 0)).unwrap().is_some(), "the allocated id is marked");
-        assert_eq!(map.get(&key(1)).unwrap(), None, "no entry was written");
-        assert_eq!(map.register(&key(1)).unwrap(), 1, "the next registration continues past the allocation");
-    }
+        assert_eq!(map.reserve().unwrap(), 0);
+        map.mark_into(&mut BatchDbWriter::new(&mut batch), 0).unwrap();
+        assert_eq!(db.get(marker(0)).unwrap(), None, "nothing is durable before the batch commits");
 
-    /// Raw entry key `entries | key` of a registration.
-    fn entry(namespaces: VersionNamespaces, key: &Key) -> Vec<u8> {
-        let mut raw = vec![namespaces.entries];
-        raw.extend_from_slice(key);
-        raw
+        commit(&db, batch);
+        assert!(db.get(marker(0)).unwrap().is_some_and(|value| value.is_empty()), "the marker committed with the batch");
+        assert_eq!(map.get(&key(1)).unwrap(), None, "no entry was written");
+        assert_eq!(register(&db, &map, &key(1)), 1, "the next registration continues past the marked id");
+
+        // A map opened later resumes past the marked id, until a batch deletes the marker.
+        let mut batch = WriteBatch::default();
+        map.delete_marker_into(&mut BatchDbWriter::new(&mut batch), 0).unwrap();
+        assert!(db.get(marker(0)).unwrap().is_some(), "nothing is deleted before the batch commits");
+        commit(&db, batch);
+        assert_eq!(db.get(marker(0)).unwrap(), None, "the marker is gone");
+        map.delete_marker_into(&mut BatchDbWriter::new(&mut WriteBatch::default()), 9).unwrap();
     }
 
     /// Eight-byte key `hi << 56 | lo`: keys of different `hi` differ in their
@@ -452,12 +445,11 @@ mod tests {
     #[test]
     fn prune_prefix_into_deletes_entries_and_markers() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
-        assert_eq!(map.register(&prefixed(0x01, 0x01)).unwrap(), 0);
-        assert_eq!(map.register(&prefixed(0x01, 0x02)).unwrap(), 1);
-        assert_eq!(map.register(&prefixed(0x02, 0x01)).unwrap(), 2);
-        assert_eq!(map.register(&prefixed(0x02, 0x02)).unwrap(), 3);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        assert_eq!(register(&db, &map, &prefixed(0x01, 0x01)), 0);
+        assert_eq!(register(&db, &map, &prefixed(0x01, 0x02)), 1);
+        assert_eq!(register(&db, &map, &prefixed(0x02, 0x01)), 2);
+        assert_eq!(register(&db, &map, &prefixed(0x02, 0x02)), 3);
 
         let mut batch = WriteBatch::default();
         let pruned = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
@@ -469,16 +461,16 @@ mod tests {
             "the prune returns exactly the matching registrations"
         );
         for pruned_key in [&prefixed(0x01, 0x01), &prefixed(0x01, 0x02)] {
-            assert_eq!(db.get(entry(namespaces, pruned_key)).unwrap(), None, "a pruned entry is gone");
+            assert_eq!(db.get(entry(pruned_key)).unwrap(), None, "a pruned entry is gone");
         }
         for id in [0u64, 1] {
-            assert_eq!(db.get(marker(namespaces, id)).unwrap(), None, "a pruned id marker is gone");
+            assert_eq!(db.get(marker(id)).unwrap(), None, "a pruned id marker is gone");
         }
         for survivor in [&prefixed(0x02, 0x01), &prefixed(0x02, 0x02)] {
-            assert!(db.get(entry(namespaces, survivor)).unwrap().is_some(), "an entry outside the prefix survives");
+            assert!(db.get(entry(survivor)).unwrap().is_some(), "an entry outside the prefix survives");
         }
         for id in [2u64, 3] {
-            assert!(db.get(marker(namespaces, id)).unwrap().is_some(), "a marker outside the prefix survives");
+            assert!(db.get(marker(id)).unwrap().is_some(), "a marker outside the prefix survives");
         }
     }
 
@@ -487,10 +479,9 @@ mod tests {
     #[test]
     fn prune_prefix_into_empty_prefix_returns_nothing() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
-        assert_eq!(map.register(&prefixed(0x01, 0x01)).unwrap(), 0);
-        assert_eq!(map.register(&prefixed(0x02, 0x01)).unwrap(), 1);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        assert_eq!(register(&db, &map, &prefixed(0x01, 0x01)), 0);
+        assert_eq!(register(&db, &map, &prefixed(0x02, 0x01)), 1);
 
         let mut batch = WriteBatch::default();
         let pruned = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x07]).unwrap();
@@ -498,10 +489,10 @@ mod tests {
 
         assert!(pruned.is_empty(), "a prefix no key starts with removes nothing");
         for survivor in [&prefixed(0x01, 0x01), &prefixed(0x02, 0x01)] {
-            assert!(db.get(entry(namespaces, survivor)).unwrap().is_some(), "every entry survives");
+            assert!(db.get(entry(survivor)).unwrap().is_some(), "every entry survives");
         }
         for id in [0u64, 1] {
-            assert!(db.get(marker(namespaces, id)).unwrap().is_some(), "every marker survives");
+            assert!(db.get(marker(id)).unwrap().is_some(), "every marker survives");
         }
     }
 
@@ -511,21 +502,20 @@ mod tests {
     #[test]
     fn prune_prefix_into_survives_restart() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
         {
-            let map = VersionMap::new(db.clone(), namespaces, 4);
-            assert_eq!(map.register(&prefixed(0x01, 0x01)).unwrap(), 0);
-            assert_eq!(map.register(&prefixed(0x02, 0x01)).unwrap(), 1);
-            assert_eq!(map.register(&prefixed(0x02, 0x02)).unwrap(), 2);
+            let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+            assert_eq!(register(&db, &map, &prefixed(0x01, 0x01)), 0);
+            assert_eq!(register(&db, &map, &prefixed(0x02, 0x01)), 1);
+            assert_eq!(register(&db, &map, &prefixed(0x02, 0x02)), 2);
             let mut batch = WriteBatch::default();
             map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
             db.write(batch).unwrap();
         }
 
-        let reopened = VersionMap::new(db, namespaces, 4);
+        let reopened = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         assert_eq!(reopened.get(&prefixed(0x01, 0x01)).unwrap(), None, "a pruned key resolves to nothing");
         assert_eq!(reopened.get(&prefixed(0x02, 0x01)).unwrap(), Some(1), "a survivor still resolves");
-        assert_eq!(reopened.register(&prefixed(0x03, 0x01)).unwrap(), 3, "the next id is one past the largest surviving marker");
+        assert_eq!(register(&db, &reopened, &prefixed(0x03, 0x01)), 3, "the next id is one past the largest surviving marker");
     }
 
     /// A cleared cache holds nothing and a later read is still answered from
@@ -533,11 +523,10 @@ mod tests {
     #[test]
     fn clear_entry_cache_drops_cached_entries() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let namespaces = namespaces();
-        let map = VersionMap::new(db.clone(), namespaces, 4);
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         let keys = [key(0x11), key(0x21)];
         for k in &keys {
-            map.register(k).unwrap();
+            register(&db, &map, k);
             assert!(map.is_cached(k), "a registration fills the cache");
         }
 

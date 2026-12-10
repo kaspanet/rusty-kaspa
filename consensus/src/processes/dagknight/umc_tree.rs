@@ -1,29 +1,30 @@
 //! Versioned UMC segment tree storage: an ordinary binary min-tree with lazy
-//! range additions, published as immutable k-partitioned records across three
-//! storage levels.
+//! range additions, published as immutable k-partitioned records across storage
+//! levels.
 //!
 //! Nodes are identified by level `h` and position `j`; a node covers the leaf
 //! range `[j << h, (j+1) << h)`. Records are immutable once published and live
 //! in byte-keyed stores: keys are fixed-width big-endian zerocopy structs
-//! partitioned by k, so bytewise order equals numeric order and a forward scan
-//! at one coordinate yields its records newest first (versions are stored
-//! reversed, `u64::MAX - version`).
+//! partitioned by k, so bytewise order equals numeric order, and version-major,
+//! so the records of one version are one key range.
 //!
 //! The levels:
 //!
-//! * memory ([`MemoryUmcTreeStore`]): exact and unbounded, for tests and ephemeral use;
+//! * memory: an exact, unbounded store for tests, keyed as the database level;
 //! * database ([`DbUmcTreeStore`]): rocksdb via the kaspa-database Stores API, fixed-layout zerocopy wire values;
 //! * facade ([`UmcTreeStores`]): bounded caches with transparent DB fallback,
-//!   the production singleton across all k. Its module doc carries the
-//!   normative newest-suffix invariant that makes cache hits authoritative.
+//!   the production singleton across all k, which also keeps the speculative
+//!   vote states ([`SpeculativeEntry`]).
 //!
 //! The levels are generic over the leaf value `T` and the score arithmetic
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
 
 mod api;
 mod builder;
+mod cache;
 mod db;
 mod keys;
+#[cfg(test)]
 mod mem;
 mod records;
 mod speculative;
@@ -31,19 +32,20 @@ mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
 pub use builder::{AncestryProbe, Arrival, DeltaOutcome, OpenTree, TreeBuilder};
-pub(crate) use db::ANCHOR_CACHE_ENTRIES;
 pub use db::DbUmcTreeStore;
-pub use keys::{NodeKey, RevVersion, VersionKey};
+pub use keys::{NodeKey, VersionKey};
+#[cfg(test)]
 pub use mem::MemoryUmcTreeStore;
-pub use records::{
-    LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata, VersionedNode,
-    collect_scores,
-};
+#[cfg(test)]
+pub use records::collect_scores;
+pub use records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
 pub use speculative::{SpeculativeEntry, SpeculativeKey};
 pub use stores::{Capacities, UmcTreeStores};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the
-/// key built from them, and a one-leaf state published under a registered key.
+/// key built from them, a one-leaf state published under a registered key, and
+/// database rigs for code that publishes states, with or without a coloring
+/// store beside the tree.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::Arc;
@@ -51,7 +53,6 @@ pub(crate) mod test_support {
     use kaspa_consensus_core::KType;
     use kaspa_database::create_temp_db;
     use kaspa_database::prelude::{CachePolicy, ConnBuilder, StoreResult, VersionMap, VersionNamespaces};
-    use kaspa_database::registry::DatabaseStorePrefixes;
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
 
@@ -76,47 +77,31 @@ pub(crate) mod test_support {
 
     /// Publish, from scratch in partition `k`, the one-leaf state a builder
     /// writes for a tree's first leaf (of value `0`) under `anchor`: register
-    /// the key, resolve its id, and publish at it; returns that id.
+    /// the key and publish at its id; returns that id.
     pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
-        store.register_version(anchor.clone())?;
-        let publishes_at = store.resolve_publish_id(k, &anchor)?;
+        let publishes_at = store.register_version(anchor)?;
         let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
         builder.append_leaf(0);
         builder.publish()
     }
 
-    /// A per-rig UMC tree facade over its own temporary database and standalone
-    /// version map (16 cached anchor entries, 4096 node and 1024 metadata
-    /// cache entries). Committed fills in the rig build states into it; the
-    /// caller drops the returned lifetime last.
+    /// A UMC tree facade over its own temporary database and version map, with
+    /// the production cache capacities. The caller drops the returned lifetime
+    /// after everything built on the facade.
     pub(crate) fn test_facade() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>) {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let versions = VersionMap::new(
-            db.clone(),
-            VersionNamespaces {
-                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-            },
-            16,
-        );
-        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })))
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)))
     }
 
-    /// The facade of [`test_facade`] plus a committed coloring store over the
-    /// same database and version map: the production id-image sharing, for
-    /// rigs that both insert colorings and vote. Two separate images over one
-    /// tree hand out colliding ids.
+    /// A UMC tree facade and a committed coloring store over one temporary
+    /// database and one version map: the production sharing of one id image,
+    /// for rigs that both insert colorings and publish states. The caller drops
+    /// the returned lifetime after everything built on the stores.
     pub(crate) fn test_facade_with_coloring() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>, Arc<DbConflictZoneColoringStore>) {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let versions = VersionMap::new(
-            db.clone(),
-            VersionNamespaces {
-                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-            },
-            16,
-        );
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
         let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })), coloring)
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)), coloring)
     }
 }

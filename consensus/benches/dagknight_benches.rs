@@ -29,7 +29,6 @@ use kaspa_consensus::{
 };
 use kaspa_database::create_temp_db;
 use kaspa_database::prelude::{ConnBuilder, VersionMap, VersionNamespaces};
-use kaspa_database::registry::DatabaseStorePrefixes;
 
 /// Block data used for tie-breaking benchmarks.
 #[derive(Clone)]
@@ -104,15 +103,8 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
     // facade; the benchmark reads none of them.
     let (_tree_store_lifetime, tree_store) = {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let versions = VersionMap::new(
-            db.clone(),
-            VersionNamespaces {
-                entries: DatabaseStorePrefixes::DagKnightConflictZoneVersions.into(),
-                counter: DatabaseStorePrefixes::DagKnightConflictZoneCounter.into(),
-            },
-            16,
-        );
-        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities { nodes: 4096, metadata: 1024 })))
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)))
     };
 
     let dk_executor = DagknightExecutor {
