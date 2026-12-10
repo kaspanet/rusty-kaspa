@@ -1,20 +1,29 @@
 #![allow(clippy::arithmetic_side_effects, clippy::needless_range_loop)]
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
+use blake2::{Blake2s256, Digest};
 use kaspa_consensus_core::{
+    Hash,
     config::params::MAINNET_PARAMS,
     hashing::sighash::SigHashReusedValuesUnsync,
-    mass::{ComputeBudget, MassCalculator, SCRIPT_UNITS_PER_COMPUTE_BUDGET_UNIT, ScriptUnits},
+    mass::{ComputeBudget, MassCalculator, ScriptUnits, transaction_estimated_serialized_size},
     subnets::SUBNETWORK_ID_NATIVE,
     tx::{
-        ComputeCommit, MutableTransaction, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput,
-        UtxoEntry,
+        ComputeCommit, CovenantBinding, GenesisCovenantGroup, MutableTransaction, ScriptPublicKey, Transaction, TransactionId,
+        TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
     },
 };
-use kaspa_txscript::{EngineCtx, TxScriptEngine, caches::Cache, opcodes::codes::*, pay_to_script_hash_script};
+use kaspa_txscript::{
+    EngineCtx, TxScriptEngine, caches::Cache, covenants::CovenantsContext, opcodes::codes::*, pay_to_script_hash_script,
+};
 use kaspa_txscript_errors::TxScriptError;
 use serde_json::Value;
+
+const WIDTH: usize = 5;
+pub const VALUE: u64 = 1_000_000_000;
+pub const FEE: u64 = 50_000_000;
+const GROUP_FIELDS: [&str; 5] = ["d", "e", "f", "a", "b"];
 
 const P: u32 = (1 << 31) - 1;
 type Q = [u32; 4];
@@ -120,7 +129,7 @@ fn hv(v: &Value) -> Vec<u8> {
     us(v).iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
-struct Proof {
+pub struct Proof {
     j: Value,
 }
 impl Proof {
@@ -267,11 +276,13 @@ impl G {
     }
     fn pick(&mut self, n: &str) {
         let (d, w) = (self.depth(n), self.st[self.st.len() - 1 - self.depth(n)].width);
-        if d == 0 {
-            self.op(OpDup, 0, Some(w));
-        } else {
-            self.num(d as i64);
-            self.op(OpPick, 1, Some(w));
+        match d {
+            0 => self.op(OpDup, 0, Some(w)),
+            1 => self.op(OpOver, 0, Some(w)),
+            _ => {
+                self.num(d as i64);
+                self.op(OpPick, 1, Some(w));
+            }
         }
     }
     fn take(&mut self, n: &str) {
@@ -311,7 +322,7 @@ impl G {
     }
     fn inv(&mut self) {
         let w = self.top().width;
-        self.op(OpQm31Inv, 1, Some(w));
+        self.op(OpFieldInv, 1, Some(w));
     }
     fn cat(&mut self) {
         let n = self.st.len();
@@ -331,14 +342,6 @@ impl G {
         self.num((at + len) as i64);
         self.op(OpTxPayloadSubstr, 2, Some(len));
     }
-    fn read_at(&mut self, base: &str, off: usize, len: usize) {
-        self.pick(base);
-        if off > 0 {
-            self.num(off as i64);
-            self.op(OpAdd, 2, Some(0));
-        }
-        self.read_dyn(len);
-    }
     fn read_dyn(&mut self, len: usize) {
         self.op(OpDup, 0, Some(0));
         self.num(len as i64);
@@ -348,7 +351,7 @@ impl G {
     fn widen(&mut self) {
         if self.top().width != 16 {
             self.data(&eq_(ZERO));
-            self.f(OpQm31Add);
+            self.f(OpFieldAdd);
         }
     }
     fn fail_branch(&mut self, label: String) {
@@ -384,18 +387,6 @@ impl G {
             self.data(bytes);
             self.check(&format!("expect {n}"));
         }
-    }
-    fn repeat(&mut self, count: usize, body: impl FnOnce(&mut G)) {
-        self.num(count as i64);
-        self.op(OpRepeat, 1, None);
-        let before = self.st.clone();
-        body(self);
-        assert_eq!(self.st, before, "loop body must be stack-neutral");
-        self.s.push(OpEndRepeat);
-    }
-    fn index(&mut self) {
-        self.s.push(OpRepeatIndex);
-        self.push(0);
     }
     fn iff(&mut self, body: impl FnOnce(&mut G)) {
         self.op(OpIf, 1, None);
@@ -439,16 +430,33 @@ struct QueryLayout {
     fri_path: Vec<usize>,
 }
 
-struct Built {
-    redeem: Vec<u8>,
-    sig_prefix: Vec<u8>,
-    payload: Vec<u8>,
-    checks: Vec<String>,
-    sections: Vec<(&'static str, usize)>,
-    at: HashMap<&'static str, usize>,
+pub struct Built {
+    pub redeem: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub checks: Vec<String>,
 }
 
-fn build(pf: &Proof, debug: bool) -> Built {
+pub struct Parts {
+    digest: Vec<u8>,
+    pub setup: Built,
+    pub queries: Vec<Built>,
+    batches: Vec<Range<usize>>,
+    pub join: Vec<u8>,
+    pub accepted: Vec<u8>,
+    sections: Vec<(&'static str, usize)>,
+    at: HashMap<&'static str, (usize, usize)>,
+}
+
+impl Parts {
+    pub fn part(&self, k: usize) -> &Built {
+        if k == 0 { &self.setup } else { &self.queries[k - 1] }
+    }
+    pub fn n_parts(&self) -> usize {
+        1 + self.queries.len()
+    }
+}
+
+pub fn build(pf: &Proof, debug: bool) -> Parts {
     let n_queries = pf.c("n_queries") as usize;
     let log_n = pf.c("log_eval_size");
     let log_blowup = pf.c("log_blowup");
@@ -687,7 +695,54 @@ fn build(pf: &Proof, debug: bool) -> Built {
     assert_eq!(config12.len(), 12);
     let root_bytes = hv(&pf.j["statement"]["preprocessed_root"]);
 
-    let mut g = G::new(debug, &[("root", 32), ("output", 32)]);
+    assert!(interaction_root == trace_root + 32 && composition_root == trace_root + 64, "commitment roots must be adjacent");
+    assert!(fri_roots.iter().enumerate().all(|(l, &o)| o == fri_roots[0] + 32 * l), "FRI roots must be adjacent");
+    let n_layers = fri_roots.len();
+    let mut alphas: Vec<(String, Q)> = vec![];
+    for (l, &step) in steps.iter().enumerate() {
+        let mut a = fri_alphas[l];
+        for f in 0..step {
+            alphas.push((format!("fa{l}_{f}"), a));
+            a = qmul(a, a);
+        }
+    }
+    let mut ctx = root_bytes.clone();
+    ctx.extend_from_slice(&pl.b[trace_root..trace_root + 96]);
+    ctx.extend_from_slice(&pl.b[fri_roots[0]..fri_roots[0] + 32 * n_layers]);
+    let c_last = ctx.len();
+    ctx.extend(eq_(last_layer));
+    let c_oqc = ctx.len();
+    ctx.extend(eq_(oqc));
+    let c_alpha = ctx.len();
+    for (_, a) in &alphas {
+        ctx.extend(eq_(*a));
+    }
+    let c_groups = ctx.len();
+    for grp in &groups {
+        for v in [grp.d, grp.e, grp.f, grp.a, grp.b] {
+            ctx.extend(eq_(v));
+        }
+    }
+    let c_pos = ctx.len();
+    for &q in &queries {
+        ctx.extend((q as u32).to_le_bytes());
+    }
+    let (c_trace, c_fri) = (32, 128);
+    let digest = Blake2s256::digest(&ctx).to_vec();
+
+    let batches: Vec<Range<usize>> = (0..n_queries).step_by(WIDTH).map(|s| s..(s + WIDTH).min(n_queries)).collect();
+    let accepted = accepted_redeem(&root_bytes, &output);
+    let join = join_redeem(&spk_bytes(&pay_to_script_hash_script(&accepted)), 1 + batches.len());
+    let successor_spk = spk_bytes(&pay_to_script_hash_script(&join));
+
+    let mut g = G::new(debug, &[]);
+    define_m31_tower(&mut g);
+    g.data(&root_bytes);
+    g.name("root");
+    g.data(&output);
+    g.name("output");
+    g.data(&digest);
+    g.name("T");
     let mut n_draws = 0u32;
 
     g.data(&[0; 32]);
@@ -787,11 +842,11 @@ fn build(pf: &Proof, debug: bool) -> Built {
 
     g.pick("alpha");
     g.pick("alpha");
-    g.f(OpQm31Mul);
+    g.f(OpFieldMul);
     g.name("a2");
     g.pick("a2");
     g.pick("alpha");
-    g.f(OpQm31Mul);
+    g.f(OpFieldMul);
     g.name("a3");
     g.data(&eq_(ZERO));
     g.name("sum");
@@ -799,8 +854,8 @@ fn build(pf: &Proof, debug: bool) -> Built {
         g.data(&e4(GATE_RELATION_ID));
         g.pick("alpha");
         g.data(&e4(if i < 8 { OUTPUT_START + i as u32 } else { U_VAR_IDX }));
-        g.f(OpQm31Mul);
-        g.f(OpQm31Add);
+        g.f(OpFieldMul);
+        g.f(OpFieldAdd);
         if i < 8 {
             for (half, power) in [(0, "a2"), (2, "a3")] {
                 g.pick("output");
@@ -808,26 +863,26 @@ fn build(pf: &Proof, debug: bool) -> Built {
                 g.data(&[0, 0]);
                 g.cat();
                 g.pick(power);
-                g.f(OpQm31Mul);
-                g.f(OpQm31Add);
+                g.f(OpFieldMul);
+                g.f(OpFieldAdd);
             }
         } else {
             g.pick("a3");
             g.pick("alpha");
-            g.f(OpQm31Mul);
-            g.f(OpQm31Add);
+            g.f(OpFieldMul);
+            g.f(OpFieldAdd);
         }
         g.pick("z");
-        g.f(OpQm31Sub);
+        g.f(OpFieldSub);
         g.inv();
         g.take("sum");
-        g.f(OpQm31Add);
+        g.f(OpFieldAdd);
         g.name("sum");
     }
     for c in 0..claimed.len() {
         g.take("sum");
         g.read(claimed_off + 16 * c, 16);
-        g.f(OpQm31Add);
+        g.f(OpFieldAdd);
         g.name("sum");
     }
     g.take("sum");
@@ -850,24 +905,24 @@ fn build(pf: &Proof, debug: bool) -> Built {
     g.name("t");
     g.pick("t");
     g.pick("t");
-    g.f(OpQm31Mul);
+    g.f(OpFieldMul);
     g.name("t2");
     g.pick("t2");
     g.data(&eq_(ONE));
-    g.f(OpQm31Add);
+    g.f(OpFieldAdd);
     g.inv();
     g.name("den_inv");
     g.data(&eq_(ONE));
     g.take("t2");
-    g.f(OpQm31Sub);
+    g.f(OpFieldSub);
     g.pick("den_inv");
-    g.f(OpQm31Mul);
+    g.f(OpFieldMul);
     g.name("px");
     g.pick("t");
     g.take("t");
-    g.f(OpQm31Add);
+    g.f(OpFieldAdd);
     g.take("den_inv");
-    g.f(OpQm31Mul);
+    g.f(OpFieldMul);
     g.name("py");
     g.expect("px", &eq_(oods_x));
     g.expect("py", &eq_(oods_y));
@@ -890,7 +945,7 @@ fn build(pf: &Proof, debug: bool) -> Built {
         for f in 1..steps[l] {
             g.pick(&format!("fa{l}_{}", f - 1));
             g.op(OpDup, 0, Some(16));
-            g.f(OpQm31Mul);
+            g.f(OpFieldMul);
             g.name(&format!("fa{l}_{f}"));
         }
     }
@@ -905,6 +960,21 @@ fn build(pf: &Proof, debug: bool) -> Built {
     }
     g.name("QW");
     g.drop_slot("D");
+    for k in 0..n_queries {
+        g.pick("QW");
+        g.substr(4 * k, 4 * k + 4);
+        g.data(&[0]);
+        g.cat();
+        g.num(1i64 << log_n);
+        g.op(OpMod, 2, Some(0));
+        g.num(4);
+        g.op(OpNum2Bin, 2, Some(4));
+        if k > 0 {
+            g.cat();
+        }
+    }
+    g.name("pos");
+    g.drop_slot("QW");
 
     g.section("FRI commitments, query draws");
     for (gi, grp) in groups.iter().enumerate() {
@@ -918,19 +988,19 @@ fn build(pf: &Proof, debug: bool) -> Built {
             Some([cx, cy]) => {
                 g.pick("px");
                 g.data(&e4(cx));
-                g.f(OpQm31Mul);
+                g.f(OpFieldMul);
                 g.pick("py");
                 g.data(&e4(cy));
-                g.f(OpQm31Mul);
-                g.f(OpQm31Sub);
+                g.f(OpFieldMul);
+                g.f(OpFieldSub);
                 g.name(&format!("gx{gi}"));
                 g.pick("px");
                 g.data(&e4(cy));
-                g.f(OpQm31Mul);
+                g.f(OpFieldMul);
                 g.pick("py");
                 g.data(&e4(cx));
-                g.f(OpQm31Mul);
-                g.f(OpQm31Add);
+                g.f(OpFieldMul);
+                g.f(OpFieldAdd);
                 g.name(&format!("gy{gi}"));
             }
         }
@@ -943,11 +1013,11 @@ fn build(pf: &Proof, debug: bool) -> Built {
         }
         g.pick(&format!("d{gi}"));
         g.pick(&format!("gx{gi}"));
-        g.f(OpQm31Mul);
+        g.f(OpFieldMul);
         g.pick(&format!("e{gi}"));
         g.pick(&format!("gy{gi}"));
-        g.f(OpQm31Mul);
-        g.f(OpQm31Sub);
+        g.f(OpFieldMul);
+        g.f(OpFieldSub);
         g.name(&format!("f{gi}"));
         g.data(&eq_(ZERO));
         g.name(&format!("a{gi}"));
@@ -960,7 +1030,7 @@ fn build(pf: &Proof, debug: bool) -> Built {
         if i > 0 {
             g.take("p");
             g.pick("oqc");
-            g.f(OpQm31Mul);
+            g.f(OpFieldMul);
             g.name("p");
         }
         g.read(oods_block + (r.oods_offset - oods_block), 16);
@@ -971,32 +1041,32 @@ fn build(pf: &Proof, debug: bool) -> Built {
         g.substr(8, 16);
         g.cat();
         g.pick("p");
-        g.f(OpQm31Mul);
-        g.f(OpQm31Add);
+        g.f(OpFieldMul);
+        g.f(OpFieldAdd);
         g.name(&format!("a{}", r.group));
         g.take(&format!("mv{}", r.group));
         g.take("v");
         g.pick("p");
-        g.f(OpQm31Mul);
-        g.f(OpQm31Add);
+        g.f(OpFieldMul);
+        g.f(OpFieldAdd);
         g.name(&format!("mv{}", r.group));
     }
     g.drop_slot("p");
     for gi in 0..groups.len() {
         g.pick(&format!("d{gi}"));
         g.take(&format!("mv{gi}"));
-        g.f(OpQm31Mul);
+        g.f(OpFieldMul);
         g.pick(&format!("a{gi}"));
         g.take(&format!("gy{gi}"));
-        g.f(OpQm31Mul);
-        g.f(OpQm31Sub);
+        g.f(OpFieldMul);
+        g.f(OpFieldSub);
         g.name(&format!("b{gi}"));
         g.drop_slot(&format!("gx{gi}"));
     }
     g.data(&eq_(ONE));
     for gi in 0..groups.len() {
         g.pick(&format!("d{gi}"));
-        g.f(OpQm31Mul);
+        g.f(OpFieldMul);
     }
     g.inv();
     g.op(OpDrop, 1, None);
@@ -1005,36 +1075,61 @@ fn build(pf: &Proof, debug: bool) -> Built {
     }
 
     g.section("DEEP coefficients per sample point");
-    if debug {
-        let pts: Vec<u8> = (0..n_queries).flat_map(|k| ept([u(&pf.dbg("query_x")[k]), u(&pf.dbg("query_y")[k])])).collect();
-        g.data(&pts);
-        g.name("dbg_pts");
-        g.data(&fri_input_expected.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
-        g.name("dbg_fri");
+    g.pick("root");
+    g.read(trace_root, 96);
+    g.cat();
+    g.read(fri_roots[0], 32 * n_layers);
+    g.cat();
+    g.read(last_layer_off, 16);
+    g.cat();
+    g.pick("oqc");
+    g.cat();
+    for (n, _) in &alphas {
+        g.pick(n);
+        g.cat();
     }
+    for gi in 0..groups.len() {
+        for v in GROUP_FIELDS {
+            g.pick(&format!("{v}{gi}"));
+            g.cat();
+        }
+    }
+    g.take("pos");
+    g.cat();
+    g.blake();
+    g.take("T");
+    g.check("context digest");
+    drop_all(&mut g);
+    successor(&mut g, &successor_spk);
+    g.section("context digest and successor");
+    let setup = Built { redeem: g.s, payload: pl.b[..q_base].to_vec(), checks: g.checks };
+    let sections = g.sections;
 
     let n_groups = groups.len();
-    g.repeat(n_queries, |g| {
-        g.index();
-        g.num(stride as i64);
-        g.op(OpMul, 2, Some(0));
-        g.num(q_base as i64);
-        g.op(OpAdd, 2, Some(0));
-        g.name("qb");
-        g.pick("QW");
-        g.index();
-        g.num(4);
-        g.op(OpMul, 2, Some(0));
-        g.op(OpDup, 0, Some(0));
-        g.num(4);
-        g.op(OpAdd, 2, Some(0));
-        g.op(OpSubstr, 3, Some(4));
-        g.data(&[0]);
-        g.cat();
-        g.num(1i64 << log_n);
-        g.op(OpMod, 2, Some(0));
+    let leaf_pos: Vec<Vec<usize>> = (0..4)
+        .map(|t| {
+            let order = pf.leaf_order(t);
+            let mut pos = vec![0; order.len()];
+            for (i, &c) in order.iter().enumerate() {
+                pos[c] = i;
+            }
+            pos
+        })
+        .collect();
+    let mut group_samples: Vec<Vec<(usize, usize)>> = vec![vec![]; n_groups];
+    for (i, r) in responses.iter().enumerate() {
+        group_samples[r.group].push((i, ql.leaf[r.trace] + 4 * leaf_pos[r.trace][r.col]));
+    }
+    let mut exps = std::collections::BTreeSet::new();
+    for s in &group_samples {
+        exps.insert(s[0].0);
+        exps.extend(s.windows(2).map(|w| w[1].0 - w[0].0));
+    }
+    exps.remove(&0);
+    let pw = |e: usize| format!("oqc^{e}");
+    let emit_query = |g: &mut G, k: usize, qb: usize| {
+        g.read(c_pos + 4 * k, 4);
         g.name("q");
-
         g.data(&ept(gen_pt(log_n + 1)));
         g.name("P");
         for i in 1..log_n {
@@ -1042,7 +1137,7 @@ fn build(pf: &Proof, debug: bool) -> Built {
             g.iff(|g| {
                 g.take("P");
                 g.data(&ept(gen_pt(i)));
-                g.f(OpQm31Mul);
+                g.f(OpFieldMul);
                 g.name("P");
             });
         }
@@ -1050,62 +1145,23 @@ fn build(pf: &Proof, debug: bool) -> Built {
         g.iff(|g| conj_top(g, "P"));
         if debug {
             g.pick("P");
-            g.pick("dbg_pts");
-            g.index();
-            g.num(8);
-            g.op(OpMul, 2, Some(0));
-            g.op(OpDup, 0, Some(0));
-            g.num(8);
-            g.op(OpAdd, 2, Some(0));
-            g.op(OpSubstr, 3, Some(8));
+            g.data(&ept([u(&pf.dbg("query_x")[k]), u(&pf.dbg("query_y")[k])]));
             g.check("query point");
         }
 
         for t in 0..4 {
-            g.read_at("qb", ql.leaf[t], 4 * n_cols[t]);
+            g.num(0);
+            g.read(qb + ql.leaf[t], 4 * n_cols[t]);
             g.blake();
             g.pick("q");
-            merkle_path(g, "qb", ql.path[t], log_n);
+            merkle_path(g, qb + ql.path[t], log_n);
             match t {
                 0 => g.pick("root"),
-                1 => g.read(trace_root, 32),
-                2 => g.read(interaction_root, 32),
-                _ => g.read(composition_root, 32),
+                _ => g.read(c_trace + 32 * (t - 1), 32),
             }
             g.check(&format!("trace tree {t} root"));
         }
 
-        for gi in 0..n_groups {
-            g.data(&eq_(ZERO));
-            g.name(&format!("S{gi}"));
-        }
-        g.data(&eq_([0, 0, P - 2, 0]));
-        g.name("p");
-        let leaf_pos: Vec<Vec<usize>> = (0..4)
-            .map(|t| {
-                let order = pf.leaf_order(t);
-                let mut pos = vec![0; order.len()];
-                for (i, &c) in order.iter().enumerate() {
-                    pos[c] = i;
-                }
-                pos
-            })
-            .collect();
-        for (i, r) in responses.iter().enumerate() {
-            if i > 0 {
-                g.take("p");
-                g.pick("oqc");
-                g.f(OpQm31Mul);
-                g.name("p");
-            }
-            g.read_at("qb", ql.leaf[r.trace] + 4 * leaf_pos[r.trace][r.col], 4);
-            g.pick("p");
-            g.f(OpQm31Mul);
-            g.take(&format!("S{}", r.group));
-            g.f(OpQm31Add);
-            g.name(&format!("S{}", r.group));
-        }
-        g.drop_slot("p");
         g.pick("P");
         g.substr(0, 4);
         g.name("qx");
@@ -1114,43 +1170,52 @@ fn build(pf: &Proof, debug: bool) -> Built {
         g.name("qy");
         g.data(&eq_(ZERO));
         g.name("cur");
-        for gi in 0..n_groups {
+        for (gi, samples) in group_samples.iter().enumerate() {
+            let &(mut e, off) = samples.last().unwrap();
+            g.read(qb + off, 4);
+            for &(next, off) in samples.iter().rev().skip(1) {
+                g.pick(&pw(e - next));
+                g.f(OpFieldMul);
+                g.read(qb + off, 4);
+                g.f(OpFieldAdd);
+                e = next;
+            }
+            if e != 0 {
+                g.pick(&pw(e));
+                g.f(OpFieldMul);
+            }
+            g.pick("p0");
+            g.f(OpFieldMul);
+            g.name(&format!("S{gi}"));
             g.pick(&format!("d{gi}"));
             g.pick("qx");
-            g.f(OpQm31Mul);
+            g.f(OpFieldMul);
             g.pick(&format!("e{gi}"));
             g.pick("qy");
-            g.f(OpQm31Mul);
+            g.f(OpFieldMul);
             g.pick(&format!("f{gi}"));
-            g.f(OpQm31Add);
-            g.f(OpQm31Sub);
+            g.f(OpFieldAdd);
+            g.f(OpFieldSub);
             g.inv();
             g.pick(&format!("a{gi}"));
             g.pick("qy");
-            g.f(OpQm31Mul);
+            g.f(OpFieldMul);
             g.pick(&format!("b{gi}"));
-            g.f(OpQm31Add);
+            g.f(OpFieldAdd);
             g.pick(&format!("d{gi}"));
             g.take(&format!("S{gi}"));
-            g.f(OpQm31Mul);
-            g.f(OpQm31Sub);
-            g.f(OpQm31Mul);
+            g.f(OpFieldMul);
+            g.f(OpFieldSub);
+            g.f(OpFieldMul);
             g.take("cur");
-            g.f(OpQm31Add);
+            g.f(OpFieldAdd);
             g.name("cur");
         }
         g.drop_slot("qx");
         g.drop_slot("qy");
         if debug {
             g.pick("cur");
-            g.pick("dbg_fri");
-            g.index();
-            g.num(16);
-            g.op(OpMul, 2, Some(0));
-            g.op(OpDup, 0, Some(0));
-            g.num(16);
-            g.op(OpAdd, 2, Some(0));
-            g.op(OpSubstr, 3, Some(16));
+            g.data(&eq_(fri_input_expected[k]));
             g.check("FRI input");
         }
 
@@ -1167,7 +1232,7 @@ fn build(pf: &Proof, debug: bool) -> Built {
                     g.iff(|g| {
                         g.take("B");
                         g.data(&ept(conj(gen_pt(i))));
-                        g.f(OpQm31Mul);
+                        g.f(OpFieldMul);
                         g.name("B");
                     });
                 }
@@ -1179,7 +1244,7 @@ fn build(pf: &Proof, debug: bool) -> Built {
                 for _ in 0..n_doubles {
                     g.take("B");
                     g.op(OpDup, 0, Some(8));
-                    g.f(OpQm31Mul);
+                    g.f(OpFieldMul);
                     g.name("B");
                 }
                 for i in 0..step {
@@ -1187,7 +1252,7 @@ fn build(pf: &Proof, debug: bool) -> Built {
                     g.iff(|g| {
                         g.take("B");
                         g.data(&ept(conj(gen_pt(i + 1))));
-                        g.f(OpQm31Mul);
+                        g.f(OpFieldMul);
                         g.name("B");
                     });
                 }
@@ -1204,9 +1269,7 @@ fn build(pf: &Proof, debug: bool) -> Built {
             g.op(OpMod, 2, Some(0));
             g.num(16);
             g.op(OpMul, 2, Some(0));
-            g.pick("qb");
-            g.op(OpAdd, 2, Some(0));
-            g.num(ql.fri_witness[l] as i64);
+            g.num((qb + ql.fri_witness[l]) as i64);
             g.op(OpAdd, 2, Some(0));
             g.read_dyn(16);
             g.take("cur");
@@ -1215,8 +1278,9 @@ fn build(pf: &Proof, debug: bool) -> Built {
             let n = 1usize << step;
             let packed = step > 1 && log_n - shift >= 2;
             let leaves = if packed { n / 4 } else { n };
+            g.num(0);
             for c in 0..leaves {
-                g.read_at("qb", ql.fri_witness[l] + 16 * (n / leaves) * c, 16 * (n / leaves));
+                g.read(qb + ql.fri_witness[l] + 16 * (n / leaves) * c, 16 * (n / leaves));
                 g.blake();
             }
             let mut width = leaves;
@@ -1232,30 +1296,30 @@ fn build(pf: &Proof, debug: bool) -> Built {
             g.pick("q");
             g.num(1i64 << (shift + step));
             g.op(OpDiv, 2, Some(0));
-            merkle_path(g, "qb", ql.fri_path[l], log_n - shift - step);
-            g.read(fri_roots[l], 32);
+            merkle_path(g, qb + ql.fri_path[l], log_n - shift - step);
+            g.read(c_fri + 32 * l, 32);
             g.check(&format!("FRI layer {l} root"));
 
             for j in 0..n {
-                g.read_at("qb", ql.fri_witness[l] + 16 * j, 16);
+                g.read(qb + ql.fri_witness[l] + 16 * j, 16);
             }
             let mut len = n;
             for f in 0..step as usize {
                 for j in (0..len / 2).rev() {
                     g.op(OpOver, 0, Some(16));
                     g.op(OpOver, 0, Some(16));
-                    g.f(OpQm31Add);
+                    g.f(OpFieldAdd);
                     g.op(OpRot, 0, None);
                     g.op(OpRot, 0, None);
                     let n_st = g.st.len();
                     g.st[n_st - 3..].rotate_left(1);
                     g.st[n_st - 3..].rotate_left(1);
-                    g.f(OpQm31Sub);
+                    g.f(OpFieldSub);
                     g.pick(&format!("tw{f}_{j}"));
-                    g.f(OpQm31Mul);
+                    g.f(OpFieldMul);
                     g.pick(&format!("fa{l}_{f}"));
-                    g.f(OpQm31Mul);
-                    g.f(OpQm31Add);
+                    g.f(OpFieldMul);
+                    g.f(OpFieldAdd);
                     g.op(OpToAltStack, 1, None);
                 }
                 for _ in 0..len / 2 {
@@ -1268,38 +1332,89 @@ fn build(pf: &Proof, debug: bool) -> Built {
             drop_twiddles(g);
             shift += step;
         }
-        g.read(last_layer_off, 16);
+        g.read(c_last, 16);
         g.take("cur");
         g.check("FRI last layer");
         g.drop_slot("B");
         g.drop_slot("q");
-        g.drop_slot("qb");
-    });
+    };
 
-    g.section("query loop body (runs once per query)");
-    let names: Vec<String> = g.st.iter().filter_map(|s| s.name.clone()).collect();
-    for n in names {
-        g.drop_slot(&n);
-    }
-    assert!(g.st.is_empty(), "unnamed leftovers on the stack: {:?}", g.st);
-    g.num(1);
+    let query_parts: Vec<Built> = batches
+        .iter()
+        .map(|batch| {
+            let mut g = G::new(debug, &[]);
+            define_m31_tower(&mut g);
+            g.data(&digest);
+            g.name("T");
+            g.read(0, ctx.len());
+            g.blake();
+            g.take("T");
+            g.check("context digest");
+            g.read(0, 32);
+            g.name("root");
+            g.read(c_oqc, 16);
+            g.name(&pw(1));
+            let top_bit = exps.last().unwrap().ilog2();
+            for b in 1..=top_bit {
+                g.pick(&pw(1 << (b - 1)));
+                g.op(OpDup, 0, Some(16));
+                g.f(OpFieldMul);
+                g.name(&pw(1 << b));
+            }
+            for &e in exps.iter().filter(|e| !e.is_power_of_two()) {
+                let mut bits = (0..=top_bit).map(|b| 1usize << b).filter(|b| e & b != 0);
+                g.pick(&pw(bits.next().unwrap()));
+                for b in bits {
+                    g.pick(&pw(b));
+                    g.f(OpFieldMul);
+                }
+                g.name(&pw(e));
+            }
+            for b in 0..=top_bit {
+                if !exps.contains(&(1 << b)) {
+                    g.drop_slot(&pw(1 << b));
+                }
+            }
+            g.data(&eq_([0, 0, P - 2, 0]));
+            g.name("p0");
+            for (i, (n, _)) in alphas.iter().enumerate() {
+                g.read(c_alpha + 16 * i, 16);
+                g.name(n);
+            }
+            for gi in 0..n_groups {
+                for (j, v) in GROUP_FIELDS.iter().enumerate() {
+                    g.read(c_groups + 80 * gi + 16 * j, 16);
+                    g.name(&format!("{v}{gi}"));
+                }
+            }
+            let mut payload = ctx.clone();
+            for k in batch.clone() {
+                let qb = payload.len();
+                payload.extend_from_slice(&pl.b[q_base + k * stride..q_base + (k + 1) * stride]);
+                emit_query(&mut g, k, qb);
+            }
+            drop_all(&mut g);
+            successor(&mut g, &successor_spk);
+            Built { redeem: g.s, payload, checks: g.checks }
+        })
+        .collect();
 
-    let mut sig = G::new(false, &[]);
-    sig.data(&root_bytes);
-    sig.data(&output);
+    let qb0 = ctx.len();
+    let fri_sibling = ql.fri_witness[1] + 16 * (((queries[0] >> steps[0]) & ((1 << steps[1]) - 1)) ^ 1);
     let at = HashMap::from([
-        ("interaction pow nonce", interaction_nonce),
-        ("claimed sum", claimed_off),
-        ("trace value at OODS", oods_offset[&("trace", 0)]),
-        ("trace leaf", q_base + ql.leaf[1]),
-        ("trace path", q_base + ql.path[2]),
-        ("interaction leaf", q_base + ql.leaf[2]),
-        ("FRI witness", q_base + ql.fri_witness[1] + 16 * (((queries[0] >> steps[0]) & ((1 << steps[1]) - 1)) ^ 1)),
-        ("FRI path", q_base + ql.fri_path[0]),
-        ("composition leaf", q_base + ql.leaf[3]),
-        ("last layer", last_layer_off),
+        ("interaction pow nonce", (0, interaction_nonce)),
+        ("claimed sum", (0, claimed_off)),
+        ("trace value at OODS", (0, oods_offset[&("trace", 0)])),
+        ("last layer", (0, last_layer_off)),
+        ("context", (1, c_oqc)),
+        ("trace leaf", (1, qb0 + ql.leaf[1])),
+        ("trace path", (1, qb0 + ql.path[2])),
+        ("interaction leaf", (1, qb0 + ql.leaf[2])),
+        ("FRI witness", (1, qb0 + fri_sibling)),
+        ("FRI path", (1, qb0 + ql.fri_path[0])),
+        ("composition leaf", (1, qb0 + ql.leaf[3])),
     ]);
-    Built { redeem: g.s, sig_prefix: sig.s, payload: pl.b, checks: g.checks, sections: g.sections, at }
+    Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at }
 }
 
 fn conj_top(g: &mut G, n: &str) {
@@ -1310,38 +1425,22 @@ fn conj_top(g: &mut G, n: &str) {
     g.substr(4, 8);
     g.data(&e4(0));
     g.swap();
-    g.f(OpQm31Sub);
+    g.f(OpFieldSub);
     g.cat();
     g.name(n);
 }
 
-fn merkle_path(g: &mut G, base: &str, off: usize, depth: u32) {
-    g.swap();
-    if depth > 0 {
-        g.repeat(depth as usize, |g| {
-            g.pick(base);
-            g.num(off as i64);
-            g.op(OpAdd, 2, Some(0));
-            g.index();
-            g.num(32);
-            g.op(OpMul, 2, Some(0));
-            g.op(OpAdd, 2, Some(0));
-            g.read_dyn(32);
-            g.num(2);
-            g.op(OpPick, 1, Some(0));
-            g.num(2);
-            g.op(OpMod, 2, Some(0));
-            g.iff(|g| g.swap());
-            g.cat();
-            g.blake();
-            g.swap();
-            g.num(2);
-            g.op(OpDiv, 2, Some(0));
-            g.swap();
-        });
+fn merkle_path(g: &mut G, at: usize, depth: u32) {
+    if depth == 0 {
+        g.op(OpDrop, 1, None);
+        g.op(OpNip, 2, Some(32));
+        return;
     }
+    g.read(at, 32 * depth as usize);
     g.swap();
-    g.op(OpDrop, 1, None);
+    g.num(depth as i64);
+    g.num(1);
+    g.op(OpHashChain, 6, Some(32));
 }
 
 fn fri_twiddles(base: Pt, step: u32, circle: bool) -> Vec<Vec<u32>> {
@@ -1399,7 +1498,7 @@ fn emit_twiddles(g: &mut G, step: u32, circle: bool) {
     for i in 1..n_pts {
         g.pick(&format!("hc{}", i - 1));
         g.data(&ept(generator));
-        g.f(OpQm31Mul);
+        g.f(OpFieldMul);
         g.name(&format!("hc{i}"));
     }
     let bits = log - 1;
@@ -1415,7 +1514,7 @@ fn emit_twiddles(g: &mut G, step: u32, circle: bool) {
             inverse(g, &format!("tw0_{}", 2 * m));
             g.data(&e4(0));
             g.pick(&format!("tw0_{}", 2 * m));
-            g.f(OpQm31Sub);
+            g.f(OpFieldSub);
             g.name(&format!("tw0_{}", 2 * m + 1));
         }
         fold = 1;
@@ -1437,11 +1536,11 @@ fn emit_twiddles(g: &mut G, step: u32, circle: bool) {
             for (x, nx) in xs.iter().step_by(2).zip(&next) {
                 g.pick(x);
                 g.op(OpDup, 0, Some(4));
-                g.f(OpQm31Mul);
+                g.f(OpFieldMul);
                 g.op(OpDup, 0, Some(4));
-                g.f(OpQm31Add);
+                g.f(OpFieldAdd);
                 g.data(&e4(1));
-                g.f(OpQm31Sub);
+                g.f(OpFieldSub);
                 g.name(nx);
             }
             for x in &xs {
@@ -1536,9 +1635,9 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
                 operand(g, &op["a"], i, same);
                 operand(g, &op["b"], i, false);
                 match kind {
-                    "add" => g.f(OpQm31Add),
-                    "sub" => g.f(OpQm31Sub),
-                    "mul" => g.f(OpQm31Mul),
+                    "add" => g.f(OpFieldAdd),
+                    "sub" => g.f(OpFieldSub),
+                    "mul" => g.f(OpFieldMul),
                     "pmul" => pointwise_mul(g),
                     other => panic!("unknown gate {other}"),
                 }
@@ -1564,7 +1663,7 @@ fn pointwise_mul(g: &mut G) {
         g.substr(4 * c, 4 * c + 4);
         g.pick("pb");
         g.substr(4 * c, 4 * c + 4);
-        g.f(OpQm31Mul);
+        g.f(OpFieldMul);
         if c > 0 {
             g.cat();
         }
@@ -1573,118 +1672,349 @@ fn pointwise_mul(g: &mut G) {
     g.drop_slot("pb");
 }
 
-struct Run {
-    result: Result<(), TxScriptError>,
-    script_units: u64,
-    tx: Transaction,
+fn define_m31_tower(g: &mut G) {
+    g.data(&e4(P));
+    g.data(&[&[2u8][..], &e4(P - 1), &[2], &e4(2), &e4(1)].concat());
+    g.op(OpFieldDefine, 2, None);
 }
 
-fn run(b: &Built, payload: &[u8]) -> Run {
-    let spk = pay_to_script_hash_script(&b.redeem);
-    let mut sig_script = b.sig_prefix.clone();
-    G::raw_data(&mut sig_script, &b.redeem);
-    let utxo = UtxoEntry::new(1_000_000_000, spk.clone(), 0, false, None);
-    let outpoint = TransactionOutpoint::new(TransactionId::from_bytes([7; 32]), 0);
-    let input = TransactionInput::new_with_compute_budget(outpoint, sig_script, u64::MAX, 0);
-    let output = TransactionOutput { value: 999_000_000, script_public_key: spk, covenant: None };
-    let mut tx = Transaction::new(1, vec![input], vec![output], 0, SUBNETWORK_ID_NATIVE, 0, payload.to_vec());
-
-    let cache = Cache::new(10_000);
-    let reused = SigHashReusedValuesUnsync::new();
-    let ctx = EngineCtx::new(&cache).with_reused(&reused);
-    let populated = MutableTransaction::with_entries(tx.clone(), vec![utxo.clone()]);
-    let verifiable = populated.as_verifiable();
-    let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
-        &verifiable,
-        &tx.inputs[0],
-        0,
-        &utxo,
-        ctx,
-        Default::default(),
-        ScriptUnits(u64::MAX),
-    );
-    let result = vm.execute();
-    let script_units = vm.used_script_units().0;
-    let budget = script_units.div_ceil(SCRIPT_UNITS_PER_COMPUTE_BUDGET_UNIT);
-    tx.inputs[0].compute_commit = ComputeCommit::ComputeBudget(ComputeBudget(u16::try_from(budget).expect("budget fits u16")));
-    Run { result, script_units, tx }
+fn spk_bytes(spk: &ScriptPublicKey) -> Vec<u8> {
+    spk.version().to_be_bytes().into_iter().chain(spk.script().iter().copied()).collect()
 }
 
-fn explain(b: &Built, r: &Result<(), TxScriptError>) -> String {
-    match r {
-        Err(TxScriptError::OutOfBoundsSubstring(start, _, _)) if *start as i64 >= FAIL_BASE => {
+fn successor(g: &mut G, spk: &[u8]) {
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.op(OpAuthOutputCount, 1, Some(0));
+    g.num(1);
+    g.check_num("one successor");
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.num(0);
+    g.op(OpAuthOutputIdx, 2, Some(0));
+    g.op(OpTxOutputSpk, 1, Some(spk.len()));
+    g.data(spk);
+    g.check("successor script");
+    assert!(g.st.is_empty(), "successor check must end on an empty stack");
+    g.num(1);
+}
+
+fn drop_all(g: &mut G) {
+    assert!(g.st.iter().all(|s| s.name.is_some()), "unnamed leftovers on the stack: {:?}", g.st);
+    while g.st.len() >= 2 {
+        g.op(Op2Drop, 2, None);
+    }
+    if !g.st.is_empty() {
+        g.op(OpDrop, 1, None);
+    }
+}
+
+fn join_redeem(accepted_spk: &[u8], n: usize) -> Vec<u8> {
+    let mut g = G::new(false, &[]);
+    g.op(OpTxInputCount, 0, Some(0));
+    g.num(n as i64);
+    g.op(OpNumEqualVerify, 2, None);
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.op(OpInputCovenantId, 1, Some(32));
+    g.op(OpCovInputCount, 1, Some(0));
+    g.num(n as i64);
+    g.op(OpNumEqualVerify, 2, None);
+    g.op(OpTxOutputCount, 0, Some(0));
+    g.num(1);
+    g.op(OpNumEqualVerify, 2, None);
+    g.num(0);
+    g.op(OpTxOutputSpk, 1, Some(accepted_spk.len()));
+    g.data(accepted_spk);
+    g.op(OpEqualVerify, 2, None);
+    g.num(0);
+    g.op(OpOutputCovenantId, 1, Some(32));
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.op(OpInputCovenantId, 1, Some(32));
+    g.op(OpEqual, 2, Some(0));
+    g.s
+}
+
+fn accepted_redeem(root: &[u8], output: &[u8]) -> Vec<u8> {
+    let mut g = G::new(false, &[]);
+    g.data(root);
+    g.data(output);
+    g.op(Op2Drop, 2, None);
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.op(OpAuthOutputCount, 1, Some(0));
+    g.num(1);
+    g.op(OpNumEqualVerify, 2, None);
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.num(0);
+    g.op(OpAuthOutputIdx, 2, Some(0));
+    g.op(OpTxOutputSpk, 1, Some(0));
+    g.op(OpTxInputIndex, 0, Some(0));
+    g.op(OpTxInputSpk, 1, Some(0));
+    g.op(OpEqual, 2, Some(0));
+    g.s
+}
+
+pub fn spend(outpoint: TransactionOutpoint, redeem: &[u8]) -> TransactionInput {
+    let mut sig = vec![];
+    G::raw_data(&mut sig, redeem);
+    TransactionInput::new_with_compute_budget(outpoint, sig, u64::MAX, 0)
+}
+
+pub fn bound(value: u64, redeem: &[u8], covenant_id: Hash) -> TransactionOutput {
+    TransactionOutput {
+        value,
+        script_public_key: pay_to_script_hash_script(redeem),
+        covenant: Some(CovenantBinding::new(0, covenant_id)),
+    }
+}
+
+pub fn new_tx(inputs: Vec<TransactionInput>, outputs: Vec<TransactionOutput>, payload: Vec<u8>) -> Transaction {
+    Transaction::new(1, inputs, outputs, 0, SUBNETWORK_ID_NATIVE, 0, payload)
+}
+
+pub fn start_tx(redeems: &[&[u8]], funding: TransactionOutpoint) -> Transaction {
+    let outputs = redeems.iter().map(|r| TransactionOutput::new(VALUE, pay_to_script_hash_script(r))).collect();
+    let mut tx = new_tx(vec![spend(funding, &[OpTrue])], outputs, vec![]);
+    tx.populate_genesis_covenants(&[GenesisCovenantGroup::new(0, (0..redeems.len() as u32).collect())]).unwrap();
+    tx.finalize();
+    tx
+}
+
+pub fn part_tx(start: &Transaction, k: usize, redeem: &[u8], payload: &[u8], successors: &[&[u8]]) -> Transaction {
+    let x = start.outputs[k].covenant.unwrap().covenant_id;
+    let value = (VALUE - FEE) / successors.len() as u64;
+    let outputs = successors.iter().map(|s| bound(value, s, x)).collect();
+    new_tx(vec![spend(TransactionOutpoint::new(start.id(), k as u32), redeem)], outputs, payload.to_vec())
+}
+
+#[derive(Debug)]
+pub struct Mass {
+    bytes: u64,
+    compute: u64,
+    transient: u64,
+    storage: u64,
+}
+
+#[derive(Clone, Default)]
+pub struct Ledger {
+    pub utxos: HashMap<TransactionOutpoint, UtxoEntry>,
+}
+
+impl Ledger {
+    fn fund(&mut self, seed: u8, value: u64) -> TransactionOutpoint {
+        let outpoint = TransactionOutpoint::new(TransactionId::from_bytes([seed; 32]), 0);
+        self.utxos.insert(outpoint, UtxoEntry::new(value, pay_to_script_hash_script(&[OpTrue]), 0, false, None));
+        outpoint
+    }
+
+    fn start(&mut self, p: &Parts, seed: u8) -> (Transaction, Mass) {
+        let funding = self.fund(seed, p.n_parts() as u64 * VALUE + FEE);
+        let redeems: Vec<&[u8]> = (0..p.n_parts()).map(|k| p.part(k).redeem.as_slice()).collect();
+        self.accept(start_tx(&redeems, funding), &[]).expect("start")
+    }
+
+    pub fn accept(&mut self, mut tx: Transaction, checks: &[String]) -> Result<(Transaction, Mass), String> {
+        let entries = tx
+            .inputs
+            .iter()
+            .map(|i| self.utxos.get(&i.previous_outpoint).cloned().ok_or_else(|| "spends a missing output".to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+        if tx.outputs.iter().map(|o| o.value).sum::<u64>() > entries.iter().map(|e| e.amount).sum::<u64>() {
+            return Err("outputs exceed inputs".to_string());
+        }
+        let populated = MutableTransaction::with_entries(tx.clone(), entries.clone());
+        let verifiable = populated.as_verifiable();
+        let covenants = CovenantsContext::from_tx(&verifiable).map_err(|e| format!("{e:?}"))?;
+        let cache = Cache::new(10_000);
+        let reused = SigHashReusedValuesUnsync::new();
+        let mut units = vec![];
+        for (i, (input, entry)) in tx.inputs.iter().zip(&entries).enumerate() {
+            let ctx = EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
+            let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                &verifiable,
+                input,
+                i,
+                entry,
+                ctx,
+                Default::default(),
+                ScriptUnits(u64::MAX),
+            );
+            vm.execute().map_err(|e| format!("input {i}: {}", explain(checks, &e)))?;
+            units.push(vm.used_script_units());
+        }
+        for (input, units) in tx.inputs.iter_mut().zip(units) {
+            let budget = ComputeBudget::checked_covering_script_units(units).ok_or("compute budget exceeds u16")?;
+            input.compute_commit = ComputeCommit::ComputeBudget(budget);
+        }
+        tx.finalize();
+
+        let calc = MassCalculator::new_with_consensus_params(&MAINNET_PARAMS);
+        let masses = calc.calc_non_contextual_masses(&tx);
+        let storage = calc
+            .calc_contextual_masses(&MutableTransaction::with_entries(tx.clone(), entries).as_verifiable())
+            .ok_or("storage mass overflow")?
+            .storage_mass;
+        let limits = MAINNET_PARAMS.block_mass_limits;
+        let sig_limit = MAINNET_PARAMS.max_signature_script_len;
+        if let Some(sig) = tx.inputs.iter().map(|i| i.signature_script.len()).find(|&n| n > sig_limit) {
+            return Err(format!("signature script {sig} exceeds {sig_limit}"));
+        }
+        for (what, mass, limit) in [
+            ("compute", masses.compute_mass, limits.compute),
+            ("transient", masses.transient_mass, limits.transient),
+            ("storage", storage, limits.storage),
+        ] {
+            if mass > limit {
+                return Err(format!("{what} mass {mass} exceeds the block limit {limit}"));
+            }
+        }
+
+        for input in &tx.inputs {
+            self.utxos.remove(&input.previous_outpoint);
+        }
+        for (i, out) in tx.outputs.iter().enumerate() {
+            let entry = UtxoEntry::new(out.value, out.script_public_key.clone(), 0, false, out.covenant.map(|c| c.covenant_id));
+            self.utxos.insert(TransactionOutpoint::new(tx.id(), i as u32), entry);
+        }
+        let bytes = transaction_estimated_serialized_size(&tx);
+        Ok((tx, Mass { bytes, compute: masses.compute_mass, transient: masses.transient_mass, storage }))
+    }
+}
+
+fn explain(checks: &[String], e: &TxScriptError) -> String {
+    match e {
+        TxScriptError::OutOfBoundsSubstring(start, _, _) if *start as i64 >= FAIL_BASE => {
             let id = ((*start as i64 - FAIL_BASE) / 2) as usize;
-            format!("debug check #{id} failed: {}", b.checks[id])
+            format!("debug check #{id} failed: {}", checks[id])
         }
         other => format!("{other:?}"),
     }
 }
 
-fn fits(value: u64, limit: u64) -> &'static str {
-    if value <= limit { "fits" } else { "exceeds" }
+pub fn load_proof() -> Proof {
+    let json = match std::env::var("STWO_PROOF_JSON").ok().filter(|p| !p.is_empty()) {
+        Some(path) => std::fs::read_to_string(path).unwrap(),
+        None => include_str!("../test-data/stwo/recursion_proof_b1_q70.json").to_string(),
+    };
+    Proof { j: serde_json::from_str(&json).unwrap() }
 }
 
 #[test]
-fn stwo_cairo_proof_verifies_in_txscript() {
-    let path = std::env::var("STWO_PROOF_JSON")
-        .ok()
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/test-data/stwo/recursion_proof_b1_q70.json").to_string());
-    let pf = Proof { j: serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap() };
+fn stwo_cairo_proof_verifies_across_parallel_transactions() {
+    let pf = load_proof();
 
     let dbg = build(&pf, true);
-    let r = run(&dbg, &dbg.payload);
-    assert!(r.result.is_ok(), "debug verifier: {}", explain(&dbg, &r.result));
-
+    let mut l = Ledger::default();
+    let (start, _) = l.start(&dbg, 1);
     for (what, expected_check) in [
         ("interaction pow nonce", "proof of work"),
         ("claimed sum", "logup sum"),
         ("trace value at OODS", "composition gate equality"),
+        ("last layer", "proof of work"),
+        ("context", "context digest"),
         ("trace leaf", "trace tree 1 root"),
         ("trace path", "trace tree 2 root"),
         ("interaction leaf", "trace tree 2 root"),
         ("FRI witness", "FRI layer 1 root"),
         ("FRI path", "FRI layer 0 root"),
         ("composition leaf", "trace tree 3 root"),
-        ("last layer", "proof of work"),
     ] {
-        let mut bad = dbg.payload.clone();
-        bad[dbg.at[what]] ^= 1;
-        let err = explain(&dbg, &run(&dbg, &bad).result);
+        let (k, at) = dbg.at[what];
+        let mut payload = dbg.part(k).payload.clone();
+        payload[at] ^= 1;
+        let tx = part_tx(&start, k, &dbg.part(k).redeem, &payload, &[&dbg.join]);
+        let err = l.clone().accept(tx, &dbg.part(k).checks).unwrap_err();
         assert!(err.ends_with(expected_check), "tampered {what}: expected `{expected_check}` to fail, got {err}");
+    }
+    let mut wrong_digest = dbg.setup.redeem.clone();
+    let at = wrong_digest.windows(32).position(|w| w == dbg.digest).unwrap();
+    wrong_digest[at] ^= 1;
+    let mut redeems: Vec<&[u8]> = (0..dbg.n_parts()).map(|k| dbg.part(k).redeem.as_slice()).collect();
+    redeems[0] = &wrong_digest;
+    let funding = l.fund(2, dbg.n_parts() as u64 * VALUE + FEE);
+    let (other, _) = l.accept(start_tx(&redeems, funding), &[]).unwrap();
+    let err = l.clone().accept(part_tx(&other, 0, &wrong_digest, &dbg.setup.payload, &[&dbg.join]), &dbg.setup.checks).unwrap_err();
+    assert!(err.ends_with("context digest"), "setup bound to another context digest: {err}");
+    for k in 0..dbg.n_parts() {
+        let tx = part_tx(&start, k, &dbg.part(k).redeem, &dbg.part(k).payload, &[&dbg.join]);
+        l.accept(tx, &dbg.part(k).checks).unwrap_or_else(|e| panic!("debug part {k}: {e}"));
     }
 
     let b = build(&pf, false);
-    let run_ok = run(&b, &b.payload);
-    assert_eq!(run_ok.result, Ok(()), "release verifier rejected a valid proof");
-    for (what, at) in [("salt", 0), ("a trace leaf", b.payload.len() - 1), ("the middle", b.payload.len() / 2)] {
-        let mut bad = b.payload.clone();
-        bad[at] ^= 1;
-        assert!(run(&b, &bad).result.is_err(), "a flipped byte in {what} must be rejected");
+    let n = b.n_parts();
+    let mut l = Ledger::default();
+    let mut report: Vec<(String, Mass)> = vec![];
+    let (start, mass) = l.start(&b, 1);
+    report.push(("start".to_string(), mass));
+    let x = start.outputs[0].covenant.unwrap().covenant_id;
+    let q1 = b.part(1);
+    let tx = part_tx(&start, 1, &q1.redeem, &q1.payload, &[&b.accepted]);
+    assert!(l.clone().accept(tx, &[]).is_err(), "a verifier must pay only to the join script");
+    let tx = part_tx(&start, 1, &q1.redeem, &q1.payload, &[&b.join, &b.join]);
+    assert!(l.clone().accept(tx, &[]).is_err(), "a verifier must have exactly one successor");
+
+    let receipt = |inputs: usize| bound(inputs as u64 * (VALUE - FEE) - FEE, &b.accepted, x);
+    let mut joins = vec![];
+    for k in 0..n {
+        if k == n - 1 {
+            let mut inputs = joins.clone();
+            inputs.push(spend(TransactionOutpoint::new(start.id(), k as u32), &b.part(k).redeem));
+            assert!(l.clone().accept(new_tx(inputs, vec![receipt(n)], vec![]), &[]).is_err(), "join must not take an unverified part");
+        }
+        let tx = part_tx(&start, k, &b.part(k).redeem, &b.part(k).payload, &[&b.join]);
+        let (tx, mass) = l.accept(tx, &[]).unwrap_or_else(|e| panic!("part {k}: {e}"));
+        assert!(tx.inputs.iter().all(|i| i.previous_outpoint.transaction_id == start.id()), "parts must spend only the start");
+        let name = match k {
+            0 => "setup".to_string(),
+            _ => format!("queries {}-{}", b.batches[k - 1].start, b.batches[k - 1].end - 1),
+        };
+        report.push((name, mass));
+        joins.push(spend(TransactionOutpoint::new(tx.id(), 0), &b.join));
     }
 
-    let calc = MassCalculator::new_with_consensus_params(&MAINNET_PARAMS);
-    let masses = calc.calc_non_contextual_masses(&run_ok.tx);
+    assert!(l.clone().accept(new_tx(joins[1..].to_vec(), vec![receipt(n - 1)], vec![]), &[]).is_err(), "join must see every part");
+    let (other, _) = l.start(&b, 2);
+    let (foreign, _) = l.accept(part_tx(&other, 1, &q1.redeem, &q1.payload, &[&b.join]), &[]).unwrap();
+    let mut mixed = joins.clone();
+    mixed[1] = spend(TransactionOutpoint::new(foreign.id(), 0), &b.join);
+    assert!(l.clone().accept(new_tx(mixed, vec![receipt(n)], vec![]), &[]).is_err(), "join must reject a part of another run");
+
+    let (join, mass) = l.accept(new_tx(joins, vec![receipt(n)], vec![]), &[]).expect("join");
+    report.push(("join".to_string(), mass));
+    assert_eq!(join.outputs[0].covenant.unwrap().covenant_id, x);
+    assert_eq!(join.outputs[0].script_public_key, pay_to_script_hash_script(&b.accepted));
+    let held = spend(TransactionOutpoint::new(join.id(), 0), &b.accepted);
+    let value = join.outputs[0].value - FEE;
+    let moved = new_tx(vec![held.clone()], vec![bound(value, &b.join, x)], vec![]);
+    assert!(l.clone().accept(moved, &[]).is_err(), "the receipt must keep its script");
+    l.accept(new_tx(vec![held], vec![bound(value, &b.accepted, x)], vec![]), &[]).expect("receipt carried forward");
+
     let limits = MAINNET_PARAMS.block_mass_limits;
-    let sig_len = run_ok.tx.inputs[0].signature_script.len();
-    let n_queries = pf.c("n_queries");
-    println!("blowup 2^{}, {} queries, {} pow bits", pf.c("log_blowup"), n_queries, pf.c("pow_bits"));
-    println!("verifier script: {} bytes", b.redeem.len());
-    println!("proof payload: {} bytes", b.payload.len());
-    let sig_limit = MAINNET_PARAMS.max_signature_script_len;
-    println!("signature script: {sig_len} bytes, limit {sig_limit}, {}", fits(sig_len as u64, sig_limit as u64));
-    println!("script units: {}", run_ok.script_units);
-    println!("compute mass: {}, block limit {}, {}", masses.compute_mass, limits.compute, fits(masses.compute_mass, limits.compute));
     println!(
-        "transient mass: {}, block limit {}, {}",
-        masses.transient_mass,
-        limits.transient,
-        fits(masses.transient_mass, limits.transient)
+        "blowup 2^{}, {} queries, {} pow bits, {WIDTH} queries per transaction",
+        pf.c("log_blowup"),
+        pf.c("n_queries"),
+        pf.c("pow_bits")
     );
+    for (name, m) in &report {
+        println!("{name}: {} bytes, compute mass {}, transient mass {}, storage mass {}", m.bytes, m.compute, m.transient, m.storage);
+    }
+    let total = |f: fn(&Mass) -> u64| report.iter().map(|(_, m)| f(m)).sum::<u64>();
+    let transient = total(|m| m.transient);
+    println!(
+        "total: {} transactions, {} bytes, compute mass {}, transient mass {}",
+        report.len(),
+        total(|m| m.bytes),
+        total(|m| m.compute),
+        transient
+    );
+    println!("dependency levels: start, then {n} parallel transactions, then join");
+    let largest = report[1..=n].iter().map(|(_, m)| m.transient).max().unwrap();
+    println!("largest parallel transaction: {:.1}% of the block transient limit", 100.0 * largest as f64 / limits.transient as f64);
+    println!("block space: at least {} blocks by transient mass", transient.div_ceil(limits.transient));
+    println!("setup script: {} bytes", b.setup.redeem.len());
     let mut prev = 0;
     for (name, end) in &b.sections {
         println!("{name}: {} bytes", end - prev);
         prev = *end;
     }
-    println!("debug script: {} bytes, {} checks", dbg.redeem.len(), dbg.checks.len());
+    println!("query script: {} bytes for {WIDTH} queries", b.queries[0].redeem.len());
+    println!("join script: {} bytes, receipt script: {} bytes", b.join.len(), b.accepted.len());
 }

@@ -4114,6 +4114,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "bincode",
+ "blake2",
  "chrono",
  "clap",
  "criterion",
@@ -4177,6 +4178,7 @@ version = "2.1.0"
 dependencies = [
  "ark-bn254 0.6.0",
  "ark-ec 0.6.0",
+ "ark-ff 0.6.0",
  "ark-groth16 0.6.0",
  "ark-relations 0.6.0",
  "ark-serialize 0.6.0",
@@ -4203,6 +4205,7 @@ dependencies = [
  "kaspa-utils",
  "kaspa-wasm-core",
  "log",
+ "num-bigint",
  "parking_lot",
  "rand 0.8.6",
  "rayon",

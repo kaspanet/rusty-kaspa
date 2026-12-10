@@ -1,6 +1,7 @@
 #[macro_use]
 mod macros;
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
+use crate::field::{Field, FieldOp};
 use crate::zk_precompiles::{parse_tag, verify_zk};
 use crate::{
     LOCK_TIME_THRESHOLD, MAX_TX_IN_SEQUENCE_NUM, NO_COST_OPCODE, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK, ScriptSource,
@@ -63,7 +64,7 @@ impl HashOpcodePricing {
     const fn units_per_byte(self) -> u64 {
         match self {
             Self::Blake2b => 2,
-            Self::Blake2s => 2,
+            Self::Blake2s => 4,
             Self::Blake3 => 1,
             Self::Sha256 => 1,
         }
@@ -72,6 +73,58 @@ impl HashOpcodePricing {
     fn script_units_for_data(self, data_len: usize) -> ScriptUnits {
         ScriptUnits((data_len as u64).saturating_mul(self.units_per_byte()))
     }
+
+    fn chain_step_units(self, input_len: usize) -> u64 {
+        let (block, padding, units_per_block) = match self {
+            Self::Blake2b => (128, 0, CHAIN_UNITS_PER_BLOCK[0]),
+            Self::Blake2s => (64, 0, CHAIN_UNITS_PER_BLOCK[1]),
+            Self::Blake3 => (64, 0, CHAIN_UNITS_PER_BLOCK[2]),
+            Self::Sha256 => (64, 9, CHAIN_UNITS_PER_BLOCK[3]),
+        };
+        ((input_len + padding).div_ceil(block).max(1) as u64).saturating_mul(units_per_block)
+    }
+
+    fn hash(self, parts: [&[u8]; 3]) -> Vec<u8> {
+        match self {
+            Self::Blake2b => {
+                let mut state = Params::new().hash_length(32).to_state();
+                parts.iter().for_each(|p| _ = state.update(p));
+                state.finalize().as_bytes().to_vec()
+            }
+            Self::Blake2s => {
+                let mut state = blake2::Blake2s256::new();
+                parts.iter().for_each(|p| state.update(p));
+                state.finalize().to_vec()
+            }
+            Self::Blake3 => {
+                let mut state = blake3::Hasher::new();
+                parts.iter().for_each(|p| _ = state.update(p));
+                state.finalize().as_bytes().to_vec()
+            }
+            Self::Sha256 => {
+                let mut state = Sha256::new();
+                parts.iter().for_each(|p| state.update(p));
+                state.finalize().to_vec()
+            }
+        }
+    }
+}
+
+const CHAIN_UNITS_PER_BLOCK: [u64; 4] = [1200, 900, 800, 1100];
+
+fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
+    let (a, b) = match op {
+        FieldOp::Inv => (vm.dstack.pop_raw::<1>()?[0].to_vec(), vec![]),
+        _ => {
+            let [a, b] = vm.dstack.pop_raw()?;
+            (a.to_vec(), b.to_vec())
+        }
+    };
+    let field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+    vm.consume_script_units(ScriptUnits(field.units(op, a.len().max(b.len()))?))?;
+    let out = field.apply(op, &a, &b)?;
+    vm.field = Some(field);
+    vm.dstack.push(out.into())
 }
 
 pub(crate) struct OpCode<const CODE: u8> {
@@ -1482,28 +1535,81 @@ opcode_list! {
         vm.dstack.push(<blake2::Blake2s256 as blake2::Digest>::digest(&data).as_slice().into())
     }
 
-    opcode OpQm31Add<0xdc, 1>(self, vm) {
-        let [a, b] = vm.dstack.pop_raw()?;
-        vm.dstack.push(crate::qm31::qm31_add(&a, &b)?.into())
+    opcode OpFieldAdd<0xdc, 1>(self, vm) field_op(vm, FieldOp::Add)
+
+    opcode OpFieldSub<0xdd, 1>(self, vm) field_op(vm, FieldOp::Sub)
+
+    opcode OpFieldMul<0xde, 1>(self, vm) field_op(vm, FieldOp::Mul)
+
+    opcode OpHashChain<0xdf, 1>(self, vm) {
+        let [index, steps, tag]: [i64; 3] = vm.dstack.pop_items()?;
+        let [prefix, x, data] = vm.dstack.pop_raw()?;
+        let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
+        let hash = match tag {
+            0 => HashOpcodePricing::Blake2b,
+            1 => HashOpcodePricing::Blake2s,
+            2 => HashOpcodePricing::Blake3,
+            3 => HashOpcodePricing::Sha256,
+            _ => return fail(format!("unknown hash chain tag {tag}")),
+        };
+        let n = x.len();
+        if !(1..=32).contains(&n) {
+            return fail(format!("hash chain value of {n} bytes, expected 1 to 32"));
+        }
+        let (Ok(index), Ok(steps)) = (u64::try_from(index), usize::try_from(steps)) else {
+            return fail(format!("negative hash chain index {index} or length {steps}"));
+        };
+        let tree = !data.is_empty();
+        if tree && data.len() != steps.saturating_mul(n) {
+            return fail(format!("{} bytes of siblings for {steps} steps of {n} bytes", data.len()));
+        }
+        if !prefix.is_empty() {
+            let (need, fits) = match tree {
+                true => (8, index <= u32::MAX as u64 && steps <= u32::MAX as usize),
+                false => (4, index.saturating_add(steps as u64) <= 1 << 32),
+            };
+            if prefix.len() < need || !fits {
+                return fail(format!("hash chain prefix of {} bytes cannot hold addresses from {index} over {steps} steps", prefix.len()));
+            }
+        }
+        let input_len = prefix.len() + if tree { 2 * n } else { n };
+        vm.consume_script_units(ScriptUnits(hash.chain_step_units(input_len).saturating_mul(steps as u64)))?;
+        let mut prefix = prefix.to_vec();
+        let mut x = x.to_vec();
+        let p = prefix.len();
+        for k in 0..steps {
+            x = match tree {
+                true => {
+                    if p > 0 {
+                        prefix[p - 8..p - 4].copy_from_slice(&(k as u32 + 1).to_be_bytes());
+                        prefix[p - 4..].copy_from_slice(&(index.checked_shr(k as u32 + 1).unwrap_or(0) as u32).to_be_bytes());
+                    }
+                    let sibling = &data[k * n..(k + 1) * n];
+                    match k < 64 && (index >> k) & 1 == 1 {
+                        true => hash.hash([&prefix, sibling, &x]),
+                        false => hash.hash([&prefix, &x, sibling]),
+                    }
+                }
+                false => {
+                    if p > 0 {
+                        prefix[p - 4..].copy_from_slice(&((index + k as u64) as u32).to_be_bytes());
+                    }
+                    hash.hash([&prefix, &x, &[]])
+                }
+            }[..n]
+                .to_vec();
+        }
+        vm.dstack.push(x.into())
+    }
+    opcode OpFieldDefine<0xe0, 1>(self, vm) {
+        let [p, levels] = vm.dstack.pop_raw()?;
+        vm.consume_script_units(ScriptUnits(Field::define_units(p.len() + levels.len())))?;
+        vm.field = Some(Field::define(&p, &levels)?);
+        Ok(())
     }
 
-    opcode OpQm31Sub<0xdd, 1>(self, vm) {
-        let [a, b] = vm.dstack.pop_raw()?;
-        vm.dstack.push(crate::qm31::qm31_sub(&a, &b)?.into())
-    }
-
-    opcode OpQm31Mul<0xde, 1>(self, vm) {
-        let [a, b] = vm.dstack.pop_raw()?;
-        vm.dstack.push(crate::qm31::qm31_mul(&a, &b)?.into())
-    }
-
-    opcode OpRepeat<0xdf, 1>(self, vm) Err(TxScriptError::InvalidState("OpRepeat outside the script engine".to_string()))
-    opcode OpEndRepeat<0xe0, 1>(self, vm) Err(TxScriptError::InvalidState("OpEndRepeat outside the script engine".to_string()))
-    opcode OpRepeatIndex<0xe1, 1>(self, vm) Err(TxScriptError::InvalidState("OpRepeatIndex outside the script engine".to_string()))
-    opcode OpQm31Inv<0xe2, 1>(self, vm) {
-        let [a] = vm.dstack.pop_raw()?;
-        vm.dstack.push(crate::qm31::qm31_inv(&a)?.into())
-    }
+    opcode OpUnknown225<0xe1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpFieldInv<0xe2, 1>(self, vm) field_op(vm, FieldOp::Inv)
 
     opcode OpUnknown227<0xe3, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown228<0xe4, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1670,6 +1776,7 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
+            opcodes::OpUnknown225::empty().expect("Should accept empty"),
             opcodes::OpUnknown227::empty().expect("Should accept empty"),
             opcodes::OpUnknown228::empty().expect("Should accept empty"),
             opcodes::OpUnknown229::empty().expect("Should accept empty"),

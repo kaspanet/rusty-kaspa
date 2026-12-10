@@ -1,0 +1,223 @@
+#![allow(clippy::arithmetic_side_effects)]
+
+use kaspa_consensus_core::{hashing::sighash::SigHashReusedValuesUnsync, mass::ScriptUnits, tx::PopulatedTransaction};
+use kaspa_txscript::{TxScriptEngine, caches::Cache, opcodes::codes::*};
+use num_bigint::BigUint;
+use rand::{Rng, SeedableRng, rngs::StdRng};
+
+fn push(s: &mut Vec<u8>, d: &[u8]) {
+    match d.len() {
+        0 => s.push(OpFalse),
+        n @ 1..=75 => s.push(n as u8),
+        n @ 76..=255 => s.extend([OpPushData1, n as u8]),
+        n => {
+            s.push(OpPushData2);
+            s.extend((n as u16).to_le_bytes())
+        }
+    }
+    s.extend_from_slice(d);
+}
+
+fn bytes(rng: &mut StdRng, n: usize) -> Vec<u8> {
+    (0..n).map(|_| rng.r#gen()).collect()
+}
+
+struct Defined {
+    p: BigUint,
+    w: usize,
+    degrees: Vec<usize>,
+}
+
+fn element(rng: &mut StdRng, f: &Defined, d: usize) -> Vec<u8> {
+    (0..d)
+        .flat_map(|_| {
+            let mut b = (BigUint::from_bytes_le(&bytes(rng, f.w + 8)) % &f.p).to_bytes_le();
+            b.resize(f.w, 0);
+            b
+        })
+        .collect()
+}
+
+fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
+    let two = BigUint::from(2u8);
+    let p = match rng.gen_range(0..12) {
+        0 => BigUint::from((1u64 << 31) - 1),
+        1 => BigUint::from(15u64 * (1 << 27) + 1),
+        2 => BigUint::from(0xffff_ffff_0000_0001u64),
+        3 => BigUint::from(rng.gen_range(2u64..300)),
+        4 => two.pow(127) - 1u8,
+        5 => two.pow(255) - 19u8,
+        6 => two.pow(64) + rng.gen_range(0u8..5),
+        7 => BigUint::from(rng.gen_range(2u64..u64::MAX)),
+        8 => {
+            let n = rng.gen_range(9..70);
+            BigUint::from_bytes_le(&bytes(rng, n))
+        }
+        9 => BigUint::from(1u8 << rng.gen_range(1..8)),
+        10 => BigUint::from(u64::MAX),
+        _ => {
+            let n = rng.gen_range(0..3);
+            BigUint::from_bytes_le(&bytes(rng, n))
+        }
+    };
+    push(s, &p.to_bytes_le());
+    if p < two {
+        push(s, &[]);
+        s.push(OpFieldDefine);
+        return None;
+    }
+    let w = ((&p - 1u8).bits() as usize).div_ceil(8).max(1);
+    let mut f = Defined { p, w, degrees: vec![1] };
+    let mut levels = vec![];
+    while rng.gen_bool(0.5) {
+        let d = *f.degrees.last().unwrap();
+        let k = rng.gen_range(2..=4usize);
+        if d * k > 16 {
+            break;
+        }
+        levels.push(k as u8);
+        levels.extend(element(rng, &f, d));
+        f.degrees.push(d * k);
+    }
+    if rng.gen_bool(0.1) {
+        let cut = rng.gen_range(0..=levels.len());
+        levels.truncate(cut);
+        levels.push(rng.r#gen());
+    }
+    push(s, &levels);
+    s.push(OpFieldDefine);
+    Some(f)
+}
+
+fn structured_script(rng: &mut StdRng) -> Vec<u8> {
+    let mut s = vec![];
+    let Some(f) = define(rng, &mut s) else { return s };
+    for _ in 0..rng.gen_range(1..30) {
+        if rng.gen_bool(0.15) {
+            let n = rng.gen_range(1..=32);
+            let steps = rng.gen_range(0..30usize);
+            let tree = rng.gen_bool(0.5);
+            let prefix_len = [0, 8, 22, 86][rng.gen_range(0..4)];
+            let prefix = bytes(rng, prefix_len);
+            let x = bytes(rng, n);
+            let data = if tree { bytes(rng, steps * n) } else { vec![] };
+            push(&mut s, &prefix);
+            push(&mut s, &x);
+            push(&mut s, &data);
+            let index: u16 = rng.r#gen();
+            push(&mut s, &index.to_le_bytes());
+            push(&mut s, &(steps as u16).to_le_bytes());
+            s.push([OpFalse, Op1, Op2, Op3][rng.gen_range(0..4)]);
+            s.extend([OpHashChain, OpDrop]);
+            continue;
+        }
+        let op = [OpFieldAdd, OpFieldSub, OpFieldMul, OpFieldInv][rng.gen_range(0..4)];
+        let d = f.degrees[rng.gen_range(0..f.degrees.len())];
+        let a = element(rng, &f, d);
+        push(&mut s, &a);
+        if op != OpFieldInv {
+            let d = f.degrees[rng.gen_range(0..f.degrees.len())];
+            let b = element(rng, &f, d);
+            push(&mut s, &b);
+        }
+        s.push(op);
+        if rng.gen_bool(0.3) {
+            s.extend([OpDup, OpFieldMul]);
+        }
+        s.push(OpDrop);
+    }
+    s.push(OpTrue);
+    s
+}
+
+fn random_script(rng: &mut StdRng) -> Vec<u8> {
+    if rng.gen_bool(0.5) {
+        return structured_script(rng);
+    }
+    let mut s = vec![];
+    let mut field: Option<Defined> = None;
+    for _ in 0..rng.gen_range(1..40) {
+        match rng.gen_range(0..14) {
+            0 => field = define(rng, &mut s),
+            1..=3 => match (&field, rng.gen_bool(0.8)) {
+                (Some(f), true) => {
+                    let d = f.degrees[rng.gen_range(0..f.degrees.len())];
+                    let e = element(rng, f, d);
+                    push(&mut s, &e);
+                }
+                _ => {
+                    let n = [0, 1, 2, 3, 4, 5, 8, 9, 12, 16, 24, 32, 33, 48, 64, 128, 200][rng.gen_range(0..17)];
+                    let b = bytes(rng, n);
+                    push(&mut s, &b);
+                }
+            },
+            4 => s.push([OpFalse, Op1, Op2, Op3, Op4, Op5, Op16, Op1Negate][rng.gen_range(0..8)]),
+            5 => {
+                let n: u32 = rng.gen_range(0..1 << 24);
+                push(&mut s, &n.to_le_bytes()[..3]);
+            }
+            6..=8 => s.push([OpFieldAdd, OpFieldSub, OpFieldMul, OpFieldInv][rng.gen_range(0..4)]),
+            9 => {
+                let n = rng.gen_range(0..36);
+                let prefix_len = [0, 3, 4, 7, 8, 22, 86, 200][rng.gen_range(0..8)];
+                let prefix = bytes(rng, prefix_len);
+                let x = bytes(rng, n);
+                let steps = rng.gen_range(0..40usize);
+                let data = match rng.gen_range(0..3) {
+                    0 => vec![],
+                    1 => bytes(rng, steps * n),
+                    _ => {
+                        let n = rng.gen_range(0..100);
+                        bytes(rng, n)
+                    }
+                };
+                push(&mut s, &prefix);
+                push(&mut s, &x);
+                push(&mut s, &data);
+                let index: u32 = rng.r#gen();
+                push(&mut s, &index.to_le_bytes()[..rng.gen_range(0..5)]);
+                match rng.gen_bool(0.9) {
+                    true => push(&mut s, &(steps as u32).to_le_bytes()[..2]),
+                    false => push(&mut s, &[0xff, 0xff, 0x0f]),
+                }
+                s.push([OpFalse, Op1, Op2, Op3, Op4, Op1Negate][rng.gen_range(0..6)]);
+                s.push(OpHashChain);
+            }
+            10 => s.push(OpBlake2s),
+            11 => s.push([OpDup, OpOver, OpSwap, OpDrop, OpRot, Op2Dup, OpNip][rng.gen_range(0..7)]),
+            12 => s.push([OpIf, OpElse, OpEndIf, OpNotIf][rng.gen_range(0..4)]),
+            _ => s.push(OpHashChain),
+        }
+    }
+    s
+}
+
+fn run(script: &[u8]) -> (String, u64) {
+    let cache = Cache::new(10);
+    let reused = SigHashReusedValuesUnsync::new();
+    let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::from_script_with_script_units_limit(
+        script,
+        &reused,
+        &cache,
+        ScriptUnits(200_000_000),
+        Default::default(),
+    );
+    let result = vm.execute();
+    (format!("{result:?}"), vm.used_script_units().0)
+}
+
+#[test]
+fn random_field_and_hash_chain_scripts_never_panic_and_are_deterministic() {
+    let iterations = std::env::var("FUZZ_ITERATIONS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let mut rng = StdRng::seed_from_u64(std::env::var("FUZZ_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(1));
+    let mut outcomes = std::collections::BTreeMap::<String, usize>::new();
+    for _ in 0..iterations {
+        let script = random_script(&mut rng);
+        let first = std::panic::catch_unwind(|| run(&script))
+            .unwrap_or_else(|_| panic!("panic on script {}", faster_hex::hex_string(&script)));
+        assert_eq!(first, run(&script), "non-deterministic script {}", faster_hex::hex_string(&script));
+        let kind = first.0.chars().take(60).collect::<String>();
+        *outcomes.entry(kind).or_default() += 1;
+    }
+    println!("{iterations} scripts: {outcomes:?}");
+}

@@ -1301,151 +1301,284 @@
     "OpBlake2s errors on empty stack"
   ],
   [
-    "",
-    "0 3 REPEAT REPEAT_INDEX ADD END_REPEAT 3 EQUAL",
-    "",
-    "OK",
-    "OpRepeat runs its body n times; OpRepeatIndex counts from 0"
-  ],
-  [
-    "",
-    "0 3 REPEAT 2 REPEAT 1ADD END_REPEAT END_REPEAT 6 EQUAL",
+    "0 0x20 0x1111111111111111111111111111111111111111111111111111111111111111 0 0 2 1",
+    "HASH_CHAIN 0x20 0xa2747d040f38393a41f0c38821341861416f2810dedd5b1507887a8f6d0ec2fc EQUAL",
     "",
     "OK",
-    "Nested loops multiply"
+    "OpHashChain without prefix or siblings hashes x repeatedly"
   ],
   [
-    "",
-    "1 0 REPEAT DROP END_REPEAT",
+    "0 0x20 0x1111111111111111111111111111111111111111111111111111111111111111 0x40 0x22222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333 2 2 1",
+    "HASH_CHAIN 0x20 0x1728a45bdecc45e61193d4be12eade065b7f545992afc9e8ac47bdb880476759 EQUAL",
     "",
     "OK",
-    "Zero iterations skip the body"
+    "OpHashChain walks a Merkle branch, index bit k puts sibling k on the left"
   ],
   [
-    "",
-    "0 IF 5 REPEAT 0 END_REPEAT ENDIF 1",
+    "0 'abc' 0 0 1 0",
+    "HASH_CHAIN 0x03 0xbddd81 EQUAL",
     "",
     "OK",
-    "A loop in an unexecuted branch is skipped"
+    "OpHashChain tag 0 is BLAKE2b-256, cut to the width of x"
   ],
   [
+    "0 'abc' 0 0 1 2",
+    "HASH_CHAIN 0x03 0x6437b3 EQUAL",
     "",
-    "1 1 REPEAT IF 1 END_REPEAT ENDIF",
-    "",
-    "UNBALANCED_CONDITIONAL",
-    "A conditional may not span a loop boundary"
+    "OK",
+    "OpHashChain tag 2 is BLAKE3, cut to the width of x"
   ],
   [
+    "0 'abc' 0 0 1 3",
+    "HASH_CHAIN 0x03 0xba7816 EQUAL",
     "",
-    "1 IF 1 REPEAT ENDIF END_REPEAT",
-    "",
-    "UNBALANCED_CONDITIONAL",
-    "ENDIF may not close a branch opened outside the loop"
+    "OK",
+    "OpHashChain tag 3 is SHA-256, cut to the width of x"
   ],
   [
+    "0x4c 0x56 0x0101010101010101010101010101010100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002020202020202020202020202020202020200000000 0x10 0x07070707070707070707070707070707 0 3 2 3",
+    "HASH_CHAIN 0x10 0x14dd7413ddac04848fe9857da374d0cc EQUAL",
     "",
-    "1 1 REPEAT 1",
+    "OK",
+    "OpHashChain chain mode writes index + j into the last 4 prefix bytes, as SLH-DSA sets the hash address"
+  ],
+  [
+    "0x4c 0x56 0x0101010101010101010101010101010100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002020202020202020202020202020000000000000000 0x10 0x07070707070707070707070707070707 0x20 0x0808080808080808080808080808080809090909090909090909090909090909 5 2 3",
+    "HASH_CHAIN 0x10 0x7e65bd645d922499cb7923f54365637c EQUAL",
+    "",
+    "OK",
+    "OpHashChain tree mode writes height k+1 and index >> (k+1) into the last 8 prefix bytes, as SLH-DSA sets tree height and index"
+  ],
+  [
+    "0 'abc' 0 0 0 1",
+    "HASH_CHAIN 'abc' EQUAL",
+    "",
+    "OK",
+    "OpHashChain with zero steps returns x"
+  ],
+  [
+    "0 'abc' 0 0 1 4",
+    "HASH_CHAIN",
     "",
     "UNKNOWN_ERROR",
-    "OpRepeat needs a matching OpEndRepeat"
+    "OpHashChain rejects an unknown hash tag"
   ],
   [
-    "",
-    "0x02 0x0104 REPEAT END_REPEAT 1",
+    "0 0 0 0 1 1",
+    "HASH_CHAIN",
     "",
     "UNKNOWN_ERROR",
-    "Repeat count is capped at 1024"
+    "OpHashChain rejects an empty x"
   ],
   [
-    "",
-    "-1 REPEAT END_REPEAT 1",
+    "0 0x21 0x111111111111111111111111111111111111111111111111111111111111111111 0 0 1 1",
+    "HASH_CHAIN",
     "",
     "UNKNOWN_ERROR",
-    "Negative repeat count"
+    "OpHashChain rejects an x wider than 32 bytes"
   ],
   [
-    "",
-    "1 REPEAT 1 REPEAT 1 REPEAT 1 REPEAT 1 REPEAT END_REPEAT END_REPEAT END_REPEAT END_REPEAT END_REPEAT 1",
+    "0 'abc' 'xyz' 0 2 1",
+    "HASH_CHAIN",
     "",
     "UNKNOWN_ERROR",
-    "Loops nest at most 4 deep"
+    "OpHashChain siblings must be steps times the width of x"
+  ],
+  [
+    "'abc' 'abc' 0 0 1 1",
+    "HASH_CHAIN",
+    "",
+    "UNKNOWN_ERROR",
+    "OpHashChain chain mode needs a prefix of at least 4 bytes"
+  ],
+  [
+    "'abcdefg' 'abc' 'xyz' 0 1 1",
+    "HASH_CHAIN",
+    "",
+    "UNKNOWN_ERROR",
+    "OpHashChain tree mode needs a prefix of at least 8 bytes"
+  ],
+  [
+    "'abcd' 'abc' 0 0x05 0x0000000001 1 1",
+    "HASH_CHAIN",
+    "",
+    "UNKNOWN_ERROR",
+    "OpHashChain addresses must fit in 32 bits"
+  ],
+  [
+    "0 'abc' 0 -1 1 1",
+    "HASH_CHAIN",
+    "",
+    "UNKNOWN_ERROR",
+    "OpHashChain rejects a negative index"
   ],
   [
     "",
-    "0x02 0x0004 REPEAT 0x02 0x0004 REPEAT NOP END_REPEAT END_REPEAT 1",
+    "HASH_CHAIN",
     "",
-    "OP_COUNT",
-    "Every executed opcode counts towards the per-script operation limit"
+    "INVALID_STACK_OPERATION",
+    "OpHashChain errors on empty stack"
   ],
   [
     "0x10 0x00000000000000000100000000000000 0x10 0x00000000000000000100000000000000",
-    "QM31_MUL 0x10 0x02000000010000000000000000000000 EQUAL",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_MUL 0x10 0x02000000010000000000000000000000 EQUAL",
     "",
     "OK",
-    "OpQm31Mul: u^2 = 2 + i"
+    "OpFieldMul: u^2 = 2 + i"
   ],
   [
     "0x04 0xfeffff7f 0x04 0x02000000",
-    "QM31_ADD 0x04 0x01000000 EQUAL",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD 0x04 0x01000000 EQUAL",
     "",
     "OK",
-    "OpQm31Add reduces mod 2^31 - 1 and keeps M31 width"
+    "OpFieldAdd reduces mod 2^31 - 1 and keeps M31 width"
   ],
   [
     "0x04 0x01000000 0x04 0x02000000",
-    "QM31_SUB 0x04 0xfeffff7f EQUAL",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_SUB 0x04 0xfeffff7f EQUAL",
     "",
     "OK",
-    "OpQm31Sub computes second-from-top minus top"
+    "OpFieldSub computes second-from-top minus top"
   ],
   [
     "0x04 0x03000000 0x10 0x01000000020000000300000004000000",
-    "QM31_MUL 0x10 0x0300000006000000090000000c000000 EQUAL",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_MUL 0x10 0x0300000006000000090000000c000000 EQUAL",
     "",
     "OK",
-    "OpQm31Mul widens an M31 scalar to QM31"
+    "OpFieldMul widens an M31 scalar to QM31"
   ],
   [
     "0x04 0xffffff7f 0x04 0x01000000",
-    "QM31_ADD",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
-    "OpQm31Add rejects non-canonical limbs"
+    "OpFieldAdd rejects non-canonical limbs"
   ],
   [
     "0x03 0x010000 0x04 0x01000000",
-    "QM31_ADD",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
-    "OpQm31Add rejects operands that are not 4, 8 or 16 bytes"
+    "OpFieldAdd rejects operands that are not 4, 8 or 16 bytes"
   ],
   [
     "0x04 0x02000000",
-    "QM31_INV 0x04 0x00000040 EQUAL",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV 0x04 0x00000040 EQUAL",
     "",
     "OK",
-    "OpQm31Inv: 1/2 in M31 keeps M31 width"
+    "OpFieldInv: 1/2 in M31 keeps M31 width"
   ],
   [
     "0x10 0x00000000000000000100000000000000",
-    "QM31_INV 0x10 0x000000000000000066666666cccccc4c EQUAL",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV 0x10 0x000000000000000066666666cccccc4c EQUAL",
     "",
     "OK",
-    "OpQm31Inv: 1/u = (2 - i)u / 5"
+    "OpFieldInv: 1/u = (2 - i)u / 5"
   ],
   [
     "0x10 0x00000000000000000000000000000000",
-    "QM31_INV",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV",
     "",
     "UNKNOWN_ERROR",
-    "OpQm31Inv rejects zero"
+    "OpFieldInv rejects zero"
   ],
   [
     "",
-    "QM31_INV",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV",
     "",
     "INVALID_STACK_OPERATION",
-    "OpQm31Inv errors on empty stack"
+    "OpFieldInv errors on empty stack"
+  ],
+  [
+    "0x04 0x01000000 0x04 0x02000000",
+    "FIELD_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "Field opcodes fail until a field is defined"
+  ],
+  [
+    "0x01 0x00 0x01 0x00",
+    "0x01 0x01 0 FIELD_DEFINE FIELD_ADD 0x01 0x00 EQUAL",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldDefine rejects a modulus below 2"
+  ],
+  [
+    "0x02 0x0301",
+    "0x01 0x06 0x02 0x0202 FIELD_DEFINE FIELD_INV",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldInv pivots on the first nonzero entry and fails when it has no inverse"
+  ],
+  [
+    "0x02 0x0103",
+    "0x01 0x06 0x02 0x0202 FIELD_DEFINE FIELD_INV 0x02 0x0103 EQUAL",
+    "",
+    "OK",
+    "OpFieldInv works over a composite modulus when every pivot is invertible"
+  ],
+  [
+    "0x04 0x01000000 0x04 0x02000000",
+    "0 IF 0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE ENDIF FIELD_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldDefine in a branch that does not run defines nothing"
+  ],
+  [
+    "0x04 0x01000000 0x04 0x02000000",
+    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE 0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD 0x04 0x03000000 EQUAL",
+    "",
+    "OK",
+    "OpFieldDefine may be repeated"
+  ],
+  [
+    "",
+    "FIELD_DEFINE",
+    "",
+    "INVALID_STACK_OPERATION",
+    "OpFieldDefine errors on empty stack"
+  ],
+  [
+    "0x04 0xffffff7f 0x03 0x020102",
+    "FIELD_DEFINE",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldDefine rejects a truncated extension level"
+  ],
+  [
+    "0x08 0x0100000002000000 0x04 0x01000000",
+    "0x04 0xffffff7f 0 FIELD_DEFINE FIELD_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "Field operands must be as wide as a level of the defined field"
+  ],
+  [
+    "0x10 0x00000000000000000000000000000040 0x10 0x03000000000000000000000000000000",
+    "0x10 0xffffffffffffffffffffffffffffff7f 0 FIELD_DEFINE FIELD_MUL 0x10 0x01000000000000000000000000000040 EQUAL",
+    "",
+    "OK",
+    "Field arithmetic works for moduli above 64 bits"
+  ],
+  [
+    "0x10 0x03000000000000000000000000000000",
+    "0x10 0xffffffffffffffffffffffffffffff7f 0 FIELD_DEFINE FIELD_INV 0x10 0x55555555555555555555555555555555 EQUAL",
+    "",
+    "OK",
+    "OpFieldInv inverts modulo a large prime"
+  ],
+  [
+    "0x01 0x02",
+    "0x01 0x0f 0 FIELD_DEFINE FIELD_INV 0x01 0x08 EQUAL",
+    "",
+    "OK",
+    "A composite modulus is allowed and 2 is invertible modulo 15"
+  ],
+  [
+    "0x01 0x05",
+    "0x01 0x0f 0 FIELD_DEFINE FIELD_INV",
+    "",
+    "UNKNOWN_ERROR",
+    "OpFieldInv fails when no inverse exists"
   ],
   [
     "0x09 0x746573742064617461 0x20 0x4242424242424242424242424242424242424242424242424242424242424242",
@@ -1690,13 +1823,13 @@
     "0",
     "IF 0xdf ELSE 1 ENDIF",
     "",
-    "UNBALANCED_CONDITIONAL"
+    "OK"
   ],
   [
     "0",
     "IF 0xe0 ELSE 1 ENDIF",
     "",
-    "UNKNOWN_ERROR"
+    "OK"
   ],
   [
     "0",
@@ -4662,13 +4795,13 @@
     "1",
     "IF 0xe0 ELSE 1 ENDIF",
     "",
-    "UNKNOWN_ERROR"
+    "INVALID_STACK_OPERATION"
   ],
   [
     "1",
     "IF 0xe1 ELSE 1 ENDIF",
     "",
-    "UNKNOWN_ERROR"
+    "BAD_OPCODE"
   ],
   [
     "1",

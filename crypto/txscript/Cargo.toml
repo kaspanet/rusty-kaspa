@@ -25,6 +25,7 @@ ark-serialize.workspace = true
 ark-snark.workspace = true
 blake2.workspace = true
 blake2b_simd.workspace = true
+num-bigint.workspace = true
 blake3.workspace = true
 borsh.workspace = true
 cfg-if.workspace = true
@@ -69,6 +70,7 @@ getrandom_03 = { workspace = true, features = ["wasm_js"] }
 risc0-zkvm-platform = { workspace = true, features = ["export-syscalls"] }
 
 [dev-dependencies]
+ark-ff.workspace = true
 bytemuck.workspace = true
 criterion.workspace = true
 rayon.workspace = true
