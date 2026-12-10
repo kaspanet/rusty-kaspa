@@ -1,10 +1,14 @@
 //! Conflict zone coloring store: per-block k-coloring data of a
 //! conflict zone, keyed by (conflict genesis, k, pov, free search).
+//! Inserting a conflict registers the version id its evaluator allocated
+//! and passed down, which the UMC tree later publishes under.
 
-use std::{cell::RefCell, collections::HashMap, fmt, sync::Arc};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::{fmt, sync::Arc};
 
 use kaspa_consensus_core::{BlueWorkType, KType, blockhash::BlockHashes};
-use kaspa_database::prelude::{BatchDbWriter, CachePolicy, CachedDbAccess, DB};
+use kaspa_database::prelude::{BatchDbWriter, CachePolicy, CachedDbAccess, DB, VersionMap};
 use kaspa_database::{
     prelude::{DbKey, StoreError},
     registry::DatabaseStorePrefixes,
@@ -71,7 +75,12 @@ impl MemSizeEstimator for ColoringData {
 }
 
 pub struct MemoryConflictZoneColoringStore {
+    /// Coloring data of each inserted key.
     coloring_map: RefCell<HashMap<ConflictZoneColoringKey, Arc<ColoringData>>>,
+    /// Registered version id of each inserted conflict, mirroring the DB map.
+    versions: RefCell<HashMap<ConflictZoneColoringKey, u64>>,
+    /// Next version id this store hands out.
+    next_version_id: Cell<u64>,
 }
 
 impl MemoryConflictZoneColoringStore {
@@ -153,14 +162,50 @@ impl PartialEq for ConflictZoneColoringKey {
 }
 
 pub trait ConflictZoneColoringStore {
-    fn insert(&self, key: ConflictZoneColoringKey, data: Arc<ColoringData>) -> Result<(), StoreError>;
+    /// Reserve the next version id for a conflict about to be inserted. The
+    /// id becomes durable with the batch that registers it; a reserved id
+    /// whose batch never commits is handed out again after a restart.
+    fn allocate_version(&self) -> Result<u64, StoreError>;
+
+    /// Add the coloring data of `key`, registered at the caller-supplied
+    /// `version` (from `allocate_version`), to `batch`: the coloring entry and
+    /// the registration commit together. A key that already has data is
+    /// `KeyAlreadyExists`. Nothing is durable until [`Self::commit`] takes the
+    /// batch.
+    fn insert_into(
+        &self,
+        batch: &mut WriteBatch,
+        key: ConflictZoneColoringKey,
+        data: Arc<ColoringData>,
+        version: u64,
+    ) -> Result<(), StoreError>;
+
+    /// Make a batch durable, with everything `insert_into` added to it.
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError>;
+
+    /// Insert the coloring data of `key` in a batch of its own: `insert_into`
+    /// followed by `commit`.
+    fn insert(&self, key: ConflictZoneColoringKey, data: Arc<ColoringData>, version: u64) -> Result<(), StoreError> {
+        let mut batch = WriteBatch::default();
+        self.insert_into(&mut batch, key, data, version)?;
+        self.commit(batch)
+    }
+
     fn delete(&self, key: ConflictZoneColoringKey) -> Result<(), StoreError>;
     fn delete_rooted_range(&self, batch: &mut WriteBatch, hash: Hash) -> Result<u32, StoreError>;
 }
 
 impl MemoryConflictZoneColoringStore {
     pub fn new(coloring_map: RefCell<HashMap<ConflictZoneColoringKey, Arc<ColoringData>>>) -> Self {
-        Self { coloring_map }
+        Self { coloring_map, versions: RefCell::new(HashMap::new()), next_version_id: Cell::new(0) }
+    }
+
+    /// Version id registered for `key`; `None` when it was never inserted.
+    /// Test introspection: production reads registrations through the version
+    /// map, never directly.
+    #[cfg(test)]
+    pub fn registered_version(&self, key: &ConflictZoneColoringKey) -> Option<u64> {
+        self.versions.borrow().get(key).copied()
     }
 }
 
@@ -183,9 +228,31 @@ impl ConflictZoneColoringStoreReader for MemoryConflictZoneColoringStore {
 }
 
 impl ConflictZoneColoringStore for MemoryConflictZoneColoringStore {
-    fn insert(&self, key: ConflictZoneColoringKey, data: Arc<ColoringData>) -> Result<(), StoreError> {
+    fn allocate_version(&self) -> Result<u64, StoreError> {
+        let version = self.next_version_id.get();
+        self.next_version_id.set(version + 1);
+        Ok(version)
+    }
+
+    fn insert_into(
+        &self,
+        _batch: &mut WriteBatch,
+        key: ConflictZoneColoringKey,
+        data: Arc<ColoringData>,
+        version: u64,
+    ) -> Result<(), StoreError> {
+        if self.coloring_map.borrow().contains_key(&key) {
+            return Err(StoreError::KeyAlreadyExists(key.to_string()));
+        }
+        // The store has no database: the insert applies at once, and the
+        // batch carries nothing for it.
+        self.versions.borrow_mut().insert(key.clone(), version);
         self.coloring_map.borrow_mut().insert(key, data);
 
+        Ok(())
+    }
+
+    fn commit(&self, _batch: WriteBatch) -> Result<(), StoreError> {
         Ok(())
     }
 
@@ -205,27 +272,22 @@ impl ConflictZoneColoringStore for MemoryConflictZoneColoringStore {
 pub struct DbConflictZoneColoringStore {
     db: Arc<DB>,
     access: CachedDbAccess<ConflictZoneColoringKey, Arc<ColoringData>>,
+    /// Version ids registered at insert; shares the namespaces with the UMC
+    /// tree's anchor map.
+    versions: VersionMap<ConflictZoneColoringKey>,
 }
 
 impl DbConflictZoneColoringStore {
-    pub fn new(db: Arc<DB>, cache_policy: CachePolicy) -> Self {
+    pub fn new(db: Arc<DB>, cache_policy: CachePolicy, versions: VersionMap<ConflictZoneColoringKey>) -> Self {
         // The DB prefix (80) and key layout are unchanged; only the value type
         // (and its layout) changed in place.
         let prefix = DatabaseStorePrefixes::DagKnight.as_ref().to_vec();
-        Self { db: Arc::clone(&db), access: CachedDbAccess::new(db, cache_policy, prefix) }
+        Self { db: Arc::clone(&db), access: CachedDbAccess::new(db, cache_policy, prefix), versions }
     }
 
-    pub fn insert_batch(
-        &self,
-        batch: &mut WriteBatch,
-        key: ConflictZoneColoringKey,
-        data: Arc<ColoringData>,
-    ) -> Result<(), StoreError> {
-        if self.access.has(key.clone())? {
-            return Err(StoreError::KeyAlreadyExists(key.to_string()));
-        }
-        self.access.write(BatchDbWriter::new(batch), key, data)?;
-        Ok(())
+    /// The version map this store registers inserted conflicts through.
+    pub fn versions(&self) -> &VersionMap<ConflictZoneColoringKey> {
+        &self.versions
     }
 
     pub fn delete_batch(&self, batch: &mut WriteBatch, key: ConflictZoneColoringKey) -> Result<(), StoreError> {
@@ -248,12 +310,30 @@ impl ConflictZoneColoringStoreReader for DbConflictZoneColoringStore {
 }
 
 impl ConflictZoneColoringStore for DbConflictZoneColoringStore {
-    fn insert(&self, key: ConflictZoneColoringKey, data: Arc<ColoringData>) -> Result<(), StoreError> {
+    fn allocate_version(&self) -> Result<u64, StoreError> {
+        self.versions.reserve()
+    }
+
+    /// The has-check runs before anything is staged, so a rejected insert adds
+    /// nothing to the batch. The read cache takes the entry as soon as it is
+    /// staged, as every store does, so a caller whose commit then fails must
+    /// stop rather than keep reading the store. The registration enters the
+    /// version cache through its first read.
+    fn insert_into(
+        &self,
+        batch: &mut WriteBatch,
+        key: ConflictZoneColoringKey,
+        data: Arc<ColoringData>,
+        version: u64,
+    ) -> Result<(), StoreError> {
         if self.access.has(key.clone())? {
             return Err(StoreError::KeyAlreadyExists(key.to_string()));
         }
-        let mut batch = WriteBatch::default();
-        self.access.write(BatchDbWriter::new(&mut batch), key, data)?;
+        self.access.write(BatchDbWriter::new(batch), key.clone(), data)?;
+        self.versions.register_into(&mut BatchDbWriter::new(batch), &key, version)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
         self.db.write(batch)?;
         Ok(())
     }
@@ -312,6 +392,12 @@ impl ConflictZoneColoringStore for DbConflictZoneColoringStore {
 mod tests {
     use super::*;
 
+    /// Version map over `db` with the production namespaces.
+    fn versions_map(db: &Arc<DB>) -> VersionMap<ConflictZoneColoringKey> {
+        use kaspa_database::prelude::VersionNamespaces;
+        VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16)
+    }
+
     #[test]
     fn test_dagknight_key_encodes_free_search_flag() {
         use kaspa_hashes::Hash;
@@ -366,7 +452,7 @@ mod tests {
         // Create a temporary RocksDB
         let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
 
-        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16));
+        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
 
         let root: Hash = 0xAA_u64.into();
         let pov: Hash = 0xBB_u64.into();
@@ -395,9 +481,11 @@ mod tests {
         let key1 = ConflictZoneColoringKey::new(root, pov, k1, false);
         let key2 = ConflictZoneColoringKey::new(root, pov, k2, false);
 
-        // Insert both into the DB-backed store
-        store.insert(key1.clone(), Arc::new(cd1)).expect("insert k1");
-        store.insert(key2.clone(), Arc::new(cd2)).expect("insert k2");
+        // Insert both into the DB-backed store, each at its allocated version
+        let v1 = store.allocate_version().expect("allocate k1");
+        store.insert(key1.clone(), Arc::new(cd1), v1).expect("insert k1");
+        let v2 = store.allocate_version().expect("allocate k2");
+        store.insert(key2.clone(), Arc::new(cd2), v2).expect("insert k2");
 
         // Read them back and verify isolation
         let read1 = store.get_data(key1).expect("read k1");
@@ -405,5 +493,111 @@ mod tests {
 
         assert_eq!(read1.blue_score, 10);
         assert_eq!(read2.blue_score, 20);
+    }
+
+    /// A DB insert persists the caller-supplied version: the raw map entry
+    /// holds it, its id marker exists, allocation is monotonic, a duplicate
+    /// insert is the unchanged error and marks no id, and a map reopened over
+    /// the same database resolves the same id.
+    #[test]
+    fn test_db_insert_registers_given_version_id() {
+        use kaspa_database::prelude::{CachePolicy, ConnBuilder};
+
+        let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
+
+        assert_eq!(store.allocate_version().unwrap(), 0, "allocation is monotonic from zero");
+        let id = store.allocate_version().unwrap();
+        assert_eq!(id, 1);
+
+        let key = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(2), 4, false);
+        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 4));
+        store.insert(key.clone(), data, id).expect("insert");
+
+        assert_eq!(store.versions().get(&key).expect("registration read").expect("registered id"), id);
+        let entries: u8 = DatabaseStorePrefixes::DagKnightConflictZoneVersions.into();
+        let mut raw = vec![entries];
+        raw.extend_from_slice(key.as_ref());
+        assert_eq!(db.get(raw).unwrap().unwrap(), id.to_be_bytes());
+        let counter: u8 = DatabaseStorePrefixes::DagKnightConflictZoneCounter.into();
+        let mut marker = vec![counter];
+        marker.extend_from_slice(&id.to_be_bytes());
+        assert!(db.get(marker).unwrap().is_some_and(|value| value.is_empty()), "the id marker rides the insert batch");
+
+        // A duplicate insert is the unchanged error and marks no id.
+        let again = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 4));
+        let error = store.insert(key.clone(), again, id + 5).unwrap_err();
+        assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
+        let mut rejected = vec![counter];
+        rejected.extend_from_slice(&(id + 5).to_be_bytes());
+        assert_eq!(db.get(rejected).unwrap(), None, "a rejected insert marks no id");
+
+        // A map reopened over the same database resolves the same id.
+        assert_eq!(versions_map(&db).get(&key).unwrap(), Some(id));
+    }
+
+    /// `insert_into` rides the caller's batch with the given version, and
+    /// `commit` makes it durable: nothing is visible before the commit, and
+    /// the committed registration resolves at that version.
+    #[test]
+    fn test_db_insert_into_registers_with_callers_batch() {
+        use kaspa_database::prelude::CachePolicy;
+        use kaspa_database::prelude::ConnBuilder;
+
+        let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
+
+        let id = store.allocate_version().unwrap();
+        let key = ConflictZoneColoringKey::new(Hash::from_u64_word(3), Hash::from_u64_word(4), 2, true);
+        let mut batch = WriteBatch::default();
+        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        store.insert_into(&mut batch, key.clone(), data, id).expect("insert_into");
+
+        assert_eq!(store.versions().get(&key).unwrap(), None, "nothing is visible before the batch commits");
+        assert!(!store.versions().is_cached(&key), "nothing is cached before the batch commits");
+        store.commit(batch).expect("commit");
+        assert_eq!(store.versions().get(&key).unwrap(), Some(id), "the committed registration resolves");
+    }
+
+    /// A key that already has data is `KeyAlreadyExists` with nothing added to
+    /// the batch.
+    #[test]
+    fn test_db_insert_into_rejects_an_existing_key() {
+        use kaspa_database::prelude::CachePolicy;
+        use kaspa_database::prelude::ConnBuilder;
+
+        let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
+        let key = ConflictZoneColoringKey::new(Hash::from_u64_word(3), Hash::from_u64_word(4), 2, true);
+        let data = || Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let id = store.allocate_version().unwrap();
+        store.insert(key.clone(), data(), id).expect("insert");
+
+        let mut batch = WriteBatch::default();
+        let error = store.insert_into(&mut batch, key.clone(), data(), id + 5).unwrap_err();
+        assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
+        assert_eq!(store.versions().get(&key).unwrap(), Some(id), "the first registration stands");
+    }
+
+    /// A memory insert registers the given version without advancing the
+    /// counter: allocation advances it, an insert claims the version, a second
+    /// insert of the key is refused, and ids increase across keys.
+    #[test]
+    fn test_memory_insert_registers_version_id() {
+        let store = MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()));
+        let first = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(2), 4, false);
+        let second = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(3), 4, false);
+        let data = || Arc::new(ColoringData::new_with_selected_parent(Hash::from_u64_word(9), 4));
+
+        let id = store.allocate_version().unwrap();
+        store.insert(first.clone(), data(), id).unwrap();
+        assert!(matches!(store.insert(first.clone(), data(), id + 5), Err(StoreError::KeyAlreadyExists(_))), "a re-insert is refused");
+        assert_eq!(store.registered_version(&first), Some(id), "the first registration stands");
+
+        let next = store.allocate_version().unwrap();
+        assert_eq!(next, id + 1, "inserting advanced no id; only allocation does");
+        store.insert(second.clone(), data(), next).unwrap();
+        assert_eq!(store.registered_version(&second), Some(next), "ids increase across keys");
+        assert_eq!(store.registered_version(&first), Some(id), "the first registration stands");
     }
 }

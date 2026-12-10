@@ -10,7 +10,7 @@ use kaspa_consensus_core::{
     BlockHashSet, BlueWorkType, HashMapCustomHasher, KType,
     blockhash::{self, BlockHashes},
 };
-use kaspa_database::prelude::{StoreError, StoreResultUnitExt};
+use kaspa_database::prelude::StoreError;
 use kaspa_hashes::Hash;
 
 use crate::{
@@ -125,10 +125,13 @@ impl<
         self.coloring_store.has(key).unwrap()
     }
 
+    /// Commit the coloring of an uncolored block, allocating the conflict's
+    /// version id at this evaluation point. Callers check `has` first: the
+    /// store refuses a key that already has data.
     pub fn insert(&self, pov_hash: Hash, coloring: Arc<ColoringData>) -> Result<(), StoreError> {
         let key = self.get_key(pov_hash);
-
-        self.coloring_store.insert(key, coloring)
+        let version = self.coloring_store.allocate_version()?;
+        self.coloring_store.insert(key, coloring, version)
     }
 
     fn get_key(&self, pov_hash: Hash) -> ConflictZoneColoringKey {
@@ -501,7 +504,6 @@ impl<
                     cg_work, // Historical max work: the max work of any single block in the inclusive past of the current block. Set using max(own_work, max_past_work)
                 )),
             )
-            .idempotent()
             .unwrap();
         }
     }
@@ -596,7 +598,7 @@ impl<
 
                 let current_gd = self.find_selected_anchor(parents, self.k, nca, Some(current_hash));
 
-                self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
+                self.insert(current_hash, Arc::new(current_gd)).unwrap();
             });
 
         // Opportunistically cleanup unused locks after zone fill

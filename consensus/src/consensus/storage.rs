@@ -33,11 +33,19 @@ use crate::{
 
 use super::cache_policy_builder::CachePolicyBuilder as PolicyBuilder;
 use kaspa_consensus_core::{BlockHashSet, blockstatus::BlockStatus};
-use kaspa_database::{prelude::CachePolicy, registry::DatabaseStorePrefixes};
+use kaspa_database::{
+    prelude::{CachePolicy, VersionMap, VersionNamespaces},
+    registry::DatabaseStorePrefixes,
+};
 use kaspa_hashes::Hash;
 use kaspa_smt_store::processor::SmtStores;
 use parking_lot::RwLock;
 use std::{ops::DerefMut, sync::Arc};
+
+/// Entry-cache capacity of the shared conflict-zone version map: registrations
+/// arrive one per inserted conflict, so recent ones stay cached while older
+/// entries fall back to the database.
+const ANCHOR_CACHE_ENTRIES: usize = 256;
 
 pub struct ConsensusStorage {
     // DB
@@ -270,7 +278,13 @@ impl ConsensusStorage {
 
         // TODO[DK]: Small cache policy for dagknight data; this can be tuned via perf params later
         let coloring_builder = PolicyBuilder::new().bytes_budget(scaled(5_000_000)).tracked_bytes();
-        let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build()));
+        // One conflict-zone version map hands out the ids the coloring store
+        // registers its conflicts under.
+        let coloring_store = Arc::new(DbConflictZoneColoringStore::new(
+            db.clone(),
+            coloring_builder.build(),
+            VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, ANCHOR_CACHE_ENTRIES),
+        ));
         let umc_persistence_store = Arc::new(DbUmcCascadeStore::new(db.clone(), CachePolicy::Count(256)));
 
         Arc::new(Self {
