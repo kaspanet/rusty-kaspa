@@ -1357,10 +1357,10 @@ mod tests {
         assert_eq!(ranks[&dag.side2[0]], 0);
     }
 
-    /// Sides of lengths 1 and 5 rank 2 and 0: the domain caps at m+1=1 and drops the rank-2 side
+    /// Sides of lengths 1 and 6 rank 2 and 0: the domain caps at m+1=1 and drops the rank-2 side
     #[test]
     fn test_rank_domain_caps_at_m_plus_one() {
-        let dag = RankDag::new(1, 5);
+        let dag = RankDag::new(1, 6);
         let ranked = dag.rank_sides();
         assert_eq!(ranked.len(), 1, "a side ranked beyond m+1 is excluded");
         assert_eq!(ranked[0], (dag.side2[0], 0));
