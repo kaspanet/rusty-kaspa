@@ -6,8 +6,6 @@ use std::sync::Arc;
 
 use criterion::{Criterion, SamplingMode, black_box, criterion_group, criterion_main};
 use kaspa_consensus_core::{KType, blockhash::ORIGIN, header::Header};
-use kaspa_database::create_temp_db;
-use kaspa_database::prelude::{ConnBuilder, VersionMap, VersionNamespaces};
 use kaspa_hashes::Hash;
 use kaspa_math::Uint192;
 use parking_lot::RwLock;
@@ -24,12 +22,13 @@ use kaspa_consensus::{
         dagknight::{
             DagknightCounters,
             protocol::DagknightExecutor,
-            umc_cascade_persistence::MemoryUmcCascadeStore,
             umc_tree::{Capacities, UmcTreeStores},
         },
         reachability::tests::{DagBlock, DagBuilder},
     },
 };
+use kaspa_database::create_temp_db;
+use kaspa_database::prelude::{ConnBuilder, VersionMap, VersionNamespaces};
 
 /// Block data used for tie-breaking benchmarks.
 #[derive(Clone)]
@@ -115,7 +114,6 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
         reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
         relations_store: Arc::new(RwLock::new(relations.clone())),
         counters: Arc::new(DagknightCounters::new()),
-        umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
         umc_tree_store: tree_store,
     };
 
@@ -137,7 +135,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
         builder.add_block_with_selected_parent(DagBlock::new(block.hash, block.parents.clone()), block.selected_parent);
     }
 
-    // Run dagknight on tips — this triggers tie_breaking internally
+    // Run dagknight on tips; this triggers tie_breaking internally
     let dk_data = dk_executor.dagknight(&tips);
 
     (dk_data.selected_parent, dk_data.conflict_ordered_parents.len())

@@ -511,35 +511,10 @@ fn print_stats(src_consensus: &Consensus, hashes: &[Hash], delay: f64, bps: f64,
     info!("[Average stats of generated DAG] blues: {blues_mean}, reds: {reds_mean}, parents: {parents_mean}, txs: {txs_mean}");
     let snapshot = src_consensus.dagknight_counters().snapshot();
     info!(
-        "[UMC cascade] calls={}, total_flips={}, max_flips={}, avg_flips={:.2}, \
-          total_voting_blocks={}, avg_blocks={:.1}",
+        "[UMC tree vote] calls={}, total_voting_blocks={}, avg_blocks={:.1}",
         snapshot.total_calls,
-        snapshot.total_cascade_flips,
-        snapshot.max_cascade_flips,
-        snapshot.avg_flips_per_call(),
         snapshot.total_voting_blocks,
         snapshot.avg_voting_blocks_per_call(),
-    );
-    #[cfg(feature = "baseline-debugging")]
-    info!(
-        "[UMC cascade baseline] baseline_accepted_cascade_rejected={} ({:.2}%), \
-          baseline_rejected_cascade_accepted={} ({:.2}%)",
-        snapshot.baseline_true_cascade_false,
-        snapshot.baseline_true_cascade_false_percentage(),
-        snapshot.baseline_false_cascade_true,
-        snapshot.baseline_false_cascade_true_percentage(),
-    );
-    let total_umc_calls = snapshot.checkpoint_from_checkpoint + snapshot.checkpoint_from_scratch;
-    info!(
-        "[UMC checkpoint] total_calls={}, from_checkpoint={}, from_scratch={}, hit_rate={:.1}%, \
-          estimated_effort_saved={}, estimated_effort_total={}, effort_saved={:.1}%",
-        total_umc_calls,
-        snapshot.checkpoint_from_checkpoint,
-        snapshot.checkpoint_from_scratch,
-        snapshot.checkpoint_hit_rate(),
-        snapshot.checkpoint_estimated_effort_saved,
-        snapshot.checkpoint_estimated_effort_total,
-        snapshot.checkpoint_effort_saved(),
     );
     num_txs
 }

@@ -40,7 +40,8 @@ pub use stores::{Capacities, UmcTreeStores};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the
 /// key built from them, a one-leaf state published under a registered key, and
-/// database rigs for code that both inserts colorings and publishes states.
+/// database rigs for code that publishes states, with or without a coloring
+/// store beside the tree.
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::sync::Arc;
@@ -85,6 +86,15 @@ pub(crate) mod test_support {
         let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at }, never);
         builder.append_leaf(0);
         builder.publish()
+    }
+
+    /// A UMC tree facade over its own temporary database and version map, with
+    /// the production cache capacities. The caller drops the returned lifetime
+    /// after everything built on the facade.
+    pub(crate) fn test_facade() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>) {
+        let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)))
     }
 
     /// A UMC tree facade and a committed coloring store over one temporary

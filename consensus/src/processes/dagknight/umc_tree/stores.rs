@@ -73,6 +73,14 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         }
     }
 
+    /// Reserve the next id off the shared image, in memory only, for a working
+    /// tree that may never publish. Nothing is durable until a batch carrying
+    /// the id commits, so an id nothing publishes under is handed out again
+    /// after a restart.
+    pub fn reserve_id(&self) -> StoreResult<u64> {
+        self.db.reserve_id()
+    }
+
     /// Enter a published state into both caches. Eviction is a pure drop
     /// because the database copy is durable.
     fn write_through(&self, k: KType, publish: &PublishedVersion<T, S>) {

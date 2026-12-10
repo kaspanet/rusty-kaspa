@@ -6,8 +6,6 @@ use kaspa_core::debug;
 use kaspa_hashes::Hash;
 use parking_lot::RwLock;
 
-#[cfg(feature = "baseline-debugging")]
-use crate::processes::dagknight::umc_baseline::BaselineUmcVoter;
 use crate::processes::dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext};
 
 use crate::{
@@ -27,10 +25,9 @@ use crate::{
             manager::ConflictZoneManager,
             rank_search::RankSearcher,
             tie_breaking::{DagknightTieBreaker, TieBreakContext, TieBreaker},
-            umc_cascade::SegmentTreeUmcVoter,
-            umc_cascade_persistence::{UmcCascadeStore, UmcCascadeStoreReader},
             umc_tree::UmcTreeStores,
-            umc_voting::CascadeResult,
+            umc_tree_voter::{TreeUmcVoter, umc_deficit_work},
+            umc_voting::VoteResult,
         },
         reachability::relations::FutureIntersectRelations,
     },
@@ -92,15 +89,12 @@ pub struct DagknightExecutor<
     C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
-    E: UmcCascadeStoreReader + Clone + 'static,
     R: ReachabilityStoreReader + Clone,
 > {
     pub genesis_hash: Hash,
     pub coloring_store: Arc<C>,
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
-    pub umc_persistence_store: Arc<E>,
-    /// The consensus-wide UMC tree facade: committed fills publish each colored block's state through it.
     pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     pub reachability_service: MTReachabilityService<R>,
     pub counters: Arc<DagknightCounters>,
@@ -116,9 +110,8 @@ impl<
     C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
-    E: UmcCascadeStore + Clone,
     R: ReachabilityStoreReader + Clone,
-> DagknightExecutor<C, O, D, E, R>
+> DagknightExecutor<C, O, D, R>
 {
     pub fn dagknight(&self, parents: &[Hash]) -> DagknightData {
         /*
@@ -234,38 +227,23 @@ impl<
         panic!("")
     }
 
-    /// Baseline UMC cascade voting: naive reference impl of paper Algorithm 6 (work-weighted),
-    /// used to cross-check `SegmentTreeUmcVoter` (see the comparison in
-    /// `select_parent_from_k_colouring`).
-    #[cfg(feature = "baseline-debugging")]
-    fn baseline_umc_cascade_voting(
+    /// UMC voting over the UMC tree: the vote resumes the virtual selected
+    /// parent's published state and applies the virtual mergeset over it.
+    fn umc_tree_voting(
         &self,
         conflict_genesis: Hash,
         subgroup: &[Hash],
-        virtual_cd: ColoringData,
+        virtual_cd: &ColoringData,
         k: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
-    ) -> CascadeResult {
-        let voter = BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone());
-        let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd: &virtual_cd, k, coloring_reader: conflict_zone_manager };
-        voter.vote(&ctx)
-    }
-
-    /// UMC Cascade Voting using chain-based segment tree
-    fn umc_cascade_voting(
-        &self,
-        conflict_genesis: Hash,
-        subgroup: &[Hash],
-        virtual_cd: ColoringData,
-        k: KType,
-        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
-    ) -> CascadeResult {
-        let voter = SegmentTreeUmcVoter::new(
+    ) -> VoteResult {
+        let voter = TreeUmcVoter::new(
             self.headers_store.clone(),
-            self.umc_persistence_store.clone(),
             self.reachability_service.clone(),
+            self.umc_tree_store.clone(),
+            umc_deficit_work(k, conflict_genesis, &self.headers_store),
         );
-        let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd: &virtual_cd, k, coloring_reader: conflict_zone_manager };
+        let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
         voter.vote(&ctx)
     }
 
@@ -370,9 +348,7 @@ impl<
     }
 
     /// Applies a coloring to the conflict zone, and determines if the
-    /// coloring represents a majority over "g" only (as opposed to full UMC).
-    /// Returns whether the side qualifies at `k_to_check`.
-    /// TODO[DK]: Implement full UMC cascade voting after coloring
+    /// coloring represents a majority over "g" (UMC vote over the UMC tree).
     fn select_parent_from_k_colouring(
         &self,
         conflict_genesis: Hash,
@@ -385,50 +361,12 @@ impl<
         // group's NCA, so the anchor is constrained to the agreeing ancestors.
         let virtual_cd = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca), None);
 
-        let cascade_result =
-            self.umc_cascade_voting(conflict_genesis, &group.subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
+        let vote_result =
+            self.umc_tree_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
 
-        #[cfg(feature = "baseline-debugging")]
-        {
-            // Compare baseline (per-blue recursive) against cascade (global virtual score)
-            // These use different acceptance criteria and are not expected to always agree.
-            // The baseline is Algorithm 6 from the paper; the cascade is the optimized implementation.
-            let baseline_result = self.baseline_umc_cascade_voting(
-                conflict_genesis,
-                &group.subgroup,
-                virtual_cd.clone(),
-                k_to_check,
-                conflict_zone_manager,
-            );
+        self.counters.record_vote_stats(vote_result.voting_blocks);
 
-            if baseline_result.virtual_score != cascade_result.virtual_score {
-                if baseline_result.accepted != cascade_result.accepted {
-                    self.counters.record_baseline_disagreement(baseline_result.accepted, cascade_result.accepted);
-                }
-
-                panic!(
-                    "BASELINE vs CASCADE SCORE DISAGREEMENT: k={}, conflict_genesis={:?}, baseline_score={}, \
-                     cascade_score={}, baseline_accepted={}, cascade_accepted={}, flips={}, voting_blocks={}",
-                    k_to_check,
-                    conflict_genesis,
-                    baseline_result.virtual_score,
-                    cascade_result.virtual_score,
-                    baseline_result.accepted,
-                    cascade_result.accepted,
-                    cascade_result.flips,
-                    cascade_result.voting_blocks
-                );
-            }
-        }
-
-        self.counters.record_cascade_stats(cascade_result.flips, cascade_result.voting_blocks);
-        self.counters.record_checkpoint_stats(
-            cascade_result.from_checkpoint,
-            cascade_result.estimated_effort_saved,
-            cascade_result.estimated_effort_total,
-        );
-
-        cascade_result.accepted
+        vote_result.accepted
     }
 }
 
@@ -665,7 +603,6 @@ mod tests {
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
     use kaspa_consensus_core::{BlueWorkType, HashMapCustomHasher};
-    use kaspa_database::utils::DbLifetime;
     use kaspa_math::Uint192;
     use parking_lot::lock_api::RwLock;
 
@@ -673,7 +610,6 @@ mod tests {
     use crate::model::stores::conflict_zone_coloring::DbConflictZoneColoringStore;
     use crate::model::stores::ghostdag::{GhostdagStore, GhostdagStoreReader};
     use crate::model::stores::headers::MemoryHeaderStore;
-    use crate::processes::dagknight::umc_cascade_persistence::MemoryUmcCascadeStore;
     use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::processes::ghostdag::protocol::GhostdagManager;
     use crate::processes::reachability::tests::r#gen::generate_complex_dag;
@@ -682,6 +618,7 @@ mod tests {
         processes::reachability::tests::{DagBlock, DagBuilder},
         test_helpers::generate_dot_with_chain,
     };
+    use kaspa_database::utils::DbLifetime;
 
     /// Block data parsed from a JSON fixture for conflict zone tie-breaking tests.
     struct TestBlock {
@@ -737,7 +674,6 @@ mod tests {
         coloring_ghostdag_store.insert(genesis_hash, Arc::new(coloring_gd_manager.genesis_ghostdag_data())).unwrap();
 
         let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
-
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -745,7 +681,6 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
-            umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
             umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
@@ -941,7 +876,6 @@ mod tests {
         topology_ghostdag_store.insert(genesis_hash, Arc::new(topology_gd_manager.genesis_ghostdag_data())).unwrap();
 
         let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
-
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -949,7 +883,6 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
-            umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
             umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
@@ -1021,7 +954,6 @@ mod tests {
         let headers_store = Arc::new(MemoryHeaderStore::new());
 
         let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
-
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -1029,7 +961,6 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
-            umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
             umc_tree_store: tree_store,
         };
 
@@ -1146,7 +1077,6 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
-            umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
             umc_tree_store: tree_store,
         };
 
@@ -1197,7 +1127,6 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
-            umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
             umc_tree_store: tree_store,
         };
 
@@ -1217,18 +1146,10 @@ mod tests {
 
     /// Executor over competing linear chain sides above a shared conflict genesis, with unit blue work per block: a side of length p opposite length q ranks max(0, q-p).
     struct RankDag {
-        executor: DagknightExecutor<
-            DbConflictZoneColoringStore,
-            MemoryHeaderStore,
-            MemoryRelationsStore,
-            MemoryUmcCascadeStore,
-            MemoryReachabilityStore,
-        >,
+        executor: DagknightExecutor<DbConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
         genesis: Hash,
         side1: Vec<Hash>,
         side2: Vec<Hash>,
-        /// Keeps the tree facade's database alive for the rig's lifetime;
-        /// declared last so it drops after the executor.
         _db_lifetime: DbLifetime,
     }
 
@@ -1290,7 +1211,6 @@ mod tests {
                 reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
                 relations_store: Arc::new(RwLock::new(relations_store)),
                 counters: Arc::new(DagknightCounters::new()),
-                umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
                 umc_tree_store: tree_store,
             };
             Self { executor, genesis, side1, side2, _db_lifetime: db_lifetime }
