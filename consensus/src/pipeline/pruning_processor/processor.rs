@@ -8,7 +8,6 @@ use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
-            conflict_zone_coloring::ConflictZoneColoringStore,
             ghostdag::{CompactGhostdagData, GhostdagStoreReader},
             headers::HeaderStoreReader,
             past_pruning_points::PastPruningPointsStoreReader,
@@ -504,14 +503,17 @@ impl PruningProcessor {
                 self.smt_metadata_store.delete_batch(&mut batch, current).unwrap();
 
                 // TODO[DK]: Revisit pruning for DagKnight data
-                // Prune the records rooted at this block (may be 0).
+                // Remove everything the conflict zone rooted at this block stored, if
+                // any: its colorings with their registrations, and the UMC states
+                // published under those registrations. The read caches follow once
+                // the batch commits.
                 // TODO[DK]: this can impact DK calls rooted at the current block in the case where the conflict genesis
                 // is already pruned but a new block (obviously should fail) would try to create a conflict.
                 // TODO[DK][Activation]: This PR makes no activation check here. The idea is that if the data isn't there,
                 // this is just a NOOP
-                let dk_deleted = self.coloring_store.delete_rooted_range(&mut batch, current).unwrap();
-                if dk_deleted > 0 {
-                    trace!("[PRUNE::DK] Root: {} | Count: {}", current, dk_deleted);
+                let dk_pruned = self.dagknight_stores.prune_rooted_into(&mut batch, current).unwrap();
+                if !dk_pruned.is_empty() {
+                    trace!("[PRUNE::DK] Root: {} | registrations: {}", current, dk_pruned.registrations.len());
                 }
 
                 if let Some(&affiliated_proof_level) = keep_relations.get(&current) {
@@ -577,6 +579,10 @@ impl PruningProcessor {
 
                 // Flush the batch to the DB
                 self.db.write(batch).unwrap();
+
+                if !dk_pruned.is_empty() {
+                    self.dagknight_stores.forget(&dk_pruned);
+                }
 
                 // Calling the drops explicitly after the batch is written in order to avoid possible errors.
                 drop(reachability_write);

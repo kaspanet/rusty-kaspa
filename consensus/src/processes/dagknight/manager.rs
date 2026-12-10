@@ -737,6 +737,7 @@ mod tests {
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
+    use crate::processes::dagknight::stores::DagKnightStores;
     use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::processes::dagknight::umc_tree::{
         LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores, VersionMetadata,
@@ -3124,6 +3125,56 @@ mod tests {
         let unit_work = SignedWork::from(calc_work(0x207fffff));
         let tree = &stores.tree_store;
         assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &[zone.g, zone.x], unit_work);
+    }
+
+    /// A pruned zone refills fresh: the whole-root prune through the DagKnight
+    /// stores empties the zone's registrations and their tree records in one
+    /// committed batch, and the forget empties the caches. Afterwards the
+    /// manager no longer has the block, its re-insert registers a fresh
+    /// strictly greater id and publishes a readable state under it, while the
+    /// old id reads as never published.
+    #[test]
+    fn pruned_zone_refills_fresh() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_merge_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service);
+
+        manager.fill_zone_data(&[zone.m]);
+
+        let pov = zone.a1;
+        let key = ConflictZoneColoringKey::new(zone.g, pov, 0, false);
+        let tree = &stores.tree_store;
+        let old_id = tree.resolve_anchor(&key).unwrap().expect("the fill registered the pov's id");
+        assert!(tree.metadata(0, old_id).unwrap().is_some(), "the fill published the pov's state");
+
+        // The pruning processor's rooted prune: one batch, one commit, then the
+        // caches are forgotten.
+        let dk = DagKnightStores::new(stores.coloring_store.clone(), stores.tree_store.clone());
+        let mut batch = rocksdb::WriteBatch::default();
+        let pruned = dk.prune_rooted_into(&mut batch, zone.g).unwrap();
+        assert_eq!(pruned.registrations.len(), 6, "every registration of the zone's root is pruned");
+        stores.db.write(batch).unwrap();
+        dk.forget(&pruned);
+
+        assert!(!manager.has(pov), "the pruned pov is gone");
+        assert_eq!(tree.resolve_anchor(&key).unwrap(), None, "the pruned key resolves to nothing");
+
+        manager.insert(pov, Arc::new(ColoringData::new_with_selected_parent(zone.a, 0))).unwrap();
+
+        let new_id = tree.resolve_anchor(&key).unwrap().expect("the re-insert registered a fresh id");
+        assert!(new_id > old_id, "the fresh id is strictly greater than the pruned one");
+        assert!(tree.metadata(0, new_id).unwrap().is_some(), "the re-insert published the pov's state");
+        assert!(tree.minimum_score(0, new_id).unwrap().is_some(), "the fresh state answers minimum_score");
+        assert_eq!(tree.metadata(0, old_id).unwrap(), None, "the old id resolves to nothing");
+        assert!(
+            matches!(tree.scores(0, old_id).unwrap_err(), StoreError::DataInconsistency(ref message) if message.contains("unknown umc version")),
+            "the old id reads as never published"
+        );
     }
 }
 

@@ -14,6 +14,7 @@
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
 //! shared with the coloring store; a read refills that map's own cache.
 
+use std::collections::HashSet;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -27,7 +28,7 @@ use super::cache::BoundedCache;
 use super::db::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata};
-use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringKey, PrunedRegistration};
 use crate::processes::dagknight::{AncestryProbe, OpenTree, TreeBuilder};
 
 /// Entry-count capacities of the facade's caches.
@@ -106,6 +107,34 @@ impl<T: Clone + Eq + Hash + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S>
     ) -> TreeBuilder<'a, T, S, Self> {
         TreeBuilder::begin(self, k, open, is_ancestor)
     }
+
+    /// Delete the records and the metadata of the pruned registrations' states
+    /// into `batch`. Records are deleted outright, not reference-counted: prune
+    /// only states no surviving state extends. Nothing becomes visible until
+    /// the caller's batch commits; call [`Self::forget_versions`] afterwards.
+    pub fn prune_versions_into(&self, batch: &mut WriteBatch, pruned: &[PrunedRegistration]) -> StoreResult<()> {
+        for registration in pruned {
+            self.db.prune_version_into(batch, registration.key.k, registration.version)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the given versions from both caches and clear the version map's entry
+    /// cache. Only valid after the batch that removed them committed: called earlier,
+    /// a read could refill a cache with rows the database still serves.
+    pub fn forget_versions(&self, versions: impl IntoIterator<Item = u64>) {
+        let dead: HashSet<u64> = versions.into_iter().collect();
+        if dead.is_empty() {
+            return;
+        }
+        let mut caches = self.caches.lock();
+        caches.nodes.remove_versions(|key| dead.contains(&key.version()));
+        caches.versions.remove_versions(|key| dead.contains(&key.version()));
+        // The map cache is cleared wholesale rather than per key: it is bounded,
+        // over-invalidation is safe, and per-key removal would need to
+        // reconstruct key objects the prune scan already discarded.
+        self.db.anchors.clear_entry_cache();
+    }
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for UmcTreeStores<T, S> {
@@ -162,13 +191,18 @@ mod tests {
 
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{ConnBuilder, DbKey, StoreError, VersionNamespaces};
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DbKey, StoreError, VersionNamespaces};
 
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
     use super::super::records::NodeCoord;
     use super::super::test_support::{AnchorInput, anchor_key, never, register};
     use crate::processes::dagknight::AppendableSegmentTreeApi;
+    use kaspa_database::registry::DatabaseStorePrefixes;
+
+    use kaspa_hashes::Hash;
+
+    use crate::model::stores::conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, DbConflictZoneColoringStore};
 
     type Facade = UmcTreeStores<u64, i64>;
 
@@ -779,5 +813,226 @@ mod tests {
         assert_eq!(stores.scores(0, old_id).unwrap(), leaf_scores(&[(10, 0)]));
         assert_eq!(stores.minimum_score(0, old_id).unwrap(), Some(0));
         assert_eq!(stores.scores(0, new_id).unwrap(), leaf_scores(&[(30, 0)]));
+    }
+
+    /// Forgetting nothing clears nothing: the caches keep what they hold, and
+    /// the version map's cache is not emptied.
+    #[test]
+    fn forget_versions_with_nothing_keeps_the_caches() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db, 100, 100, 4);
+        let v0 = publish_leaves(&stores, 0, None, 0, 0);
+        let key = anchor_key(AnchorInput { root: 1, pov: 1, k: 0 });
+        stores.register_version(key.clone()).unwrap();
+
+        stores.forget_versions([]);
+
+        assert!(stores.caches.lock().nodes.get(&NodeKey::new(stores.db.node_prefix, v0, 0, 0, 0)).is_some(), "the node cache stands");
+        assert!(
+            stores.caches.lock().versions.get(&VersionKey::new(stores.db.version_prefix, v0, 0)).is_some(),
+            "the metadata cache stands"
+        );
+        assert!(stores.db.anchors.is_cached(&key), "the version map's cache stands");
+    }
+
+    /// `forget_versions` drops the pruned versions from both facade caches:
+    /// until it runs the dead version's record still answers from the cache,
+    /// afterwards it reads as absent instead of stale, and the survivor keeps
+    /// answering.
+    #[test]
+    fn forget_versions_clears_the_caches() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db.clone(), 100, 100, 0);
+        let v0 = publish_leaves(&stores, 0, None, 0, 0);
+        let v1 = publish_leaves(&stores, 0, Some(v0), 1, 1);
+        // Warm the caches: point reads of both versions' own records.
+        assert!(stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().is_some());
+        assert!(stores.get_node(0, NodeRef { version: v1, h: 0, j: 1 }).unwrap().is_some());
+        {
+            let caches = stores.caches.lock();
+            assert!(caches.nodes.get(&NodeKey::new(stores.db.node_prefix, v0, 0, 0, 0)).is_some(), "v0's record is cached");
+            assert!(caches.versions.get(&VersionKey::new(stores.db.version_prefix, v0, 0)).is_some(), "v0's metadata is cached");
+        }
+
+        let pruned = [PrunedRegistration { key: anchor_key(AnchorInput { root: 1, pov: 1, k: 0 }), version: v0 }];
+        let mut batch = WriteBatch::default();
+        stores.prune_versions_into(&mut batch, &pruned).unwrap();
+        db.write(batch).unwrap();
+        assert!(
+            stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap().is_some(),
+            "the dead record still answers from the cache until forget_versions"
+        );
+
+        stores.forget_versions([v0]);
+        assert_eq!(
+            stores.get_node(0, NodeRef { version: v0, h: 0, j: 0 }).unwrap(),
+            None,
+            "the dead version reads as absent, not stale"
+        );
+        assert!(stores.get_node(0, NodeRef { version: v1, h: 0, j: 1 }).unwrap().is_some(), "the survivor answers");
+        assert!(stores.metadata(0, v1).unwrap().is_some(), "the survivor's metadata answers");
+    }
+
+    /// Number of raw database keys starting with `prefix`.
+    fn count_prefixed(db: &Arc<DB>, prefix: &[u8]) -> usize {
+        let mut iter = db.raw_iterator();
+        iter.seek(prefix);
+        let mut count = 0;
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
+            if !key.starts_with(prefix) {
+                break;
+            }
+            count += 1;
+            iter.next();
+        }
+        count
+    }
+
+    /// One published state's full read answer: leaf scores, root minimum and
+    /// qualification at a fixed deficit.
+    type StateSnapshot = (Vec<LeafScore<u64, i64>>, Option<i64>, bool);
+
+    fn read_state(tree: &Facade, k: KType, id: u64) -> StateSnapshot {
+        (tree.scores(k, id).unwrap(), tree.minimum_score(k, id).unwrap(), tree.qualifies(k, id, 0).unwrap())
+    }
+
+    /// The whole-root prune reclaims every namespace a conflict touched: one
+    /// batch carries the rooted delete and the tree reclaim, one commit makes
+    /// them durable, then the caches are forgotten. Afterwards the coloring and registration
+    /// namespaces hold the survivor root's entries only, the pruned ids keep
+    /// no markers and no tree keys, the survivor's states answer exactly as
+    /// before the prune, no cache serves a pruned record again, and a
+    /// re-registered key takes a fresh id whose state reads back clean.
+    #[test]
+    fn pruned_conflict_reclaims_every_namespace() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let anchors = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), anchors.clone()));
+        let tree = Arc::new(Facade::new(db.clone(), anchors, Capacities { nodes: 100, metadata: 100 }));
+        let k = 2;
+        // Register `key`'s coloring and publish a chained state under the id
+        // the registration allocated, exactly as a committed insert does.
+        let register_state = |key: ConflictZoneColoringKey, extends: Option<u64>, first: u64, last: u64| -> u64 {
+            let version = coloring.allocate_version().unwrap();
+            let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, k));
+            coloring.insert(key.clone(), data, version).unwrap();
+            let mut b = tree.begin(k, OpenTree { extends, publishes_at: version }, never);
+            for value in first..=last {
+                b.append_leaf(value);
+            }
+            b.publish().unwrap()
+        };
+
+        // Root a carries three chained states, root b (same k) two. Every
+        // publish takes the next id, so all their records sit in the caches.
+        let keys_a = [
+            anchor_key(AnchorInput { root: 0xAAAA, pov: 1, k }),
+            anchor_key(AnchorInput { root: 0xAAAA, pov: 2, k }),
+            anchor_key(AnchorInput { root: 0xAAAA, pov: 3, k }),
+        ];
+        let keys_b = [anchor_key(AnchorInput { root: 0xBBBB, pov: 4, k }), anchor_key(AnchorInput { root: 0xBBBB, pov: 5, k })];
+        let s1 = register_state(keys_a[0].clone(), None, 1, 2);
+        let s2 = register_state(keys_a[1].clone(), Some(s1), 3, 4);
+        let s3 = register_state(keys_a[2].clone(), Some(s2), 5, 6);
+        let x1 = register_state(keys_b[0].clone(), None, 10, 11);
+        let x2 = register_state(keys_b[1].clone(), Some(x1), 12, 13);
+
+        // Warm every cache: registrations, node records and metadata.
+        for id in [s1, s2, s3, x1, x2] {
+            assert!(!tree.scores(k, id).unwrap().is_empty());
+            assert!(tree.metadata(k, id).unwrap().is_some());
+        }
+        for key in keys_a.iter().chain(&keys_b) {
+            assert!(tree.resolve_anchor(key).unwrap().is_some());
+        }
+        assert!(
+            tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap().is_some(),
+            "a leaf record only root a's latest state has"
+        );
+        let survivor_before: Vec<StateSnapshot> = [x1, x2].iter().map(|&id| read_state(&tree, k, id)).collect();
+
+        // One batch, one commit, then the caches are forgotten.
+        let mut batch = WriteBatch::default();
+        let registrations = coloring.delete_rooted_range(&mut batch, Hash::from_u64_word(0xAAAA)).unwrap();
+        tree.prune_versions_into(&mut batch, &registrations).unwrap();
+        db.write(batch).unwrap();
+        coloring.forget_rooted(&registrations);
+        tree.forget_versions(registrations.iter().map(|registration| registration.version));
+
+        let dead: HashSet<u64> = [s1, s2, s3].into();
+        assert_eq!(
+            registrations.iter().map(|registration| registration.version).collect::<HashSet<_>>(),
+            dead,
+            "every root a registration is pruned at its id"
+        );
+
+        // The coloring and registration namespaces hold root b's entries only.
+        assert_eq!(count_prefixed(&db, &[u8::from(DatabaseStorePrefixes::DagKnight)]), keys_b.len(), "namespace 80");
+        assert_eq!(
+            count_prefixed(&db, &[u8::from(DatabaseStorePrefixes::DagKnightConflictZoneVersions)]),
+            keys_b.len(),
+            "namespace 85"
+        );
+
+        // The pruned ids keep no markers; root b's keep theirs.
+        let marker_of = |id: u64| {
+            let mut marker = vec![u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter)];
+            marker.extend_from_slice(&id.to_be_bytes());
+            marker
+        };
+        for id in [s1, s2, s3] {
+            assert_eq!(db.get(marker_of(id)).unwrap(), None, "marker of pruned id {id}");
+        }
+        for id in [x1, x2] {
+            assert!(db.get(marker_of(id)).unwrap().is_some_and(|value| value.is_empty()), "marker of surviving id {id}");
+        }
+
+        // No tree key of a pruned id remains: node and metadata keys both carry
+        // the version right after the prefix byte, so each namespace decodes
+        // to exactly root b's published ids.
+        let alive: HashSet<u64> = [x1, x2].into();
+        for prefix in [DatabaseStorePrefixes::DagKnightUmcNodes, DatabaseStorePrefixes::DagKnightUmcVersions] {
+            let prefix = u8::from(prefix);
+            let mut seen = HashSet::new();
+            let mut iter = db.raw_iterator();
+            iter.seek([prefix]);
+            while iter.valid() {
+                let Some(key) = iter.key() else { break };
+                if !key.starts_with(&[prefix]) {
+                    break;
+                }
+                seen.insert(u64::from_be_bytes(key[1..9].try_into().unwrap()));
+                iter.next();
+            }
+            iter.status().unwrap();
+            assert_eq!(seen, alive, "namespace {prefix} holds exactly root b's published ids");
+        }
+
+        // Root b's states answer exactly as before the prune.
+        for (i, &id) in [x1, x2].iter().enumerate() {
+            assert_eq!(&read_state(&tree, k, id), &survivor_before[i], "state of surviving id {id}");
+        }
+
+        // The caches are honest: no pruned key or record is served again.
+        for key in &keys_a {
+            assert_eq!(tree.resolve_anchor(key).unwrap(), None, "a pruned key resolves to nothing");
+        }
+        for (key, id) in keys_b.iter().zip([x1, x2]) {
+            assert_eq!(tree.resolve_anchor(key).unwrap(), Some(id), "a surviving key still resolves");
+        }
+        assert_eq!(tree.get_node(k, NodeRef { version: s3, h: 0, j: 4 }).unwrap(), None, "root a's own coordinate serves nothing");
+        assert!(tree.get_node(k, NodeRef { version: x1, h: 0, j: 0 }).unwrap().is_some(), "the survivor's leaf answers");
+
+        // A re-registration takes a fresh id, and a state published there
+        // reads back clean.
+        let fresh = tree.register_version(keys_a[0].clone()).unwrap();
+        assert!(fresh > x2, "the re-registration takes a new id");
+        let mut b = tree.begin(k, OpenTree { extends: None, publishes_at: fresh });
+        b.append_leaf(21);
+        b.append_leaf(22);
+        assert_eq!(b.publish().unwrap(), fresh);
+        assert_eq!(tree.scores(k, fresh).unwrap(), leaf_scores(&[(21, 0), (22, 0)]));
+        assert_eq!(tree.minimum_score(k, fresh).unwrap(), Some(0));
     }
 }

@@ -142,12 +142,12 @@ impl ConsensusServices {
         let dagknight_counters = Arc::<crate::processes::dagknight::DagknightCounters>::default();
         let dagknight_executor = DagknightExecutor {
             genesis_hash: params.genesis.hash,
-            coloring_store: storage.coloring_store.clone(),
+            coloring_store: storage.dagknight_stores.coloring_store().clone(),
             headers_store: storage.headers_store.clone(),
             relations_store: Arc::new(RwLock::new(relations_service.clone())),
             reachability_service: reachability_service.clone(),
             counters: dagknight_counters.clone(),
-            umc_tree_store: storage.umc_tree_store.clone(),
+            umc_tree_store: storage.dagknight_stores.umc_tree_store().clone(),
         };
 
         let coinbase_manager = CoinbaseManager::new(
