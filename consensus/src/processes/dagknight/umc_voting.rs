@@ -110,14 +110,7 @@ pub mod test_fixtures {
     }
 
     pub fn make_cd(sp: Hash, blues: Vec<Hash>, reds: Vec<Hash>, blue_score: u64) -> ColoringData {
-        ColoringData::new(
-            blue_score,
-            Default::default(),
-            sp,
-            BlockHashes::new(blues),
-            BlockHashes::new(reds),
-            Default::default(),
-        )
+        ColoringData::new(blue_score, Default::default(), sp, BlockHashes::new(blues), BlockHashes::new(reds), Default::default())
     }
 
     /// JSON shape of the UMC fixture zone in umc_fixture.json

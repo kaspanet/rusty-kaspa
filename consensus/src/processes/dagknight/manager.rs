@@ -271,7 +271,7 @@ impl<
             .map(|p| self.get_data(p).map(|cd| cd.historical_max_work).unwrap_or_else(|_| self.block_work(p)))
             .max()
             .unwrap_or_default();
-        let delta = Self::delta(q, u);
+        let gap_bound = Self::gap_bound(q, u);
 
         // Seed the incumbent with the highest-weight maximal parent (ties by larger hash first).
         // The candidate weight is W_k(a): the stored inclusive `blue_work` (own work
@@ -289,37 +289,46 @@ impl<
         // Outer heap over candidate anchors, keyed by W_k(a), ties by larger hash first.
         let mut heap: BinaryHeap<SortableBlock> = BinaryHeap::new();
         let mut seen: BlockHashSet = BlockHashSet::new();
-        for &a in &maximal {
-            if seen.insert(a) {
-                heap.push(SortableBlock { blue_work: self.get_blue_work(a).unwrap(), hash: a });
+        for &candidate_anchor in &maximal {
+            if seen.insert(candidate_anchor) {
+                heap.push(SortableBlock { blue_work: self.get_blue_work(candidate_anchor).unwrap(), hash: candidate_anchor });
             }
         }
 
         while let Some(&SortableBlock { blue_work: peak_work, .. }) = heap.peek() {
             // Global cutoff: even the best remaining candidate cannot beat the incumbent.
-            if peak_work + delta <= best_value {
+            if peak_work + gap_bound <= best_value {
                 break;
             }
-            let SortableBlock { hash: a, .. } = heap.pop().unwrap();
-            // Evaluate anchor a: form the packet from its open diamond, score W_k(a) + packet_work.
-            let candidate_blue_work = self.get_blue_work(a).unwrap();
-            let packet =
-                take_packet(self.root, a, &all_maximal, q, &*self.headers_store, &self.relations_store, &self.reachability_service);
+            let SortableBlock { hash: candidate_anchor, .. } = heap.pop().unwrap();
+            // Evaluate the candidate anchor: form the packet from its open diamond,
+            // score W_k(candidate) + packet_work.
+            let candidate_blue_work = self.get_blue_work(candidate_anchor).unwrap();
+            // TODO[DK]: Revisit to optimize for later
+            let packet = take_packet(
+                self.root,
+                candidate_anchor,
+                &all_maximal,
+                q,
+                &*self.headers_store,
+                &self.relations_store,
+                &self.reachability_service,
+            );
             let packet_work: BlueWorkType = packet.iter().copied().map(|x| self.block_work(x)).sum();
             let value = candidate_blue_work + packet_work;
             if value > best_value {
-                best_anchor = a;
+                best_anchor = candidate_anchor;
                 best_packet = packet;
                 best_value = value;
             }
 
             // Expansion gate (`W_k(a) − w(a) + Δ > best`): bound a's proper ancestors by
             // a's strict past — the inclusive `blue_work` minus the anchor's own work.
-            if candidate_blue_work - self.block_work(a) + delta <= best_value {
+            if candidate_blue_work - self.block_work(candidate_anchor) + gap_bound <= best_value {
                 continue;
             }
-            // Enqueue a's parents (filtered by agreement in committed mode).
-            for &p in self.relations_store.get_parents(a).unwrap().iter() {
+            // Enqueue the candidate anchor's parents (filtered by agreement in committed mode).
+            for &p in self.relations_store.get_parents(candidate_anchor).unwrap().iter() {
                 if self.agrees(p, nca) && seen.insert(p) {
                     heap.push(SortableBlock { hash: p, blue_work: self.get_blue_work(p).unwrap() });
                 }
@@ -332,7 +341,7 @@ impl<
     /// The guaranteed search-cutoff bound `Δ = q · u`, where `u` is the max individual work
     /// in the target's past (`max H(p)`). Every packet block lies in that past, so `q·u`
     /// bounds every packet's work exactly — no ρ slack or envelope check required.
-    fn delta(q: usize, u: BlueWorkType) -> BlueWorkType {
+    fn gap_bound(q: usize, u: BlueWorkType) -> BlueWorkType {
         u * q as u64
     }
 
@@ -388,7 +397,7 @@ impl<
         // Preserve consensus order of blues and reds. Packet and mergeset are assumed to beconstructed using reverse topological iteration.
         let blues = BlockHashes::new(std::iter::once(anchor).chain(packet.iter().rev().copied()).collect());
 
-        let reds: Vec<Hash> = mergeset.iter().rev().copied().filter(|x| x != &anchor && !blues.contains(x)).collect();
+        let reds: Vec<Hash> = mergeset.iter().rev().copied().filter(|x| !blues.contains(x)).collect();
 
         let anchor_cd = self.get_data(anchor).unwrap();
         // Inclusive record semantics (reference `score`): the record covers the whole blue set.
@@ -416,14 +425,7 @@ impl<
             .max()
             .unwrap_or_default();
 
-        ColoringData::new(
-            blue_score,
-            blue_work,
-            anchor,
-            BlockHashes::new(blues.to_vec()),
-            BlockHashes::new(reds),
-            historical_max_work,
-        )
+        ColoringData::new(blue_score, blue_work, anchor, BlockHashes::new(blues.to_vec()), BlockHashes::new(reds), historical_max_work)
     }
 
     pub fn is_free_search(&self) -> bool {
@@ -521,8 +523,6 @@ impl<
                 let nca = if self.free_search {
                     None
                 } else {
-                    // The block's own next chain ancestor above the root bounds its
-                    // agreeing-parent set (per-block NCA).
                     let next_chain_ancestor_of_current = self.reachability_service.get_next_chain_ancestor(current_hash, self.root);
                     Some(next_chain_ancestor_of_current)
                 };
@@ -556,7 +556,7 @@ impl<
             parents
         );
 
-        // All agreeing parents on the chain path towards one of the tips must have coloring data;
+        // All anchor candidates on the chain path towards one of the tips must have coloring data;
         // finding one without it means an error in processing and must be diagnosed.
         if let Some(&parent) = candidates
             .iter()
