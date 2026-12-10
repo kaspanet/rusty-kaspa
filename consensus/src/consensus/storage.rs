@@ -26,8 +26,14 @@ use crate::{
         virtual_state::{LkgVirtualState, VirtualStores},
     },
     processes::{
-        dagknight::umc_cascade_persistence::DbUmcCascadeStore, ghostdag::ordering::SortableBlock,
-        reachability::inquirer as reachability, relations,
+        dagknight::{
+            umc_cascade_persistence::DbUmcCascadeStore,
+            umc_tree::{Capacities, UmcTreeStores},
+            umc_voting::SignedWork,
+        },
+        ghostdag::ordering::SortableBlock,
+        reachability::inquirer as reachability,
+        relations,
     },
 };
 
@@ -64,6 +70,8 @@ pub struct ConsensusStorage {
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
     pub coloring_store: Arc<DbConflictZoneColoringStore>,
     pub umc_persistence_store: Arc<DbUmcCascadeStore>,
+    /// UMC tree facade over the same database.
+    pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 
     // Append-only stores
     pub topology_ghostdag_store: Arc<DbGhostdagStore>,
@@ -279,12 +287,12 @@ impl ConsensusStorage {
         // TODO[DK]: Small cache policy for dagknight data; this can be tuned via perf params later
         let coloring_builder = PolicyBuilder::new().bytes_budget(scaled(5_000_000)).tracked_bytes();
         // One conflict-zone version map hands out the ids the coloring store
-        // registers its conflicts under.
-        let coloring_store = Arc::new(DbConflictZoneColoringStore::new(
-            db.clone(),
-            coloring_builder.build(),
-            VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, ANCHOR_CACHE_ENTRIES),
-        ));
+        // registers its conflicts under and the UMC tree publishes their states
+        // at. Two live images over these namespaces would break id uniqueness.
+        let conflict_zone_versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, ANCHOR_CACHE_ENTRIES);
+        let coloring_store =
+            Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build(), conflict_zone_versions.clone()));
+        let umc_tree_store = Arc::new(UmcTreeStores::new(db.clone(), conflict_zone_versions, Capacities::PRODUCTION));
         let umc_persistence_store = Arc::new(DbUmcCascadeStore::new(db.clone(), CachePolicy::Count(256)));
 
         Arc::new(Self {
@@ -317,6 +325,7 @@ impl ConsensusStorage {
             lkg_virtual_state,
             coloring_store,
             umc_persistence_store,
+            umc_tree_store,
         })
     }
 }
