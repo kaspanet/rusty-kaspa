@@ -5,6 +5,7 @@ pub mod caches;
 pub mod covenants;
 mod data_stack;
 pub mod error;
+mod field;
 pub mod hex;
 pub mod opcodes;
 pub mod result;
@@ -148,6 +149,7 @@ pub struct TxScriptEngine<'a, T: VerifiableTransaction, Reused: SigHashReusedVal
     cond_stack: Vec<OpCond>, // Following if stacks, and whether it is running
 
     num_ops: i32,
+    field: Option<field::Field>,
     runtime_resource_meter: RuntimeResourceMeter,
     opcode_execution_log_buffer: Option<&'a mut dyn Write>,
 }
@@ -462,6 +464,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx,
             cond_stack: vec![],
             num_ops: 0,
+            field: None,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -545,6 +548,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx,
             cond_stack: Default::default(),
             num_ops: 0,
+            field: None,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -574,6 +578,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx: EngineCtx::new(sig_cache).with_reused(reused_values),
             cond_stack: Default::default(),
             num_ops: 0,
+            field: None,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -665,6 +670,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         // Alt stack doesn't persist
         self.astack.clear();
         self.num_ops = 0; // number of ops is per script.
+        self.field = None;
 
         script_result
     }
