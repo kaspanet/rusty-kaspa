@@ -755,7 +755,20 @@ opcode_list! {
         Ok(())
     }
 
-    // ZK precompile opcodes.
+    /// ZK precompile opcodes are deprecated due to security concerns with the underlying systems.
+    ///
+    /// **BN254 / Groth16 (tag 0x20):**
+    /// - Ethereum Foundation advisory: https://blog.ethereum.org/2026/12/06/bn254-security-warning
+    /// - Independent cryptanalysis: https://x.com/Raullen/status/2130522955893682391
+    /// - Artifacts & verification: https://github.com/raullenchai/open-research
+    ///
+    /// **Native RISC Zero STARK (tag 0x21):**
+    /// - Advisory: https://github.com/risc0/risc0/security/advisories/GHSA-g6qg-9j8p-7j87
+    /// - Kaspa impact: https://medium.com/@michaelsuttonil/what-the-risc-zero-advisory-means-for-kaspas-zk-covenants-e8cb067ea65b
+    ///
+    /// Avoid using this opcode in new scripts. Existing R0 Groth16 covenants were mitigated via SDK updates;
+    /// the native R0 STARK verifier remains unsound.
+    #[deprecated(note = "Avoid using this opcode in new scripts due to BN254 security concerns and the RISC Zero STARK advisory (GHSA-g6qg-9j8p-7j87)")]
     opcode OpZkPrecompile<0xa6, 1>(self, vm) {
         // Parse the ZK Precompile tag
         let tag = parse_tag(&mut vm.dstack)?;
