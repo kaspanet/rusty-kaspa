@@ -483,7 +483,12 @@ impl ShareHandler {
         debug!("[SUBMIT] Nonce hex: {:016x}", nonce_val);
 
         let worker_id = ctx.effective_worker_name();
-        let submit_key = format!("{}|{}|{}", worker_id, job_id, final_nonce_str);
+        // Canonical duplicate-submission key: the stored job id at the submitted
+        // slot (ASICs may report ids offset by full ring cycles) plus the parsed
+        // nonce in fixed-width hex, so string variants ("0x" prefix, leading
+        // zeros, "+" sign, casing) all map to a single key.
+        let submitted_stored_job_id = state.get_job_id_at_slot(job_id).unwrap_or(job_id);
+        let submit_key = format!("{}|{}|{:016x}", worker_id, submitted_stored_job_id, nonce_val);
 
         let duplicate_outcome = {
             let now = Instant::now();
@@ -1109,6 +1114,48 @@ impl ShareHandler {
             return Ok(());
         }
 
+        // Deduplicate against the job the share was actually validated against: the
+        // walk-back workaround can credit a share under a different job id than the
+        // one submitted, so a replay submitted under another id must resolve to
+        // this same canonical key before it can be counted again.
+        let effective_job_id = state.get_job_id_at_slot(current_job_id).unwrap_or(current_job_id);
+        let effective_key = format!("{}|{}|{:016x}", worker_id, effective_job_id, nonce_val);
+        if effective_key != submit_key {
+            let existing_outcome = {
+                let now = Instant::now();
+                let mut guard = self.duplicate_submit_guard.lock();
+                if let Some(outcome) = guard.get(&effective_key, now) {
+                    Some(outcome)
+                } else {
+                    guard.insert_inflight(effective_key.clone(), now);
+                    None
+                }
+            };
+            if let Some(outcome) = existing_outcome {
+                match outcome {
+                    DuplicateSubmitOutcome::Accepted | DuplicateSubmitOutcome::InFlight => {
+                        ctx.reply(JsonRpcResponse { id: event.id.clone(), result: Some(serde_json::Value::Bool(true)), error: None })
+                            .await?;
+                        return Ok(());
+                    }
+                    DuplicateSubmitOutcome::Stale => {
+                        ctx.reply_stale_share(event.id.clone()).await?;
+                        return Ok(());
+                    }
+                    DuplicateSubmitOutcome::LowDiff => {
+                        if let Some(id) = &event.id {
+                            let _ = ctx.reply_low_diff_share(id).await;
+                        }
+                        return Ok(());
+                    }
+                    DuplicateSubmitOutcome::Bad => {
+                        ctx.reply_bad_share(event.id.clone()).await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         // Record valid share
         //   stats.SharesFound.Add(1)
         //   stats.VarDiffSharesFound.Add(1)
@@ -1142,7 +1189,11 @@ impl ShareHandler {
         {
             let now = Instant::now();
             let mut guard = self.duplicate_submit_guard.lock();
-            guard.set_outcome(&submit_key, now, DuplicateSubmitOutcome::Accepted);
+            guard.set_outcome(&effective_key, now, DuplicateSubmitOutcome::Accepted);
+            if effective_key != submit_key {
+                // Also mark the submitted identity so later replays hit the fast path.
+                guard.set_outcome(&submit_key, now, DuplicateSubmitOutcome::Accepted);
+            }
         }
 
         ctx.reply(JsonRpcResponse { id: event.id.clone(), result: Some(serde_json::Value::Bool(true)), error: None })
