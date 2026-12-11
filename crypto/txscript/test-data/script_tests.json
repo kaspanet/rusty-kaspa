@@ -1533,6 +1533,20 @@
   ],
   [
     "",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE 0x04 0x02000000 0x04 0x03000000 FIELD_MUL 0x01 0x02 0x02 0x081b FIELD_DEFINE 0x01 0x57 0x01 0x83 FIELD_MUL 0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE SWAP 0x04 0x05000000 FIELD_ADD 0x04 0x0b000000 EQUALVERIFY 0x01 0xc1 EQUAL",
+    "",
+    "OK",
+    "A script can switch between fields: M31, then GF(2^8), then M31 again"
+  ],
+  [
+    "",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE 0x01 0x02 0x02 0x081b FIELD_DEFINE 0x04 0x02000000 0x04 0x03000000 FIELD_MUL",
+    "",
+    "UNKNOWN_ERROR",
+    "Redefining the field replaces it, so M31 operands no longer fit after switching to GF(2^8)"
+  ],
+  [
+    "",
     "FIELD_DEFINE",
     "",
     "INVALID_STACK_OPERATION",
