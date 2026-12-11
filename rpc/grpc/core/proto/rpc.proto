@@ -1203,6 +1203,10 @@ message GetVirtualChainFromBlockV2RequestMessage {
 
   optional RpcDataVerbosityLevel dataVerbosityLevel = 2;
   optional uint64 minConfirmationCount = 3;
+  // If not empty, only accepted transactions whose subnetwork id is in this list are returned
+  // (for example the subnetworks of the KIP-21 lanes a client follows). Chain block hashes and
+  // headers are still returned for every chain block. Empty: all accepted transactions.
+  repeated string subnetworkIds = 4;
 }
 
 message GetVirtualChainFromBlockV2ResponseMessage {
