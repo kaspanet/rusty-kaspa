@@ -1421,70 +1421,70 @@
   ],
   [
     "0x10 0x00000000000000000100000000000000 0x10 0x00000000000000000100000000000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_MUL 0x10 0x02000000010000000000000000000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_MUL 0x10 0x02000000010000000000000000000000 EQUAL",
     "",
     "OK",
     "OpFieldMul: u^2 = 2 + i"
   ],
   [
     "0x04 0xfeffff7f 0x04 0x02000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD 0x04 0x01000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD 0x04 0x01000000 EQUAL",
     "",
     "OK",
     "OpFieldAdd reduces mod 2^31 - 1 and keeps M31 width"
   ],
   [
     "0x04 0x01000000 0x04 0x02000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_SUB 0x04 0xfeffff7f EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_SUB 0x04 0xfeffff7f EQUAL",
     "",
     "OK",
     "OpFieldSub computes second-from-top minus top"
   ],
   [
     "0x04 0x03000000 0x10 0x01000000020000000300000004000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_MUL 0x10 0x0300000006000000090000000c000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_MUL 0x10 0x0300000006000000090000000c000000 EQUAL",
     "",
     "OK",
     "OpFieldMul widens an M31 scalar to QM31"
   ],
   [
     "0x04 0xffffff7f 0x04 0x01000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
-    "OpFieldAdd rejects non-canonical limbs"
+    "OpFieldAdd rejects non-canonical coefficients"
   ],
   [
     "0x03 0x010000 0x04 0x01000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
     "OpFieldAdd rejects operands that are not 4, 8 or 16 bytes"
   ],
   [
     "0x04 0x02000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV 0x04 0x00000040 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_INV 0x04 0x00000040 EQUAL",
     "",
     "OK",
     "OpFieldInv: 1/2 in M31 keeps M31 width"
   ],
   [
     "0x10 0x00000000000000000100000000000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV 0x10 0x000000000000000066666666cccccc4c EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_INV 0x10 0x000000000000000066666666cccccc4c EQUAL",
     "",
     "OK",
     "OpFieldInv: 1/u = (2 - i)u / 5"
   ],
   [
     "0x10 0x00000000000000000000000000000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_INV",
     "",
     "UNKNOWN_ERROR",
     "OpFieldInv rejects zero"
   ],
   [
     "",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_INV",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_INV",
     "",
     "INVALID_STACK_OPERATION",
     "OpFieldInv errors on empty stack"
@@ -1505,28 +1505,28 @@
   ],
   [
     "0x02 0x0301",
-    "0x01 0x06 0x02 0x0202 FIELD_DEFINE FIELD_INV",
+    "0x01 0x06 0x03 0x020200 FIELD_DEFINE FIELD_INV",
     "",
     "UNKNOWN_ERROR",
     "OpFieldInv pivots on the first nonzero entry and fails when it has no inverse"
   ],
   [
     "0x02 0x0103",
-    "0x01 0x06 0x02 0x0202 FIELD_DEFINE FIELD_INV 0x02 0x0103 EQUAL",
+    "0x01 0x06 0x03 0x020200 FIELD_DEFINE FIELD_INV 0x02 0x0103 EQUAL",
     "",
     "OK",
     "OpFieldInv works over a composite modulus when every pivot is invertible"
   ],
   [
     "0x04 0x01000000 0x04 0x02000000",
-    "0 IF 0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE ENDIF FIELD_ADD",
+    "0 IF 0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE ENDIF FIELD_ADD",
     "",
     "UNKNOWN_ERROR",
     "OpFieldDefine in a branch that does not run defines nothing"
   ],
   [
     "0x04 0x01000000 0x04 0x02000000",
-    "0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE 0x04 0xffffff7f 0x0e 0x02feffff7f020200000001000000 FIELD_DEFINE FIELD_ADD 0x04 0x03000000 EQUAL",
+    "0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE 0x04 0xffffff7f 0x1a 0x02feffff7f000000000202000000010000000000000000000000 FIELD_DEFINE FIELD_ADD 0x04 0x03000000 EQUAL",
     "",
     "OK",
     "OpFieldDefine may be repeated"
@@ -1579,6 +1579,34 @@
     "",
     "UNKNOWN_ERROR",
     "OpFieldInv fails when no inverse exists"
+  ],
+  [
+    "0x02 0x0001 0x02 0x0001",
+    "0x01 0x07 0x03 0x020301 FIELD_DEFINE FIELD_MUL 0x02 0x0301 EQUAL",
+    "",
+    "OK",
+    "An extension level may use every coefficient: x^2 = x + 3"
+  ],
+  [
+    "0x01 0x57 0x01 0x83",
+    "0x01 0x02 0x02 0x081b FIELD_DEFINE FIELD_MUL 0x01 0xc1 EQUAL",
+    "",
+    "OK",
+    "Binary field GF(2^8) with x^8 = x^4 + x^3 + x + 1 packs eight coefficients per byte"
+  ],
+  [
+    "0x01 0x53",
+    "0x01 0x02 0x02 0x081b FIELD_DEFINE FIELD_INV 0x01 0xca EQUAL",
+    "",
+    "OK",
+    "OpFieldInv in GF(2^8)"
+  ],
+  [
+    "0x01 0x10 0x01 0x01",
+    "0x01 0x02 0x02 0x0403 FIELD_DEFINE FIELD_ADD",
+    "",
+    "UNKNOWN_ERROR",
+    "Binary field operands may not set bits above the field degree"
   ],
   [
     "0x09 0x746573742064617461 0x20 0x4242424242424242424242424242424242424242424242424242424242424242",

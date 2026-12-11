@@ -211,10 +211,13 @@ fn field_definition() -> (Vec<u8>, Vec<u8>) {
     let levels = [
         vec![2],
         fq(&ark_bn254::Fq2Config::NONRESIDUE),
+        vec![0; 32],
         vec![3],
         fq2(&ark_bn254::Fq6Config::NONRESIDUE),
+        vec![0; 128],
         vec![2],
         fq6(&ark_bn254::Fq12Config::NONRESIDUE),
+        vec![0; 192],
     ]
     .concat();
     (Fq::MODULUS.to_bytes_le(), levels)

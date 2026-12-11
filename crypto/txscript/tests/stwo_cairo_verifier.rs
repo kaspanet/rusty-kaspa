@@ -1674,7 +1674,7 @@ fn pointwise_mul(g: &mut G) {
 
 fn define_m31_tower(g: &mut G) {
     g.data(&e4(P));
-    g.data(&[&[2u8][..], &e4(P - 1), &[2], &e4(2), &e4(1)].concat());
+    g.data(&[&[2u8][..], &e4(P - 1), &e4(0), &[2], &e4(2), &e4(1), &e4(0), &e4(0)].concat());
     g.op(OpFieldDefine, 2, None);
 }
 

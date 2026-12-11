@@ -34,8 +34,12 @@ impl Field {
         }))
     }
 
-    pub fn define_units(len: usize) -> u64 {
-        DEFINE_UNITS_PER_BYTE.saturating_mul(len as u64)
+    pub fn define_units(p: &[u8], levels: usize) -> u64 {
+        let per_byte = match p.split_first() {
+            Some((&2, rest)) if rest.iter().all(|b| *b == 0) => 8,
+            _ => 1,
+        };
+        DEFINE_UNITS_PER_BYTE.saturating_mul((p.len() as u64).saturating_add((levels as u64).saturating_mul(per_byte)))
     }
 
     pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
@@ -56,6 +60,9 @@ impl Field {
 trait Base {
     type E: Clone + PartialEq;
     fn width(&self) -> usize;
+    fn packed(&self) -> bool {
+        false
+    }
     fn prices(&self) -> (u64, u64, u64);
     fn decode(&self, bytes: &[u8]) -> Option<Self::E>;
     fn encode(&self, e: &Self::E, out: &mut Vec<u8>);
@@ -71,6 +78,9 @@ impl Base for u64 {
     type E = u64;
     fn width(&self) -> usize {
         ((64 - (self - 1).leading_zeros()) as usize).div_ceil(8).max(1)
+    }
+    fn packed(&self) -> bool {
+        *self == 2
     }
     fn prices(&self) -> (u64, u64, u64) {
         match *self <= 1 << 32 {
@@ -154,9 +164,11 @@ impl Base for BigUint {
     }
 }
 
+type Terms<E> = Vec<(usize, Vec<E>)>;
+
 struct Tower<B: Base> {
     base: B,
-    levels: Vec<(usize, Vec<B::E>)>,
+    levels: Vec<(usize, Terms<B::E>)>,
 }
 
 impl<B: Base> Tower<B> {
@@ -164,32 +176,46 @@ impl<B: Base> Tower<B> {
         let mut tower = Self { base, levels: vec![] };
         let mut degree = 1usize;
         while let [k, rest @ ..] = desc {
-            let len = degree.saturating_mul(tower.base.width());
+            let next = degree.checked_mul(*k as usize).ok_or(TxScriptError::InvalidState("field degree overflows".to_string()))?;
+            let len = tower.bytes(next);
             if *k < 2 || rest.len() < len {
                 return fail("malformed field extension level");
             }
-            let beta = tower.decode(&rest[..len])?;
-            tower.levels.push((*k as usize, beta));
-            degree = degree.checked_mul(*k as usize).ok_or(TxScriptError::InvalidState("field degree overflows".to_string()))?;
+            let r = tower.decode(&rest[..len], next)?;
+            let terms = r
+                .chunks(degree)
+                .enumerate()
+                .filter(|(_, c)| c.iter().any(|v| *v != tower.base.zero()))
+                .map(|(i, c)| (i, c.to_vec()))
+                .collect();
+            tower.levels.push((*k as usize, terms));
+            degree = next;
             desc = &rest[len..];
         }
         Ok(tower)
     }
 
-    fn level(&self, width: usize) -> Result<(usize, u64), TxScriptError> {
-        let mut degree = 1usize;
+    fn bytes(&self, degree: usize) -> usize {
+        match self.base.packed() {
+            true => degree.div_ceil(8),
+            false => degree.saturating_mul(self.base.width()),
+        }
+    }
+
+    fn level(&self, width: usize) -> Result<(usize, usize), TxScriptError> {
+        let (mut degree, mut found) = (1usize, None);
         for t in 0..=self.levels.len() {
-            if degree.saturating_mul(self.base.width()) == width {
-                return Ok((t, degree as u64));
+            if self.bytes(degree) == width {
+                found = Some((t, degree));
             }
             degree = degree.saturating_mul(self.levels.get(t).map_or(0, |l| l.0));
         }
-        fail("operand width does not match the defined field")
+        found.map_or_else(|| fail("operand width does not match the defined field"), Ok)
     }
 
     fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
         let (t, d) = self.level(width)?;
-        let count = self.levels[..t].iter().fold(1u128, |c, (k, _)| c.saturating_mul((k * k + k - 1) as u128));
+        let count = self.levels[..t].iter().fold(1u128, |c, (k, terms)| c.saturating_mul((k * k + (k - 1) * terms.len()) as u128));
         let (add, mul, inv) = self.base.prices();
         let (d, add, mul, inv) = (d as u128, add as u128, mul as u128, inv as u128);
         let units = match op {
@@ -202,23 +228,40 @@ impl<B: Base> Tower<B> {
         Ok(u64::try_from(units).unwrap_or(u64::MAX))
     }
 
-    fn decode(&self, bytes: &[u8]) -> Result<Vec<B::E>, TxScriptError> {
+    fn decode(&self, bytes: &[u8], degree: usize) -> Result<Vec<B::E>, TxScriptError> {
+        let coefficients: Option<Vec<B::E>> = match self.base.packed() {
+            true => {
+                let bit = |i: usize| (bytes[i / 8] >> (i % 8)) & 1 == 1;
+                (degree..bytes.len() * 8)
+                    .all(|i| !bit(i))
+                    .then(|| (0..degree).map(|i| if bit(i) { self.base.one() } else { self.base.zero() }).collect())
+            }
+            false => bytes.chunks(self.base.width()).map(|c| self.base.decode(c)).collect(),
+        };
+        coefficients.map_or_else(|| fail("field element is not canonical"), Ok)
+    }
+
+    fn encode(&self, e: &[B::E]) -> Vec<u8> {
+        let mut bytes = vec![];
+        match self.base.packed() {
+            true => {
+                bytes.resize(e.len().div_ceil(8), 0u8);
+                e.iter().enumerate().filter(|(_, v)| **v != self.base.zero()).for_each(|(i, _)| bytes[i / 8] |= 1 << (i % 8));
+            }
+            false => e.iter().for_each(|v| self.base.encode(v, &mut bytes)),
+        }
         bytes
-            .chunks(self.base.width())
-            .map(|c| self.base.decode(c).ok_or(()))
-            .collect::<Result<_, _>>()
-            .or_else(|_| fail("field limb is not canonical"))
     }
 
     fn apply(&self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
-        let (ta, _) = self.level(a.len())?;
-        let x = self.decode(a)?;
+        let (ta, da) = self.level(a.len())?;
+        let x = self.decode(a, da)?;
         let out = match op {
             FieldOp::Inv => self.inv(ta, &x).ok_or(TxScriptError::InvalidState("field element has no inverse".to_string()))?,
             _ => {
-                let (tb, _) = self.level(b.len())?;
-                let (t, n) = (ta.max(tb), a.len().max(b.len()) / self.base.width());
-                let (mut x, mut y) = (x, self.decode(b)?);
+                let (tb, db) = self.level(b.len())?;
+                let (t, n) = (ta.max(tb), da.max(db));
+                let (mut x, mut y) = (x, self.decode(b, db)?);
                 x.resize(n, self.base.zero());
                 y.resize(n, self.base.zero());
                 match op {
@@ -228,9 +271,7 @@ impl<B: Base> Tower<B> {
                 }
             }
         };
-        let mut bytes = Vec::with_capacity(out.len() * self.base.width());
-        out.iter().for_each(|e| self.base.encode(e, &mut bytes));
-        Ok(bytes)
+        Ok(self.encode(&out))
     }
 
     fn mul(&self, t: usize, x: &[B::E], y: &[B::E]) -> Vec<B::E> {
@@ -244,7 +285,7 @@ impl<B: Base> Tower<B> {
             out[0] = self.base.mul(&x[0], &y[0]);
             return;
         }
-        let (k, beta) = &self.levels[t - 1];
+        let (k, terms) = &self.levels[t - 1];
         let s = x.len() / k;
         let (r, rest) = scratch.split_at_mut((2 * k - 1) * s);
         let (tmp, rest) = rest.split_at_mut(s);
@@ -257,8 +298,10 @@ impl<B: Base> Tower<B> {
         }
         for m in (*k..2 * k - 1).rev() {
             let (low, high) = r.split_at_mut(m * s);
-            self.mul_into(t - 1, beta, &high[..s], tmp, rest);
-            low[(m - k) * s..(m - k + 1) * s].iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a = self.base.add(a, b));
+            for (i, c) in terms {
+                self.mul_into(t - 1, c, &high[..s], tmp, rest);
+                low[(m - k + i) * s..(m - k + i + 1) * s].iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a = self.base.add(a, b));
+            }
         }
         out.clone_from_slice(&r[..k * s]);
     }
@@ -292,8 +335,12 @@ mod tests {
 
     const P: u32 = (1 << 31) - 1;
 
+    fn m31_levels() -> Vec<u8> {
+        [&[2u8][..], &enc(&[P - 1, 0]), &[2], &enc(&[2, 1, 0, 0])].concat()
+    }
+
     fn m31_tower() -> Field {
-        Field::define(&P.to_le_bytes(), &[&[2u8][..], &(P - 1).to_le_bytes(), &[2], &enc(&[2, 1])].concat()).unwrap()
+        Field::define(&P.to_le_bytes(), &m31_levels()).unwrap()
     }
 
     fn enc(limbs: &[u32]) -> Vec<u8> {
@@ -345,11 +392,23 @@ mod tests {
         b
     }
 
+    fn encode(p: &BigUint, coefficients: &[BigUint]) -> Vec<u8> {
+        if p == &BigUint::from(2u8) {
+            let mut b = vec![0u8; coefficients.len().div_ceil(8)];
+            for (i, c) in coefficients.iter().enumerate() {
+                b[i / 8] |= u8::from(c.bit(0)) << (i % 8);
+            }
+            return b;
+        }
+        coefficients.iter().flat_map(|c| limb(c, width_of(p))).collect()
+    }
+
+    fn random_coefficients(rng: &mut StdRng, p: &BigUint, d: usize) -> Vec<BigUint> {
+        (0..d).map(|_| BigUint::from_bytes_le(&(0..width_of(p) + 8).map(|_| rng.r#gen::<u8>()).collect::<Vec<_>>()) % p).collect()
+    }
+
     fn random_element(rng: &mut StdRng, p: &BigUint, d: usize) -> Vec<u8> {
-        let w = width_of(p);
-        (0..d)
-            .flat_map(|_| limb(&(BigUint::from_bytes_le(&(0..w + 8).map(|_| rng.r#gen::<u8>()).collect::<Vec<_>>()) % p), w))
-            .collect()
+        encode(p, &random_coefficients(rng, p, d))
     }
 
     #[test]
@@ -370,25 +429,28 @@ mod tests {
                 .collect();
         let mut rng = StdRng::seed_from_u64(42);
         for p in &moduli {
-            let w = width_of(p);
             for _ in 0..12 {
                 let mut levels = vec![];
                 let mut degrees = vec![1usize];
                 while rng.gen_bool(0.6) {
-                    let k = rng.gen_range(2..=3usize);
-                    if degrees.last().unwrap() * k > 12 {
+                    let (s, k) = (*degrees.last().unwrap(), rng.gen_range(2..=3usize));
+                    if s * k > 12 {
                         break;
                     }
+                    let mut r = random_coefficients(&mut rng, p, s * k);
+                    if rng.gen_bool(0.5) {
+                        r[s..].iter_mut().for_each(|c| *c = BigUint::ZERO);
+                    }
                     levels.push(k as u8);
-                    levels.extend(random_element(&mut rng, p, *degrees.last().unwrap()));
-                    degrees.push(degrees.last().unwrap() * k);
+                    levels.extend(encode(p, &r));
+                    degrees.push(s * k);
                 }
                 let f = Field::define(&p.to_bytes_le(), &levels).unwrap();
                 let op = |op: FieldOp, a: &[u8], b: &[u8]| f.apply(op, a, b).unwrap();
                 for &d in &degrees {
                     let (a, b, c) = (random_element(&mut rng, p, d), random_element(&mut rng, p, d), random_element(&mut rng, p, d));
-                    let one = [limb(&BigUint::from(1u8), w), vec![0; (d - 1) * w]].concat();
-                    let one = if p == &BigUint::from(1u8) { one } else { op(FieldOp::Add, &one, &vec![0; d * w]) };
+                    let lift = |c0: BigUint| encode(p, &[vec![c0], vec![BigUint::ZERO; d - 1]].concat());
+                    let one = lift(BigUint::from(1u8));
                     let (add, sub, mul) = (FieldOp::Add, FieldOp::Sub, FieldOp::Mul);
                     assert_eq!(op(add, &a, &b), op(add, &b, &a), "p {p} levels {levels:?}");
                     assert_eq!(op(mul, &a, &b), op(mul, &b, &a), "p {p} levels {levels:?}");
@@ -401,8 +463,8 @@ mod tests {
                     if let Ok(inv) = f.apply(FieldOp::Inv, &a, &[]) {
                         assert_eq!(op(mul, &a, &inv), one, "p {p} levels {levels:?}");
                     }
-                    let s = random_element(&mut rng, p, 1);
-                    let padded = [s.clone(), vec![0; (d - 1) * w]].concat();
+                    let s = random_coefficients(&mut rng, p, 1).remove(0);
+                    let (s, padded) = (encode(p, std::slice::from_ref(&s)), lift(s));
                     assert_eq!(op(mul, &s, &a), op(mul, &padded, &a), "p {p} levels {levels:?}");
                     assert_eq!(op(sub, &a, &s), op(sub, &a, &padded), "p {p} levels {levels:?}");
                 }
@@ -422,9 +484,18 @@ mod tests {
         let fq2 = |x: &Fq2| [fq(&x.c0), fq(&x.c1)].concat();
         let fq6 = |x: &Fq6| [fq2(&x.c0), fq2(&x.c1), fq2(&x.c2)].concat();
         let fq12 = |x: &Fq12| [fq6(&x.c0), fq6(&x.c1)].concat();
-        let levels =
-            [vec![2], fq(&Fq2Config::NONRESIDUE), vec![3], fq2(&Fq6Config::NONRESIDUE), vec![2], fq6(&Fq12Config::NONRESIDUE)]
-                .concat();
+        let levels = [
+            vec![2],
+            fq(&Fq2Config::NONRESIDUE),
+            vec![0; 32],
+            vec![3],
+            fq2(&Fq6Config::NONRESIDUE),
+            vec![0; 128],
+            vec![2],
+            fq6(&Fq12Config::NONRESIDUE),
+            vec![0; 192],
+        ]
+        .concat();
         let f = Field::define(&Fq::MODULUS.to_bytes_le(), &levels).unwrap();
         let mut rng = StdRng::seed_from_u64(7);
         for _ in 0..20 {
@@ -451,7 +522,7 @@ mod tests {
             baby_bear::{Elem, ExtElem, P as BP},
         };
         let enc = |x: &ExtElem| x.elems().iter().flat_map(|e| e.as_u32().to_le_bytes()).collect::<Vec<u8>>();
-        let f = Field::define(&BP.to_le_bytes(), &[vec![4u8], (BP - 11).to_le_bytes().to_vec()].concat()).unwrap();
+        let f = Field::define(&BP.to_le_bytes(), &[vec![4u8], (BP - 11).to_le_bytes().to_vec(), vec![0; 12]].concat()).unwrap();
         let mut rng = StdRng::seed_from_u64(9);
         let mut random = || {
             ExtElem::new(
@@ -472,7 +543,7 @@ mod tests {
 
     #[test]
     fn big_moduli_agree_with_small_ones() {
-        let desc = [&[2u8][..], &(P - 1).to_le_bytes(), &[2], &enc(&[2, 1])].concat();
+        let desc = m31_levels();
         let small = Tower::new(P as u64, &desc).unwrap();
         let big = Tower::new(BigUint::from(P), &desc).unwrap();
         let mut seed = 7u64;
@@ -487,9 +558,107 @@ mod tests {
             }
         }
         let p = (BigUint::from(1u8) << 255u32) - 19u8;
-        let f = Field::define(&p.to_bytes_le(), &[&[2u8][..], &[2u8; 1], &[0; 31]].concat()).unwrap();
+        let f = Field::define(&p.to_bytes_le(), &[&[2u8][..], &[2u8; 1], &[0; 63]].concat()).unwrap();
         let x = [vec![9u8; 31], vec![0], vec![5u8; 31], vec![0]].concat();
         let inv = f.apply(FieldOp::Inv, &x, &[]).unwrap();
         assert_eq!(f.apply(FieldOp::Mul, &x, &inv).unwrap(), [vec![1u8], vec![0; 63]].concat());
+    }
+
+    #[test]
+    fn goldilocks_extension_matches_winterfell_formula() {
+        const G: u64 = 0xffff_ffff_0000_0001;
+        let f = Field::define(&G.to_le_bytes(), &[&[2u8][..], &(G - 2).to_le_bytes(), &1u64.to_le_bytes()].concat()).unwrap();
+        let mul = |a: u64, b: u64| (a as u128 * b as u128 % G as u128) as u64;
+        let add = |a: u64, b: u64| ((a as u128 + b as u128) % G as u128) as u64;
+        let enc = |a: [u64; 2]| [a[0].to_le_bytes(), a[1].to_le_bytes()].concat();
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..200 {
+            let (a, b) = ([rng.gen_range(0..G), rng.gen_range(0..G)], [rng.gen_range(0..G), rng.gen_range(0..G)]);
+            let high = mul(a[1], b[1]);
+            let expected = [add(mul(a[0], b[0]), G - mul(2, high)), add(add(mul(a[0], b[1]), mul(a[1], b[0])), high)];
+            assert_eq!(f.apply(FieldOp::Mul, &enc(a), &enc(b)).unwrap(), enc(expected));
+            let inv = f.apply(FieldOp::Inv, &enc(a), &[]).unwrap();
+            assert_eq!(f.apply(FieldOp::Mul, &enc(a), &inv).unwrap(), enc([1, 0]));
+        }
+    }
+
+    fn binius_mul(a: u128, b: u128, level: u32) -> u128 {
+        if level == 0 {
+            return a & b;
+        }
+        let half = 1 << (level - 1);
+        let mask = (1u128 << half) - 1;
+        let (a0, a1, b0, b1) = (a & mask, a >> half, b & mask, b >> half);
+        let high = binius_mul(a1, b1, level - 1);
+        let low = binius_mul(a0, b0, level - 1) ^ high;
+        let mid = binius_mul(a0, b1, level - 1) ^ binius_mul(a1, b0, level - 1) ^ binius_mul(high, 1 << (half / 2), level - 1);
+        low | (mid << half)
+    }
+
+    #[test]
+    fn binary_fields_match_direct_formulas() {
+        let aes = Field::define(&[2], &[8, 0x1b]).unwrap();
+        let aes_mul = |mut a: u8, mut b: u8| {
+            let mut r = 0;
+            while b != 0 {
+                if b & 1 == 1 {
+                    r ^= a;
+                }
+                a = (a << 1) ^ if a & 0x80 == 0 { 0 } else { 0x1b };
+                b >>= 1;
+            }
+            r
+        };
+        for a in 0..=255u8 {
+            for b in 0..=255u8 {
+                assert_eq!(aes.apply(FieldOp::Mul, &[a], &[b]).unwrap(), [aes_mul(a, b)]);
+            }
+            assert_eq!(aes.apply(FieldOp::Sub, &[a], &[0x5c]).unwrap(), [a ^ 0x5c]);
+            if a != 0 {
+                assert_eq!(aes_mul(a, aes.apply(FieldOp::Inv, &[a], &[]).unwrap()[0]), 1);
+            }
+        }
+        assert_eq!(aes.apply(FieldOp::Mul, &[0x57], &[0x83]).unwrap(), [0xc1]);
+        assert_eq!(aes.apply(FieldOp::Inv, &[0x53], &[]).unwrap(), [0xca]);
+        assert!(aes.apply(FieldOp::Inv, &[0], &[]).is_err());
+        assert!(Field::define(&[2], &[4, 0x13]).is_err());
+        assert!(Field::define(&[2], &[4, 0x03]).unwrap().apply(FieldOp::Add, &[0x10], &[1]).is_err());
+
+        let gf128 = Field::define(&[2], &[&[128u8, 0x87][..], &[0; 15]].concat()).unwrap();
+        let gf128_mul = |mut a: u128, b: u128| {
+            let mut r = 0;
+            for i in 0..128 {
+                if (b >> i) & 1 == 1 {
+                    r ^= a;
+                }
+                a = (a << 1) ^ if a >> 127 == 0 { 0 } else { 0x87 };
+            }
+            r
+        };
+        let mut rng = StdRng::seed_from_u64(11);
+        for _ in 0..20 {
+            let (a, b) = (rng.r#gen::<u128>(), rng.r#gen::<u128>());
+            assert_eq!(gf128.apply(FieldOp::Mul, &a.to_le_bytes(), &b.to_le_bytes()).unwrap(), gf128_mul(a, b).to_le_bytes());
+        }
+        let a = rng.r#gen::<u128>();
+        let inv = gf128.apply(FieldOp::Inv, &a.to_le_bytes(), &[]).unwrap();
+        assert_eq!(gf128_mul(a, u128::from_le_bytes(inv.try_into().unwrap())), 1);
+
+        let mut levels = vec![];
+        for i in 0..7 {
+            let half = 1usize << i;
+            levels.push(2);
+            levels.extend(&(1u128 | (1 << (half + half / 2))).to_le_bytes()[..(2 * half).div_ceil(8)]);
+        }
+        let binius = Field::define(&[2], &levels).unwrap();
+        for _ in 0..5 {
+            let (a, b, s) = (rng.r#gen::<u128>(), rng.r#gen::<u128>(), rng.r#gen::<u8>());
+            assert_eq!(binius.apply(FieldOp::Mul, &a.to_le_bytes(), &b.to_le_bytes()).unwrap(), binius_mul(a, b, 7).to_le_bytes());
+            assert_eq!(binius.apply(FieldOp::Mul, &[s], &b.to_le_bytes()).unwrap(), binius_mul(s as u128, b, 7).to_le_bytes());
+        }
+        for a in 1..=255u8 {
+            let inv = binius.apply(FieldOp::Inv, &[a], &[]).unwrap();
+            assert_eq!(binius_mul(a as u128, inv[0] as u128, 3), 1);
+        }
     }
 }

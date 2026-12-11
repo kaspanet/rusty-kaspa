@@ -1603,7 +1603,7 @@ opcode_list! {
     }
     opcode OpFieldDefine<0xe0, 1>(self, vm) {
         let [p, levels] = vm.dstack.pop_raw()?;
-        vm.consume_script_units(ScriptUnits(Field::define_units(p.len() + levels.len())))?;
+        vm.consume_script_units(ScriptUnits(Field::define_units(&p, levels.len())))?;
         vm.field = Some(Field::define(&p, &levels)?);
         Ok(())
     }

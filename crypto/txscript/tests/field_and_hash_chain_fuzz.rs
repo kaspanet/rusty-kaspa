@@ -29,6 +29,13 @@ struct Defined {
 }
 
 fn element(rng: &mut StdRng, f: &Defined, d: usize) -> Vec<u8> {
+    if f.p == BigUint::from(2u8) {
+        let mut b = bytes(rng, d.div_ceil(8));
+        if !d.is_multiple_of(8) {
+            *b.last_mut().unwrap() &= (1u8 << (d % 8)) - 1;
+        }
+        return b;
+    }
     (0..d)
         .flat_map(|_| {
             let mut b = (BigUint::from_bytes_le(&bytes(rng, f.w + 8)) % &f.p).to_bytes_le();
@@ -40,7 +47,7 @@ fn element(rng: &mut StdRng, f: &Defined, d: usize) -> Vec<u8> {
 
 fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
     let two = BigUint::from(2u8);
-    let p = match rng.gen_range(0..12) {
+    let p = match rng.gen_range(0..13) {
         0 => BigUint::from((1u64 << 31) - 1),
         1 => BigUint::from(15u64 * (1 << 27) + 1),
         2 => BigUint::from(0xffff_ffff_0000_0001u64),
@@ -55,6 +62,7 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
         }
         9 => BigUint::from(1u8 << rng.gen_range(1..8)),
         10 => BigUint::from(u64::MAX),
+        11 => two.clone(),
         _ => {
             let n = rng.gen_range(0..3);
             BigUint::from_bytes_le(&bytes(rng, n))
@@ -76,7 +84,7 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
             break;
         }
         levels.push(k as u8);
-        levels.extend(element(rng, &f, d));
+        levels.extend(element(rng, &f, d * k));
         f.degrees.push(d * k);
     }
     if rng.gen_bool(0.1) {
