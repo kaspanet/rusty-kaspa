@@ -263,6 +263,9 @@ pub struct OverrideParams {
 
     /// Crescendo activation DAA score
     pub crescendo_activation: Option<ForkActivation>,
+
+    /// Activation DAA score for the post-quantum signature opcodes
+    pub pq_activation: Option<ForkActivation>,
 }
 
 impl From<Params> for OverrideParams {
@@ -292,6 +295,7 @@ impl From<Params> for OverrideParams {
             pruning_proof_m: Some(p.pruning_proof_m),
             blockrate: Some(p.blockrate),
             crescendo_activation: Some(p.crescendo_activation),
+            pq_activation: Some(p.pq_activation),
         }
     }
 }
@@ -357,6 +361,9 @@ pub struct Params {
 
     /// Crescendo activation DAA score
     pub crescendo_activation: ForkActivation,
+
+    /// Activation DAA score for the post-quantum signature opcodes
+    pub pq_activation: ForkActivation,
 }
 
 impl Params {
@@ -537,6 +544,7 @@ impl Params {
                 .unwrap_or(self.pre_crescendo_target_time_per_block),
 
             crescendo_activation: overrides.crescendo_activation.unwrap_or(self.crescendo_activation),
+            pq_activation: overrides.pq_activation.unwrap_or(self.pq_activation),
         }
     }
 }
@@ -649,6 +657,7 @@ pub const MAINNET_PARAMS: Params = Params {
 
     // Roughly 2025-05-05 1500 UTC
     crescendo_activation: ForkActivation::new(110_165_000),
+    pq_activation: ForkActivation::never(),
 };
 
 pub const TESTNET_PARAMS: Params = Params {
@@ -705,6 +714,7 @@ pub const TESTNET_PARAMS: Params = Params {
 
     // 18:30 UTC, March 6, 2025
     crescendo_activation: ForkActivation::new(88_657_000),
+    pq_activation: ForkActivation::never(),
 };
 
 pub const TESTNET14_PARAMS: Params = Params {
@@ -747,6 +757,7 @@ pub const TESTNET14_PARAMS: Params = Params {
     pre_crescendo_target_time_per_block: 1000,
 
     crescendo_activation: ForkActivation::always(),
+    pq_activation: ForkActivation::always(),
 };
 
 pub const SIMNET_PARAMS: Params = Params {
@@ -789,6 +800,7 @@ pub const SIMNET_PARAMS: Params = Params {
     pre_crescendo_target_time_per_block: TenBps::target_time_per_block(),
 
     crescendo_activation: ForkActivation::always(),
+    pq_activation: ForkActivation::never(),
 };
 
 pub const DEVNET_PARAMS: Params = Params {
@@ -830,6 +842,7 @@ pub const DEVNET_PARAMS: Params = Params {
     pre_crescendo_target_time_per_block: TenBps::target_time_per_block(),
 
     crescendo_activation: ForkActivation::always(),
+    pq_activation: ForkActivation::never(),
 };
 
 #[cfg(test)]
