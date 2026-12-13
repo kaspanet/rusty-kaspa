@@ -9,6 +9,7 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            dagknight_rank::RankStoreReader,
             ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
@@ -62,8 +63,10 @@ pub struct DagknightTieBreaker<
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
+    P: RankStoreReader,
 > {
     pub coloring_store: Arc<C>,
+    rank_store: Arc<P>,
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub reachability_service: MTReachabilityService<R>,
@@ -74,15 +77,17 @@ impl<
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> DagknightTieBreaker<C, O, D, R>
+    P: RankStoreReader,
+> DagknightTieBreaker<C, O, D, R, P>
 {
     pub fn new(
         coloring_store: Arc<C>,
+        rank_store: Arc<P>,
         headers_store: Arc<O>,
         relations_store: Arc<RwLock<D>>,
         reachability_service: MTReachabilityService<R>,
     ) -> Self {
-        Self { coloring_store, headers_store, relations_store, reachability_service }
+        Self { coloring_store, rank_store, headers_store, relations_store, reachability_service }
     }
 
     /// Computes the free-search k-colouring reference cluster.
@@ -99,6 +104,7 @@ impl<
             k,
             conflict_genesis,
             self.coloring_store.clone(),
+            self.rank_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
@@ -155,6 +161,7 @@ impl<
             k_prime,
             conflict_genesis,
             self.coloring_store.clone(),
+            self.rank_store.clone(),
             self.headers_store.clone(),
             relations_service,
             reachability_service.clone(),
@@ -232,7 +239,8 @@ impl<
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> TieBreaker for DagknightTieBreaker<C, O, D, R>
+    P: RankStoreReader,
+> TieBreaker for DagknightTieBreaker<C, O, D, R, P>
 {
     /// Implements Algorithm 4 from the DAGKnight paper.
     ///
@@ -279,7 +287,7 @@ mod tests {
 
     use crate::{
         model::stores::{
-            conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore,
+            conflict_zone_coloring::MemoryConflictZoneColoringStore, dagknight_rank::MemoryRankStore, headers::MemoryHeaderStore,
             reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
         },
         processes::reachability::tests::{DagBlock, DagBuilder},
@@ -311,8 +319,13 @@ mod tests {
         pub hash_z: Hash,
         pub hash_y: Hash,
         pub hash_x: Hash,
-        pub tie_breaker:
-            DagknightTieBreaker<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
+        pub tie_breaker: DagknightTieBreaker<
+            MemoryConflictZoneColoringStore,
+            MemoryHeaderStore,
+            MemoryRelationsStore,
+            MemoryReachabilityStore,
+            MemoryRankStore,
+        >,
     }
 
     impl TestDag {
@@ -327,6 +340,7 @@ mod tests {
 
             let dk_map = RefCell::new(HashMap::new());
             let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+            let rank_store = Arc::new(MemoryRankStore::new());
             let headers_store = Arc::new(MemoryHeaderStore::new());
             let mut reachability = MemoryReachabilityStore::new();
             let mut relations_store = MemoryRelationsStore::new();
@@ -359,8 +373,13 @@ mod tests {
             }
 
             let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-            let tie_breaker =
-                DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+            let tie_breaker = DagknightTieBreaker::new(
+                coloring_store,
+                rank_store,
+                headers_store,
+                Arc::new(RwLock::new(relations_store)),
+                reachability_service,
+            );
 
             Self { hash_a, hash_b, hash_c, hash_d, hash_z, hash_y, hash_x, tie_breaker }
         }
@@ -463,6 +482,7 @@ mod tests {
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+        let rank_store = Arc::new(MemoryRankStore::new());
         let headers_store = Arc::new(MemoryHeaderStore::new());
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations_store = MemoryRelationsStore::new();
@@ -495,8 +515,13 @@ mod tests {
         }
 
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            rank_store,
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+        );
 
         // Chain 2: [X, Y, Z, A] (right side, towards genesis)
         let chain_right = vec![hash_x, hash_y, hash_z, hash_a];
