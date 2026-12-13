@@ -273,7 +273,7 @@ impl ConsensusStorage {
         // TODO[DK]: Small cache policy for dagknight data; this can be tuned via perf params later
         let coloring_builder = PolicyBuilder::new().bytes_budget(scaled(5_000_000)).tracked_bytes();
         let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), coloring_builder.build()));
-        let dagknight_rank_store = Arc::new(DbRankStore::new(db.clone(), CachePolicy::Count(1024)));
+        let dagknight_rank_store = Arc::new(DbRankStore::new(db.clone(), CachePolicy::Count(256)));
         let umc_persistence_store = Arc::new(DbUmcCascadeStore::new(db.clone(), CachePolicy::Count(256)));
 
         Arc::new(Self {

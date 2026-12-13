@@ -7,7 +7,7 @@ use kaspa_database::{
 };
 use kaspa_hashes::Hash;
 use parking_lot::RwLock;
-use rocksdb::WriteBatch;
+use rocksdb::{IterateBounds, WriteBatch};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct RankKey {
@@ -15,10 +15,10 @@ pub struct RankKey {
 }
 
 impl RankKey {
-    pub fn new(block: Hash, conflict_genesis: Hash) -> Self {
+    pub fn new(conflict_genesis: Hash, block: Hash) -> Self {
         let mut bytes = [0u8; kaspa_hashes::HASH_SIZE * 2];
-        bytes[..kaspa_hashes::HASH_SIZE].copy_from_slice(block.as_ref());
-        bytes[kaspa_hashes::HASH_SIZE..].copy_from_slice(conflict_genesis.as_ref());
+        bytes[..kaspa_hashes::HASH_SIZE].copy_from_slice(conflict_genesis.as_ref());
+        bytes[kaspa_hashes::HASH_SIZE..].copy_from_slice(block.as_ref());
         Self { bytes }
     }
 }
@@ -36,17 +36,17 @@ impl fmt::Display for RankKey {
 }
 
 pub trait RankStoreReader: Send + Sync {
-    fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<KType, StoreError>;
+    fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<Option<KType>, StoreError>;
 }
 
 pub trait RankStore: RankStoreReader {
     fn insert_rank(&self, block: Hash, conflict_genesis: Hash, rank: KType) -> Result<(), StoreError>;
-    fn delete_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<(), StoreError>;
+    fn prune_by_conflict_genesis(&self, batch: &mut WriteBatch, conflict_genesis: Hash) -> Result<u32, StoreError>;
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MemoryRankStore {
-    ranks: RwLock<HashMap<RankKey, KType>>,
+    ranks: Arc<RwLock<HashMap<RankKey, KType>>>,
 }
 
 impl MemoryRankStore {
@@ -56,32 +56,27 @@ impl MemoryRankStore {
 }
 
 impl RankStoreReader for MemoryRankStore {
-    fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<KType, StoreError> {
-        let key = RankKey::new(block, conflict_genesis);
-        self.ranks
-            .read()
-            .get(&key)
-            .copied()
-            .ok_or_else(|| StoreError::KeyNotFound(DbKey::new(DatabaseStorePrefixes::DagKnightRanks.as_ref(), key)))
+    fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<Option<KType>, StoreError> {
+        let key = RankKey::new(conflict_genesis, block);
+        Ok(self.ranks.read().get(&key).copied())
     }
 }
 
 impl RankStore for MemoryRankStore {
     fn insert_rank(&self, block: Hash, conflict_genesis: Hash, rank: KType) -> Result<(), StoreError> {
-        self.ranks.write().insert(RankKey::new(block, conflict_genesis), rank);
+        self.ranks.write().insert(RankKey::new(conflict_genesis, block), rank);
         Ok(())
     }
 
-    fn delete_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<(), StoreError> {
-        self.ranks.write().remove(&RankKey::new(block, conflict_genesis));
-        Ok(())
+    fn prune_by_conflict_genesis(&self, _batch: &mut WriteBatch, conflict_genesis: Hash) -> Result<u32, StoreError> {
+        let mut ranks = self.ranks.write();
+        let before = ranks.len();
+        ranks.retain(|key, _| !key.bytes.starts_with(&conflict_genesis.as_bytes()));
+        Ok((before - ranks.len()) as u32)
     }
 }
 
 #[derive(Clone)]
-// TODO(PRUNING): DEFINE AND IMPLEMENT THE LIFECYCLE FOR RANK RECORDS.
-// RANKS ARE KEYED BY BOTH BLOCK AND CONFLICT GENESIS. PRUNING MUST DETERMINE
-// WHEN EACH RECORD CAN BE REMOVED AND KEEP THE DATABASE AND CACHE CONSISTENT.
 pub struct DbRankStore {
     db: Arc<DB>,
     access: CachedDbAccess<RankKey, KType>,
@@ -91,40 +86,51 @@ impl DbRankStore {
     pub fn new(db: Arc<DB>, cache_policy: CachePolicy) -> Self {
         Self { db: Arc::clone(&db), access: CachedDbAccess::new(db, cache_policy, DatabaseStorePrefixes::DagKnightRanks.into()) }
     }
-
-    pub fn insert_rank_batch(
-        &self,
-        batch: &mut WriteBatch,
-        block: Hash,
-        conflict_genesis: Hash,
-        rank: KType,
-    ) -> Result<(), StoreError> {
-        self.access.write(BatchDbWriter::new(batch), RankKey::new(block, conflict_genesis), rank)
-    }
-
-    pub fn delete_rank_batch(&self, batch: &mut WriteBatch, block: Hash, conflict_genesis: Hash) -> Result<(), StoreError> {
-        self.access.delete(BatchDbWriter::new(batch), RankKey::new(block, conflict_genesis))
-    }
 }
 
 impl RankStoreReader for DbRankStore {
-    fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<KType, StoreError> {
-        self.access.read(RankKey::new(block, conflict_genesis))
+    fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<Option<KType>, StoreError> {
+        match self.access.read(RankKey::new(conflict_genesis, block)) {
+            Ok(rank) => Ok(Some(rank)),
+            Err(StoreError::KeyNotFound(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
 impl RankStore for DbRankStore {
     fn insert_rank(&self, block: Hash, conflict_genesis: Hash, rank: KType) -> Result<(), StoreError> {
         let mut batch = WriteBatch::default();
-        self.insert_rank_batch(&mut batch, block, conflict_genesis, rank)?;
+        self.access.write(BatchDbWriter::new(&mut batch), RankKey::new(conflict_genesis, block), rank)?;
         self.db.write(batch)?;
         Ok(())
     }
 
-    fn delete_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<(), StoreError> {
-        let mut batch = WriteBatch::default();
-        self.delete_rank_batch(&mut batch, block, conflict_genesis)?;
-        self.db.write(batch)?;
-        Ok(())
+    fn prune_by_conflict_genesis(&self, batch: &mut WriteBatch, conflict_genesis: Hash) -> Result<u32, StoreError> {
+        // Build range prefix: DagKnightRanks_prefix || conflict_genesis
+        // mimics equivalent code in `prune_by_conflict_genesis` of `DbUmcCascadeStore`
+        let mut prefix: Vec<u8> = DatabaseStorePrefixes::DagKnightRanks.into();
+        prefix.extend_from_slice(conflict_genesis.as_ref());
+        // `PrefixRange` propagates the carry across trailing 0xFF bytes; incrementing only the
+        // final byte yields `end == start` for a conflict genesis ending in 0xFF.
+        let (start, end) = rocksdb::PrefixRange(prefix.as_slice()).into_bounds();
+        // Neither bound can be absent: the leading store-prefix byte is 82, not 0xFF.
+        let (start, end) = (start.expect("prefix is non-empty"), end.expect("prefix is not all-0xFF"));
+        let mut count = 0u32;
+        let mut iter = self.db.raw_iterator();
+        iter.seek(&start);
+        while iter.valid() {
+            let key = iter.key().ok_or(StoreError::KeyNotFound(DbKey::new(
+                DatabaseStorePrefixes::DagKnightRanks.as_ref(),
+                RankKey::new(Hash::from_u64_word(0), Hash::from_u64_word(0)),
+            )))?;
+            if key >= end.as_slice() {
+                break;
+            }
+            count += 1;
+            iter.next();
+        }
+        batch.delete_range(start, end);
+        Ok(count)
     }
 }

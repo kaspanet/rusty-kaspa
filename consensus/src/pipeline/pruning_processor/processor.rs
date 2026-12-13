@@ -9,6 +9,7 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             conflict_zone_coloring::ConflictZoneColoringStore,
+            dagknight_rank::RankStore,
             ghostdag::{CompactGhostdagData, GhostdagStoreReader},
             headers::HeaderStoreReader,
             past_pruning_points::PastPruningPointsStoreReader,
@@ -520,6 +521,11 @@ impl PruningProcessor {
                 let umc_deleted = self.umc_persistence_store.prune_by_conflict_genesis(&mut batch, current).unwrap();
                 if umc_deleted > 0 {
                     trace!("[PRUNE::UMC] Root: {} | Count: {}", current, umc_deleted);
+                }
+                // Prune persisted DAGKnight ranks of zones whose conflict genesis is this block
+                let ranks_deleted = self.dagknight_rank_store.prune_by_conflict_genesis(&mut batch, current).unwrap();
+                if ranks_deleted > 0 {
+                    trace!("[PRUNE::DK_RANKS] Root: {} | Count: {}", current, ranks_deleted);
                 }
 
                 if let Some(&affiliated_proof_level) = keep_relations.get(&current) {
