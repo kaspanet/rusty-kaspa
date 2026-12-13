@@ -12,35 +12,47 @@ use kaspa_utils::mem_size::MemSizeEstimator;
 use rocksdb::{IterateBounds, WriteBatch};
 use serde::{Deserialize, Serialize};
 
+use crate::model::stores::ghostdag::ColoringKind;
+
 // ============================================================================
 // Persistence Key
 // ============================================================================
 
 /// Key for UMC cascade checkpoint persistence.
 ///
-/// Layout: conflict_genesis(32) || k(u16 BE) || next_chain_ancestor(32) || current_chain_block(32)
-/// Total: 98 bytes
-///
-/// K-coloring partition is fixed per chain block (determined at block creation time),
-/// so (CG, K, NCA, CB) uniquely identifies the checkpoint state.
+/// The block hash and coloring kind identify the node in the coloring chain.
+/// Layout: conflict_genesis(32) || k(u16 BE) || next_chain_ancestor(32) || checkpoint_block(32) || coloring_kind(1).
+/// The last byte is 0 for committed coloring and 1 for free coloring.
+/// Total: 99 bytes
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct UmcCascadeKey {
     pub conflict_genesis: Hash,
     pub k: KType,
     pub next_chain_ancestor: Hash,
-    pub current_chain_block: Hash,
+    pub checkpoint_block: Hash,
+    pub coloring_kind: ColoringKind,
     /// Precomputed bytes
-    bytes: [u8; 98],
+    bytes: [u8; 99],
 }
 
 impl UmcCascadeKey {
-    pub fn new(conflict_genesis: Hash, k: KType, next_chain_ancestor: Hash, current_chain_block: Hash) -> Self {
-        let mut bytes = [0u8; 98];
+    pub fn new(
+        conflict_genesis: Hash,
+        k: KType,
+        next_chain_ancestor: Hash,
+        checkpoint_block: Hash,
+        coloring_kind: ColoringKind,
+    ) -> Self {
+        let mut bytes = [0u8; 99];
         bytes[..32].copy_from_slice(conflict_genesis.as_ref());
         bytes[32..34].copy_from_slice(&k.to_be_bytes());
         bytes[34..66].copy_from_slice(next_chain_ancestor.as_ref());
-        bytes[66..98].copy_from_slice(current_chain_block.as_ref());
-        Self { conflict_genesis, k, next_chain_ancestor, current_chain_block, bytes }
+        bytes[66..98].copy_from_slice(checkpoint_block.as_ref());
+        bytes[98] = match coloring_kind {
+            ColoringKind::Committed => 0,
+            ColoringKind::Free => 1,
+        };
+        Self { conflict_genesis, k, next_chain_ancestor, checkpoint_block, coloring_kind, bytes }
     }
 }
 
@@ -59,8 +71,8 @@ impl AsRef<[u8]> for UmcCascadeKey {
 /// A mergeset from one level of the virtual GD chain.
 #[derive(Debug, Clone)]
 pub struct Mergeset {
-    /// The chain block whose stored cd produced this mergeset (None for the virtual mergeset).
-    pub merging_chain_block: Option<Hash>,
+    /// The block and coloring kind that produced this mergeset (None for the virtual mergeset).
+    pub coloring_source: Option<(Hash, ColoringKind)>,
     /// Blue blocks in this mergeset, assumed to be in topological order
     pub mergeset_blues: Vec<(Hash, BlueWorkType)>,
     /// Red blocks in this mergeset (may include grays - caller must filter), also assumed to be in topological order
@@ -205,7 +217,7 @@ impl UmcCascadeStore for DbUmcCascadeStore {
         while iter.valid() {
             let key = iter.key().ok_or(StoreError::KeyNotFound(DbKey::new(
                 DatabaseStorePrefixes::DagKnightUMC.as_ref(),
-                UmcCascadeKey::new(Hash::from_u64_word(0), 0, Hash::from_u64_word(0), Hash::from_u64_word(0)),
+                UmcCascadeKey::new(Hash::from_u64_word(0), 0, Hash::from_u64_word(0), Hash::from_u64_word(0), ColoringKind::Committed),
             )))?;
             if key >= end.as_slice() {
                 break;
@@ -224,7 +236,7 @@ mod tests {
     use kaspa_database::prelude::ConnBuilder;
 
     fn key(cg: u64, k: KType, nca: u64, cb: u64) -> UmcCascadeKey {
-        UmcCascadeKey::new(Hash::from_u64_word(cg), k, Hash::from_u64_word(nca), Hash::from_u64_word(cb))
+        UmcCascadeKey::new(Hash::from_u64_word(cg), k, Hash::from_u64_word(nca), Hash::from_u64_word(cb), ColoringKind::Committed)
     }
 
     fn state(voting_blocks: u64) -> UmcCascadePersistedState {
@@ -288,9 +300,11 @@ mod tests {
         let control_cg = Hash::from_u64_word(7);
 
         for k in [1u16, 2] {
-            store.insert_checkpoint(UmcCascadeKey::new(ff_cg, k, Hash::from_u64_word(2), Hash::from_u64_word(3)), state(1)).unwrap();
+            let key = UmcCascadeKey::new(ff_cg, k, Hash::from_u64_word(2), Hash::from_u64_word(3), ColoringKind::Committed);
+            store.insert_checkpoint(key, state(1)).unwrap();
         }
-        store.insert_checkpoint(UmcCascadeKey::new(control_cg, 1, Hash::from_u64_word(2), Hash::from_u64_word(3)), state(1)).unwrap();
+        let control_key = UmcCascadeKey::new(control_cg, 1, Hash::from_u64_word(2), Hash::from_u64_word(3), ColoringKind::Committed);
+        store.insert_checkpoint(control_key, state(1)).unwrap();
         assert_eq!(raw_row_count(&db, ff_cg), 2, "sanity: rows were written");
 
         let mut batch = WriteBatch::default();
@@ -318,7 +332,8 @@ mod tests {
         let upper_cg = Hash::from_slice(&upper_bytes);
 
         for cg in [lower_cg, upper_cg] {
-            store.insert_checkpoint(UmcCascadeKey::new(cg, 1, Hash::from_u64_word(2), Hash::from_u64_word(3)), state(1)).unwrap();
+            let key = UmcCascadeKey::new(cg, 1, Hash::from_u64_word(2), Hash::from_u64_word(3), ColoringKind::Committed);
+            store.insert_checkpoint(key, state(1)).unwrap();
         }
 
         let mut batch = WriteBatch::default();

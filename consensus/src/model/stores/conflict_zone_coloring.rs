@@ -1,5 +1,5 @@
 //! Conflict zone coloring store: per-block k-coloring data of a
-//! conflict zone, keyed by (conflict genesis, k, pov, free search).
+//! conflict zone, keyed by (conflict genesis, k, pov, coloring kind).
 
 use std::{cell::RefCell, collections::HashMap, fmt, sync::Arc};
 
@@ -14,12 +14,15 @@ use kaspa_utils::mem_size::MemSizeEstimator;
 use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 
+use crate::model::stores::ghostdag::ColoringKind;
+
 /// The per-block POV coloring
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct ColoringData {
     pub blue_score: u64,
     pub blue_work: BlueWorkType,
-    pub selected_parent: Hash,
+    pub coloring_progenitor: Hash,
+    pub progenitor_kind: ColoringKind,
     pub mergeset_blues: BlockHashes,
     pub mergeset_reds: BlockHashes,
     pub blues_anticone_sizes: HashKTypeMap,
@@ -29,24 +32,26 @@ impl ColoringData {
     pub fn new(
         blue_score: u64,
         blue_work: BlueWorkType,
-        selected_parent: Hash,
+        coloring_progenitor: Hash,
+        progenitor_kind: ColoringKind,
         mergeset_blues: BlockHashes,
         mergeset_reds: BlockHashes,
         blues_anticone_sizes: HashKTypeMap,
     ) -> Self {
-        Self { blue_score, blue_work, selected_parent, mergeset_blues, mergeset_reds, blues_anticone_sizes }
+        Self { blue_score, blue_work, coloring_progenitor, progenitor_kind, mergeset_blues, mergeset_reds, blues_anticone_sizes }
     }
 
-    pub fn new_with_selected_parent(selected_parent: Hash, k: KType) -> Self {
+    pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, progenitor_kind: ColoringKind, k: KType) -> Self {
         let mut mergeset_blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
         let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
-        mergeset_blues.push(selected_parent);
-        blues_anticone_sizes.insert(selected_parent, 0);
+        mergeset_blues.push(coloring_progenitor);
+        blues_anticone_sizes.insert(coloring_progenitor, 0);
 
         Self {
             blue_score: Default::default(),
             blue_work: Default::default(),
-            selected_parent,
+            coloring_progenitor,
+            progenitor_kind,
             mergeset_blues: BlockHashes::new(mergeset_blues),
             mergeset_reds: Default::default(),
             blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
@@ -104,15 +109,15 @@ pub struct ConflictZoneColoringKey {
     pub pov_hash: Hash,
     pub root_hash: Hash,
     pub k: KType,
-    pub free_search: bool,
-    // Precomputed bytes in order: root_hash || k(u16 BE) || pov_hash || free_search
+    pub kind: ColoringKind,
+    // Precomputed bytes in order: root_hash || k(u16 BE) || pov_hash || kind
     bytes: [u8; kaspa_hashes::HASH_SIZE * 2 + 3],
 }
 
 impl ConflictZoneColoringKey {
-    pub fn new(root_hash: Hash, pov_hash: Hash, k: KType, free_search: bool) -> Self {
+    pub fn new(root_hash: Hash, pov_hash: Hash, k: KType, kind: ColoringKind) -> Self {
         // Layout must match DB-level expectations where `k` is encoded as a u16
-        // (two bytes). Allocate enough space: root_hash + k(2) + pov_hash + free_search(1).
+        // (two bytes). Allocate enough space: root_hash + k(2) + pov_hash + kind(1).
         let mut bytes = [0u8; kaspa_hashes::HASH_SIZE * 2 + 3];
         let hash_size = kaspa_hashes::HASH_SIZE;
         bytes[..hash_size].copy_from_slice(root_hash.as_ref());
@@ -124,9 +129,9 @@ impl ConflictZoneColoringKey {
         bytes[hash_size + 1] = k_be[1];
 
         bytes[(hash_size + 2)..(hash_size + 2 + hash_size)].copy_from_slice(pov_hash.as_ref());
-        bytes[(2 * hash_size) + 2] = if free_search { 1 } else { 0 };
+        bytes[(2 * hash_size) + 2] = u8::from(kind == ColoringKind::Free);
 
-        Self { pov_hash, root_hash, k, free_search, bytes }
+        Self { pov_hash, root_hash, k, kind, bytes }
     }
 }
 
@@ -150,16 +155,13 @@ impl std::hash::Hash for ConflictZoneColoringKey {
         self.root_hash.hash(state);
         self.k.hash(state);
         self.pov_hash.hash(state);
-        self.free_search.hash(state);
+        self.kind.hash(state);
     }
 }
 
 impl PartialEq for ConflictZoneColoringKey {
     fn eq(&self, other: &Self) -> bool {
-        self.pov_hash == other.pov_hash
-            && self.k == other.k
-            && self.root_hash == other.root_hash
-            && self.free_search == other.free_search
+        self.pov_hash == other.pov_hash && self.k == other.k && self.root_hash == other.root_hash && self.kind == other.kind
     }
 }
 
@@ -177,7 +179,7 @@ impl MemoryConflictZoneColoringStore {
 
 impl ConflictZoneColoringStoreReader for MemoryConflictZoneColoringStore {
     fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.selected_parent)
+        Ok(self.get_data(key)?.coloring_progenitor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -246,7 +248,7 @@ impl DbConflictZoneColoringStore {
 
 impl ConflictZoneColoringStoreReader for DbConflictZoneColoringStore {
     fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.selected_parent)
+        Ok(self.get_data(key)?.coloring_progenitor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -331,13 +333,13 @@ mod tests {
         let pov: Hash = 0xBB_u64.into();
         let k: KType = 5;
 
-        let key_committed = ConflictZoneColoringKey::new(root, pov, k, false);
-        let key_free = ConflictZoneColoringKey::new(root, pov, k, true);
+        let key_committed = ConflictZoneColoringKey::new(root, pov, k, ColoringKind::Committed);
+        let key_free = ConflictZoneColoringKey::new(root, pov, k, ColoringKind::Free);
 
-        // Keys with different free_search values must be distinct
+        // Keys with different kind values must be distinct
         assert_ne!(key_committed.as_ref(), key_free.as_ref());
 
-        // Verify the free_search flag is encoded as the last byte
+        // Verify the kind flag is encoded as the last byte
         assert_eq!(key_committed.as_ref().last().unwrap(), &0u8);
         assert_eq!(key_free.as_ref().last().unwrap(), &1u8);
     }
@@ -349,8 +351,8 @@ mod tests {
         let k1: KType = 0x0001;
         let k2: KType = 0x0101; // 2nd byte is the same as above
 
-        let key1 = ConflictZoneColoringKey::new(root, pov, k1, false);
-        let key2 = ConflictZoneColoringKey::new(root, pov, k2, false);
+        let key1 = ConflictZoneColoringKey::new(root, pov, k1, ColoringKind::Committed);
+        let key2 = ConflictZoneColoringKey::new(root, pov, k2, ColoringKind::Committed);
 
         // The DB key bytes must differ when k differs. This captures the previous
         // bug where `k` was encoded incorrectly and keys collided across k values.
@@ -389,7 +391,8 @@ mod tests {
         let cd1 = ColoringData {
             blue_score: 10,
             blue_work: Default::default(),
-            selected_parent: Hash::from_u64_word(1),
+            coloring_progenitor: Hash::from_u64_word(1),
+            progenitor_kind: ColoringKind::Committed,
             mergeset_blues: Default::default(),
             mergeset_reds: Default::default(),
             blues_anticone_sizes: Default::default(),
@@ -397,14 +400,15 @@ mod tests {
         let cd2 = ColoringData {
             blue_score: 20,
             blue_work: Default::default(),
-            selected_parent: Hash::from_u64_word(2),
+            coloring_progenitor: Hash::from_u64_word(2),
+            progenitor_kind: ColoringKind::Committed,
             mergeset_blues: Default::default(),
             mergeset_reds: Default::default(),
             blues_anticone_sizes: Default::default(),
         };
 
-        let key1 = ConflictZoneColoringKey::new(root, pov, k1, false);
-        let key2 = ConflictZoneColoringKey::new(root, pov, k2, false);
+        let key1 = ConflictZoneColoringKey::new(root, pov, k1, ColoringKind::Committed);
+        let key2 = ConflictZoneColoringKey::new(root, pov, k2, ColoringKind::Committed);
 
         // Insert both into the DB-backed store
         store.insert(key1.clone(), Arc::new(cd1)).expect("insert k1");
