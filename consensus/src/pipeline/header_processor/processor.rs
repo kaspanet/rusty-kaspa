@@ -355,7 +355,8 @@ impl HeaderProcessor {
     fn ghostdag(&self, ctx: &mut HeaderProcessingContext) {
         let coloring_ghostdag_data = self.coloring_ghostdag_store.get_data(ctx.hash).optional().unwrap().unwrap_or_else(|| {
             Arc::new(if self.dagknight_activation.is_active(ctx.header.daa_score) {
-                let DagknightData { selected_parent: dk_sp, .. } = self.dagknight_executor.dagknight(&ctx.known_direct_parents);
+                let DagknightData { selected_parent: dk_sp, .. } =
+                    self.dagknight_executor.dagknight_with_preserved_ranks(ctx.hash, &ctx.known_direct_parents);
                 self.coloring_ghostdag_manager.incremental_coloring(&ctx.known_direct_parents, dk_sp)
             } else {
                 self.coloring_ghostdag_manager.ghostdag(&ctx.known_direct_parents)

@@ -14,7 +14,7 @@ use kaspa_consensus::{
     model::{
         services::reachability::MTReachabilityService,
         stores::{
-            conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore,
+            conflict_zone_coloring::MemoryConflictZoneColoringStore, dagknight_rank::MemoryRankStore, headers::MemoryHeaderStore,
             reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
         },
     },
@@ -96,6 +96,7 @@ fn run_tie_breaking_at_k(k: KType) -> (Hash, usize) {
     let dk_executor = DagknightExecutor {
         genesis_hash: ORIGIN,
         coloring_store: coloring_store.clone(),
+        rank_store: Arc::new(MemoryRankStore::new()),
         headers_store: headers_store.clone(),
         reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
         relations_store: Arc::new(RwLock::new(relations.clone())),

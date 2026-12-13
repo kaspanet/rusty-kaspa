@@ -89,6 +89,7 @@ pub enum DatabaseStorePrefixes {
     // ---- DagKnight ----
     DagKnight = 80,
     DagKnightUMC = 81,
+    DagKnightRanks = 82,
 
     // ---- Separator ----
     /// Reserved as a separator
