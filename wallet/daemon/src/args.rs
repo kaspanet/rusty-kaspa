@@ -4,6 +4,7 @@ use std::{ffi::OsString, net::SocketAddr};
 
 pub struct Args {
     pub password: Option<String>,
+    pub password_stdin: bool,
     pub name: Option<String>,
     pub rpc_server: Option<String>,
     pub network_id: Option<String>,
@@ -25,6 +26,7 @@ impl Args {
 
         Ok(Args {
             password: matches.get_one::<String>("password").cloned(),
+            password_stdin: matches.get_flag("password-stdin"),
             name: matches.get_one::<String>("name").cloned(),
             rpc_server: matches.get_one::<String>("rpc-server").cloned(),
             network_id: matches.get_one::<String>("network-id").cloned(),
@@ -42,6 +44,13 @@ pub fn cli() -> Command {
         .about(format!("{} (kaspawalletd) v{}", env!("CARGO_PKG_DESCRIPTION"), version()))
         .version(env!("CARGO_PKG_VERSION"))
         .arg(Arg::new("password").long("password").short('p').help("Wallet password"))
+        .arg(
+            Arg::new("password-stdin")
+                .long("password-stdin")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("password")
+                .help("Read wallet password from stdin"),
+        )
         .arg(Arg::new("name").long("name").short('n').help("Name of wallet"))
         .arg(Arg::new("rpc-server").long("rpc-server").short('s').help("Private RPC server URL"))
         .arg(
@@ -106,6 +115,18 @@ mod tests {
     fn password_optional() {
         let args = parse(&["--network-id", "mainnet"]).unwrap();
         assert!(args.password.is_none());
+    }
+
+    #[test]
+    fn password_stdin_flag() {
+        assert!(parse(&["--password-stdin", "--network-id", "mainnet"]).unwrap().password_stdin);
+        assert!(!parse(&["--network-id", "mainnet"]).unwrap().password_stdin);
+    }
+
+    #[test]
+    fn password_conflicts_with_password_stdin() {
+        let err = parse(&["-p", "x", "--password-stdin", "--network-id", "mainnet"]).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
     }
 
     #[test]

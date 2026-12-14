@@ -17,7 +17,7 @@ The following Go `kaspawalletd` features are **not supported in this version** a
 Other planned items:
 - Import of Go `keys.json`, carrying over `lastUsedExternal/InternalIndex`.
 - Wallet file lock.
-- Password from env or file.
+- Password from an environment variable.
 - Configurable RPC timeout.
 - Daemon Docker image.
 
@@ -69,7 +69,7 @@ Go `kaspawallet` CLI commands against the Rust daemon:
 | Node protocol | gRPC to Go `kaspad` (`--rpcserver`, default `localhost`) | wRPC Borsh to `rusty-kaspad` (`--rpc-server`), or a public node via the resolver (`--network-id`) |
 | Key storage | `~/.kaspawallet/keys.json` (`--keys-file`): plaintext xpubs, encrypted mnemonics | wallet-core `~/.kaspa/<name>.wallet`, fully encrypted, created with `kaspa-cli`. `keys.json` cannot be loaded yet. |
 | Accounts | One keys file = one account (single-sig or multisig) | The wallet must contain exactly one active account. It must be BIP32 single-sig Schnorr to create or sign transactions, and account index 0 for Go PST interop (`m/44'/111111'/0'`). |
-| Password | Not needed at start. Passed per request (`Send`, `Sign`, `BumpFee`). | Required at startup (`--password`, to decrypt storage) **and** per request |
+| Password | Not needed at start. Passed per request (`Send`, `Sign`, `BumpFee`). | Required at startup to decrypt storage (terminal prompt, `--password-stdin` or `--password`) **and** per request |
 | Listen default | `localhost:8082` | `127.0.0.1:8082` |
 | Network selection | `--testnet` / `--devnet` / `--simnet`, `--override-dag-params-file` | Taken from the node and optionally checked against `--network-id`. Mainnet, testnet-10 and testnet-12 are supported. Devnet and simnet are untested. |
 | Other flags | `--wait-timeout`, `--profile` | Not available |
@@ -116,15 +116,48 @@ exit
 
 ```sh
 # Own node (recommended); rusty-kaspad needs wRPC Borsh enabled, e.g. --rpclisten-borsh=default
-kaspa-wallet-daemon --password '<wallet password>' --rpc-server ws://127.0.0.1:17210 --network-id testnet-10
+kaspa-wallet-daemon --rpc-server ws://127.0.0.1:17210 --network-id testnet-10
 
 # Public node via resolver (exposes wallet addresses to third parties)
-kaspa-wallet-daemon --password '<wallet password>' --network-id mainnet
+kaspa-wallet-daemon --network-id mainnet
 ```
+
+The wallet password is needed once at startup to decrypt the wallet file. There are three ways to pass it:
+
+- **Terminal prompt** (default). Without `--password` or `--password-stdin` the daemon asks for the password on the
+  terminal and does not echo it. Backspace erases, Enter confirms, Ctrl-C cancels, and Ctrl-D on an empty line aborts.
+  Without a terminal (systemd, `docker run` without `-t`, `ssh` without `-t`) the daemon exits with an error instead of
+  waiting. A daemon started in the background from a shell (`&`) is stopped by the shell until it is brought to the
+  foreground.
+- **`--password-stdin`**, for scripts and services. The first line of stdin is the password. A trailing line break
+  (`\n` or `\r\n`) is dropped, and the rest of the input is ignored. An empty line is an empty password; input that ends
+  before any line is refused. The daemon waits until the line or end of input arrives, so do not leave stdin open
+  without writing to it. Text typed at a terminal with this flag is echoed, so use the prompt for interactive starts.
+- **`--password`**. The password becomes part of the command line and is visible to other local users in `ps` and
+  `/proc/<pid>/cmdline`, and it may end up in the shell history. Prefer one of the options above.
+
+```sh
+# Password file readable only by the daemon user
+install -m 600 /dev/null ~/.kaspa/wallet-password
+$EDITOR ~/.kaspa/wallet-password
+kaspa-wallet-daemon --password-stdin --network-id mainnet < ~/.kaspa/wallet-password
+```
+
+systemd unit (the password file is read by systemd and passed as stdin):
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/kaspa-wallet-daemon --password-stdin --rpc-server ws://127.0.0.1:17110 --network-id mainnet
+StandardInput=file:/etc/kaspa/wallet-password
+```
+
+Whichever way the password is passed, a password longer than 1024 bytes (whitespace included) is refused, and leading
+and trailing whitespace is removed.
 
 | Flag | Default | Description |
 |---|---|---|
-| `-p, --password` | prompt | Wallet storage password |
+| `-p, --password` | prompt | Wallet storage password. Visible in `ps`; prefer the prompt or `--password-stdin`. |
+| `--password-stdin` | off | Read the wallet password from the first line of stdin. Cannot be combined with `--password`. |
 | `-n, --name` | `kaspa` | Wallet file name in `~/.kaspa` |
 | `-s, --rpc-server` | — | wRPC Borsh URL of the node |
 | `--network-id` | — | `mainnet`, `testnet-10`, `testnet-12`. Required without `--rpc-server`. Otherwise checked against the node. |
@@ -169,6 +202,7 @@ cargo test -p kaspa-wallet-daemon -p kaspa-wallet-grpc-core -p kaspa-wallet-grpc
 Coverage:
 
 - CLI parsing
+- Startup password input: stdin line parsing and limits, prompt key handling (Enter, Backspace, Ctrl-C, Ctrl-D)
 - Amount and fee-rate validation, max-fee capping
 - Used-outpoint expiry
 - Balance computation and coinbase maturity

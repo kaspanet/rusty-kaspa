@@ -23,6 +23,7 @@ tonic.workspace = true
 tokio = { workspace = true, features = ["signal", "time"] }
 clap.workspace = true
 crossterm.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

@@ -4426,6 +4426,7 @@ dependencies = [
  "kaspa-wallet-grpc-core",
  "kaspa-wallet-grpc-server",
  "log",
+ "thiserror 2.0.18",
  "tokio",
  "tonic",
 ]

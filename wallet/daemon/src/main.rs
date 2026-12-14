@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     kaspa_core::log::init_logger(None, "");
     let args = Args::parse();
     let requested_network_id = args.network_id.as_deref().map(NetworkId::from_str).transpose()?;
-    let password = password::resolve_password(args.password)?;
+    let password = password::resolve_password(&args)?;
 
     let wallet = Arc::new(Wallet::try_new(Wallet::local_store()?, Some(Resolver::default()), None)?);
     wallet.clone().wallet_open(password.into(), args.name, false, false).await?;
