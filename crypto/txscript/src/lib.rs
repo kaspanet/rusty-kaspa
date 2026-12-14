@@ -2166,7 +2166,7 @@ mod tests {
         let entries = vec![UtxoEntry::new(50, spk.clone(), 0, false, None), UtxoEntry::new(60, spk, 0, false, None)];
         let outputs = [10, 20].map(|value| TransactionOutput::new(value, ScriptPublicKey::new(0, vec![OpTrue].into()))).to_vec();
 
-        for (version, compute_commit) in [(0, SigopCount(1).into()), (1, ComputeBudget(11).into())] {
+        for (version, compute_commit) in [(0, SigopCount(1).into()), (1, ComputeBudget(0).into())] {
             let inputs = [0, 1].map(|index| TransactionInput {
                 previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::default(), index },
                 signature_script: vec![],
@@ -2183,9 +2183,21 @@ mod tests {
                         ScriptBuilder::new().add_data(digest.as_bytes().as_slice())?.add_data(&[flag.to_u8()])?.drain();
                     let tx = PopulatedTransaction::new(&tx, entries.clone());
                     let (input, entry) = tx.populated_input(1);
-                    let ctx = EngineCtx::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
-                    let mut vm = TxScriptEngine::from_transaction_input(&tx, input, 1, entry, ctx, EngineFlags::default());
+                    let execution_cache = SigHashReusedValuesUnsync::new();
+                    let ctx = EngineCtx::new(&cache).with_reused(&execution_cache).with_pq_opcodes(true);
+                    // The 32-byte hash and OpEqual's one-byte result incur ordinary stack charges.
+                    let stack_units = ScriptUnits(32 + 1);
+                    let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                        &tx,
+                        input,
+                        1,
+                        entry,
+                        ctx,
+                        EngineFlags::default(),
+                        stack_units,
+                    );
                     assert_eq!(vm.execute(), Ok(()), "{flag}");
+                    assert_eq!(vm.used_script_units(), stack_units, "{flag}");
                 }
             }
 
@@ -2229,7 +2241,7 @@ mod tests {
                 previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::default(), index: 0 },
                 signature_script: vec![],
                 sequence: 0,
-                compute_commit: ComputeBudget(30).into(),
+                compute_commit: ComputeBudget(20).into(),
             }],
             vec![TransactionOutput::new(10, spk.clone())],
             0,
@@ -2260,7 +2272,7 @@ mod tests {
             get_sig_op_count_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&tx.inputs[0].signature_script, &spk),
             0
         );
-        assert_match!(verify(&mut tx, &signature, ScriptUnits(299_999))?, Err(TxScriptError::ExceededCommittedScriptUnits { .. }));
+        assert_match!(verify(&mut tx, &signature, ScriptUnits(199_999))?, Err(TxScriptError::ExceededCommittedScriptUnits { .. }));
         signature[0] ^= 1;
         assert_eq!(verify(&mut tx, &signature, budget)?, Err(TxScriptError::EvalFalse));
         assert_eq!(verify(&mut tx, &signature[..signature.len() - 1], budget)?, Err(TxScriptError::InvalidSphincsPlusSignature));

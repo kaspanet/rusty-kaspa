@@ -347,7 +347,7 @@ mod tests {
                 previous_outpoint: TransactionOutpoint::new(TransactionId::default(), 0),
                 signature_script: vec![],
                 sequence: 0,
-                compute_commit: ComputeBudget(11).into(),
+                compute_commit: ComputeBudget(0).into(),
             }],
             vec![TransactionOutput::new(1, spk.clone())],
             0,

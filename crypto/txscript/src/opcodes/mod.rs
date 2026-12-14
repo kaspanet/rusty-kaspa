@@ -34,7 +34,6 @@ pub const OP_DATA_MAX_VAL: u8 = self::codes::OpData75;
 pub const OP_1_NEGATE_VAL: u8 = 0x81;
 
 const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
-const SIGHASH_SCRIPT_UNITS: ScriptUnits = ScriptUnits(100_000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {
@@ -1518,7 +1517,6 @@ opcode_list! {
             return Err(TxScriptError::InvalidSigHashTypeLength(flag.len()));
         };
         let hash_type = SigHashType::from_u8(flag_byte).map_err(|_| TxScriptError::InvalidSigHashType(flag_byte))?;
-        vm.consume_script_units(SIGHASH_SCRIPT_UNITS)?;
         let hash = calc_schnorr_signature_hash(tx, idx, hash_type, vm.reused_values);
         vm.dstack.push_item(hash)
     }
