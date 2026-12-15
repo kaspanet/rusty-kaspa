@@ -19,6 +19,7 @@ std = [
     "kaspa-hashes/std",
     "kaspa-math/std",
     "kaspa-muhash/std",
+    "kaspa-quhash/std",
     "kaspa-smt/std",
     "kaspa-txscript-errors/std",
     "kaspa-utils/std",
@@ -78,6 +79,7 @@ kaspa-math.workspace = true
 kaspa-smt.workspace = true
 kaspa-merkle.workspace = true
 kaspa-muhash.workspace = true
+kaspa-quhash.workspace = true
 kaspa-txscript-errors.workspace = true
 kaspa-utils.workspace = true
 serde.workspace = true

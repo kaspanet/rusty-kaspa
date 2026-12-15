@@ -6,6 +6,7 @@ pub mod header;
 pub mod sighash;
 pub mod sighash_type;
 pub mod tx;
+pub mod utxo;
 
 #[cfg(feature = "wasm32-sdk")]
 pub mod wasm;
