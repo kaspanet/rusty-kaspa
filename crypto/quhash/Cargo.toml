@@ -1,0 +1,26 @@
+[package]
+name = "kaspa-quhash"
+description = "QuHash UTXO commitment primitives"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+include.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["parallel"]
+std = ["blake2b_simd/std", "kaspa-hashes/std"]
+parallel = ["std", "dep:rayon"]
+
+[dependencies]
+blake2b_simd.workspace = true
+kaspa-hashes.workspace = true
+rayon = { workspace = true, optional = true }
+
+[dev-dependencies]
+hex-literal.workspace = true
+
+[lints]
+workspace = true

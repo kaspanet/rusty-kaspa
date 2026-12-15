@@ -3760,6 +3760,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaspa-quhash"
+version = "2.3.0"
+dependencies = [
+ "blake2b_simd",
+ "hex-literal",
+ "kaspa-hashes",
+ "rayon",
+]
+
+[[package]]
 name = "kaspa-r0-recursion-legacy"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
