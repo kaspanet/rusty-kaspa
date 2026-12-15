@@ -2,12 +2,13 @@
 //! WASM bindings for KIP-21 lane proofs, lane keys and lane tips.
 //!
 
-use crate::model::{lane_proof::verify_seq_commit_lane_proof, *};
+use crate::model::*;
 use kaspa_consensus_core::subnets::{SUBNETWORK_ID_SIZE, SubnetworkId};
 use kaspa_rpc_macros::declare_typescript_wasm_interface as declare;
 use kaspa_seq_commit::{
     hashing::{activity_digest_lane, activity_leaf, lane_key, lane_tip_next, mergeset_context_hash},
     types::{LaneTipInput, MergesetContext},
+    verify::verify_lane_proof,
 };
 use serde::Deserialize;
 use serde_wasm_bindgen::from_value;
@@ -138,8 +139,8 @@ struct LaneTransaction {
 #[wasm_bindgen(js_name = verifySeqCommitLaneProof)]
 pub fn js_verify_seq_commit_lane_proof(args: IVerifySeqCommitLaneProofArgs) -> Result<RpcLaneEntryOrUndefinedT, JsError> {
     let VerifyArgs { proof, lane_key, seq_commit, parent_seq_commit } = from_value(args.into()).map_err(js_error)?;
-    let lane = verify_seq_commit_lane_proof(&proof, &lane_key, &seq_commit, parent_seq_commit.as_ref()).map_err(js_error)?;
-    Ok(match lane {
+    verify_lane_proof(&proof.as_lane_proof(&lane_key), seq_commit, parent_seq_commit).map_err(js_error)?;
+    Ok(match &proof.lane {
         Some(lane) => to_value(lane).map_err(js_error)?,
         None => JsValue::UNDEFINED,
     }

@@ -4058,6 +4058,24 @@ pub struct GetSeqCommitLaneProofResponse {
     pub inactivity_shortcut: RpcHash,
 }
 
+impl GetSeqCommitLaneProofResponse {
+    /// This response as the proof of `lane_key` (the key it was requested for), for
+    /// [`kaspa_seq_commit::verify::verify_lane_proof`] against the queried block's `accepted_id_merkle_root`.
+    pub fn as_lane_proof<'a>(&'a self, lane_key: &'a RpcHash) -> kaspa_seq_commit::verify::SmtLaneProof<'a> {
+        kaspa_seq_commit::verify::SmtLaneProof {
+            proof: &self.smt_proof,
+            lane_key,
+            lane: self
+                .lane
+                .as_ref()
+                .map(|lane| kaspa_seq_commit::types::SmtLeafInput { lane_tip: &lane.tip, blue_score: lane.blue_score }),
+            payload_and_ctx_digest: &self.payload_and_ctx_digest,
+            parent_seq_commit: &self.parent_seq_commit,
+            inactivity_shortcut: self.inactivity_shortcut,
+        }
+    }
+}
+
 impl Serializer for GetSeqCommitLaneProofResponse {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
         store!(u16, &1, writer)?;

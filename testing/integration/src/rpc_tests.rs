@@ -1145,16 +1145,10 @@ async fn seq_commit_lane_proof_test() {
 
     // The helper also checks the selected parent's commitment: B1 is B2's selected parent.
     let seq_commit2 = header2.accepted_id_merkle_root;
-    assert!(
-        lane_proof::verify_seq_commit_lane_proof(
-            &coinbase_proof,
-            &coinbase_lane_key,
-            &seq_commit2,
-            Some(&header.accepted_id_merkle_root)
-        )
-        .is_ok()
-    );
-    assert!(lane_proof::verify_seq_commit_lane_proof(&coinbase_proof, &coinbase_lane_key, &seq_commit2, Some(&seq_commit2)).is_err());
+    use kaspa_seq_commit::verify::verify_lane_proof;
+    let coinbase_lane_proof = coinbase_proof.as_lane_proof(&coinbase_lane_key);
+    assert!(verify_lane_proof(&coinbase_lane_proof, seq_commit2, Some(header.accepted_id_merkle_root)).is_ok());
+    assert!(verify_lane_proof(&coinbase_lane_proof, seq_commit2, Some(seq_commit2)).is_err());
 
     wrpc.disconnect().await.unwrap();
     drop(wrpc);
@@ -1165,11 +1159,10 @@ async fn seq_commit_lane_proof_test() {
 
 fn verify_lane_proof_locally(header: &Header, lane_key: Hash, response: &GetSeqCommitLaneProofResponse) {
     use kaspa_hashes::SeqCommitActiveNode;
-    use kaspa_rpc_core::model::lane_proof::verify_seq_commit_lane_proof;
     use kaspa_seq_commit::{
         hashing::smt_leaf_hash,
         types::SmtLeafInput,
-        verify::{SmtMetadata, verify_smt_metadata},
+        verify::{SmtMetadata, verify_lane_proof, verify_smt_metadata},
     };
     use kaspa_smt::proof::OwnedSmtProof;
 
@@ -1195,10 +1188,8 @@ fn verify_lane_proof_locally(header: &Header, lane_key: Hash, response: &GetSeqC
     )
     .expect("verify_smt_metadata");
 
-    // The same check through the client helper, against the header's commitment.
-    let lane = verify_seq_commit_lane_proof(response, &lane_key, &header.accepted_id_merkle_root, None)
-        .expect("verify_seq_commit_lane_proof");
-    assert_eq!(lane, response.lane.as_ref());
+    // The same check through `verify_lane_proof`, against the header's commitment.
+    verify_lane_proof(&response.as_lane_proof(&lane_key), header.accepted_id_merkle_root, None).expect("verify_lane_proof");
     let other = Hash::from_bytes([0xEE; 32]);
-    assert!(verify_seq_commit_lane_proof(response, &lane_key, &other, None).is_err());
+    assert!(verify_lane_proof(&response.as_lane_proof(&lane_key), other, None).is_err());
 }
