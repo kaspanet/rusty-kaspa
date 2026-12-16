@@ -2,12 +2,14 @@ use crate::imports::*;
 use crate::result::Result;
 use js_sys::Array;
 use kaspa_consensus_client::{Transaction, sign_with_multiple_v3};
+use kaspa_consensus_core::hashing::sighash::{SigHashReusedValuesUnsync, calc_schnorr_signature_hash};
 use kaspa_consensus_core::hashing::wasm::SighashType;
-use kaspa_consensus_core::sign::sign_input;
+use kaspa_consensus_core::sign::{sign_input, verify_input_signature, verify_schnorr_hash};
 use kaspa_consensus_core::tx::PopulatedTransaction;
 use kaspa_consensus_core::{hashing::sighash_type::SIG_HASH_ALL, sign::verify};
 use kaspa_hashes::Hash;
 use kaspa_wallet_keys::privatekey::PrivateKey;
+use kaspa_wallet_keys::publickey::{PublicKey, PublicKeyT};
 use kaspa_wasm_core::types::HexString;
 use serde_wasm_bindgen::from_value;
 
@@ -87,6 +89,58 @@ pub fn create_input_signature(
     );
 
     Ok(signature.to_hex().into())
+}
+
+/// `calcSchnorrSignatureHash()` returns the signature hash that a Schnorr signature of the given input commits to,
+/// computed as consensus computes it. The transaction must carry the UTXO entries spent by its inputs.
+/// @category Wallet SDK
+#[wasm_bindgen(js_name = "calcSchnorrSignatureHash")]
+pub fn calc_schnorr_signature_hash_js(tx: &Transaction, input_index: u32, sighash_type: Option<SighashType>) -> Result<HexString> {
+    let (cctx, utxos) = tx.tx_and_utxos()?;
+    let input_index = input_index as usize;
+    if input_index >= cctx.inputs.len() {
+        return Err(Error::custom(format!("Input index {input_index} is out of range")));
+    }
+    let populated_transaction = PopulatedTransaction::new(&cctx, utxos);
+    let reused_values = SigHashReusedValuesUnsync::new();
+    let hash = calc_schnorr_signature_hash(
+        &populated_transaction,
+        input_index,
+        sighash_type.unwrap_or(SighashType::All).into(),
+        &reused_values,
+    );
+    Ok(hash.to_hex().into())
+}
+
+/// `verifySchnorrSignature()` verifies a 64-byte Schnorr signature (hex) over a 32-byte message hash (hex), such as
+/// the result of {@link calcSchnorrSignatureHash}, with the x-only form of the given public key.
+/// Returns `false` if the signature does not verify.
+/// @category Wallet SDK
+#[wasm_bindgen(js_name = "verifySchnorrSignature")]
+pub fn verify_schnorr_signature_js(public_key: &PublicKeyT, hash: HexString, signature: HexString) -> Result<bool> {
+    let public_key = PublicKey::try_owned_from(public_key)?;
+    let hash = Hash::from_str(&String::try_from(hash).map_err(Error::custom)?).map_err(|_| Error::custom("Invalid hash"))?;
+    let signature = String::try_from(signature).map_err(Error::custom)?;
+    let mut signature_bytes = [0u8; 64];
+    if signature.len() != 128 {
+        return Ok(false);
+    }
+    faster_hex::hex_decode(signature.as_bytes(), &mut signature_bytes)?;
+    let Ok(signature) = secp256k1::schnorr::Signature::from_slice(&signature_bytes) else { return Ok(false) };
+    Ok(verify_schnorr_hash(&public_key.xonly_public_key, &hash, &signature))
+}
+
+/// `verifyInputSignature()` checks the Schnorr signature of an input that spends a pay-to-public-key output the way
+/// consensus would: a single 65-byte push of the signature and its sighash type, verified against the public key of
+/// the spent output. The transaction must carry the UTXO entries spent by its inputs.
+/// Returns `false` if the signature is malformed or does not verify; throws if the input does not exist or does not
+/// spend a Schnorr pay-to-public-key output.
+/// @category Wallet SDK
+#[wasm_bindgen(js_name = "verifyInputSignature")]
+pub fn verify_input_signature_js(tx: &Transaction, input_index: u32) -> Result<bool> {
+    let (cctx, utxos) = tx.tx_and_utxos()?;
+    let populated_transaction = PopulatedTransaction::new(&cctx, utxos);
+    Ok(verify_input_signature(&populated_transaction, input_index as usize)?)
 }
 
 /// @category Wallet SDK
