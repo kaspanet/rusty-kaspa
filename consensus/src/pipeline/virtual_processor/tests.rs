@@ -153,6 +153,158 @@ impl TestContext {
     }
 }
 
+/// Pin merge-set processing on MuHash networks before integrating QuHash. MuHash
+/// is insensitive to transaction order, and a creation and its spend cancel out.
+/// Check the sequencing commitment and acceptance data for reordered or omitted transactions.
+///
+/// The expected indices follow from the DAG below. The final header commitments
+/// come from upstream `master` at `eb30fc43`, before QuHash development began.
+#[tokio::test]
+async fn muhash_mergeset_commitments_and_acceptance_test() {
+    // Each round adds five blocks, three on the selected chain, and 2 * width + 2 regular transactions.
+    for (rounds, width, muhash, seq_commit) in [
+        (
+            1,
+            2,
+            "959aba52b97066c707dc1a593f36ff153fa7b1ccae0abd9a7d997fcb95c19cf8",
+            "f52ef8f5f2172b4c76382d8e163d10853760f823f8e999898ce6e56e01427b3b",
+        ),
+        (
+            16,
+            7,
+            "2a69b81a713a15b9e074a0ea09af04fef67422ec3403dc0c2266f524bbdd588d",
+            "92d60a120a716d18f2a25f1be37fdd196750a111398bfd069b3c79fec24fc93c",
+        ),
+        (
+            10,
+            128,
+            "d21d9bcc0f629b6cf88975eb3d818dd2ad52e660827d57374973ace22c8e91c9",
+            "148620ca38e77fbf21666de7c04a86507647382d5d2675e2a99f46199b5cca6a",
+        ),
+    ] {
+        let serial = run_muhash_dag(rounds, width, 1).await;
+        let parallel = run_muhash_dag(rounds, width, 8).await;
+        assert_eq!(serial, parallel, "{rounds} rounds, width {width}");
+        let expected = (muhash.parse().unwrap(), seq_commit.parse().unwrap());
+        assert_eq!(serial.last(), Some(&expected), "{rounds} rounds, width {width}");
+    }
+}
+
+/// Each round forks at the previous merge (initially genesis). A2 and B1 each spend
+/// `width` independent outputs. B1 adds a conflicting spend and B2 spends an output of B1.
+///
+/// ```text
+///       A1 -- A2
+///      /        \
+/// base          merge
+///      \        /
+///       B1 -- B2
+/// ```
+async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash, Hash)> {
+    use kaspa_consensus_core::{
+        config::params::DEVNET_PARAMS,
+        constants::SOMPI_PER_KASPA,
+        header::Header,
+        muhash::MuHashExtensions,
+        subnets::SUBNETWORK_ID_NATIVE,
+        tx::{TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry},
+    };
+    use kaspa_muhash::MuHash;
+    use kaspa_txscript::opcodes::codes::OpTrue;
+
+    let script = ScriptPublicKey::from_vec(0, vec![OpTrue]);
+    let funding = (100..100 + 2 * width as u64)
+        .map(|id| (TransactionOutpoint::new(id.into(), 0), UtxoEntry::new(SOMPI_PER_KASPA, script.clone(), 0, false, None)))
+        .collect::<Vec<_>>();
+    let mut genesis_multiset = MuHash::new();
+    for (outpoint, entry) in &funding {
+        genesis_multiset.add_utxo(outpoint, entry);
+    }
+    let mut config = ConfigBuilder::new(DEVNET_PARAMS).skip_proof_of_work().build();
+    config.perf.virtual_processor_num_threads = workers;
+    config.params.genesis.utxo_commitment = genesis_multiset.finalize();
+    config.params.genesis.hash = Header::from(&config.genesis).hash;
+    let consensus = TestConsensus::new(&config);
+    let mut imported = MuHash::new();
+    consensus.append_imported_pruning_point_utxos(&funding, &mut imported);
+    consensus.import_pruning_point_utxo_set(config.genesis.hash, imported).unwrap();
+    let mut ctx = TestContext::new(consensus);
+
+    let spend = |outpoint, amount| {
+        Transaction::new(
+            0,
+            vec![TransactionInput::new(outpoint, vec![], 0, 0)],
+            vec![TransactionOutput::new(amount, script.clone())],
+            0,
+            SUBNETWORK_ID_NATIVE,
+            0,
+            vec![],
+        )
+    };
+
+    // Carry each surviving output forward as the next round's input.
+    let advance = |outpoint: &mut TransactionOutpoint| {
+        let tx = spend(*outpoint, SOMPI_PER_KASPA);
+        *outpoint = TransactionOutpoint::new(tx.id(), 0);
+        tx
+    };
+    let mut inputs = funding.iter().map(|(outpoint, _)| *outpoint).collect::<Vec<_>>();
+    let mut base = config.genesis.hash;
+    let mut commitments = Vec::new();
+    for round in 0..rounds {
+        let [b1, a1, b2, a2, merge] = [1, 2, 3, 4, 5].map(|i| Hash::from(5 * round + i));
+        // A2 wins the equal-work tie. Its first spend invalidates B1's middle transaction.
+        let conflict = spend(inputs[0], SOMPI_PER_KASPA - 1);
+        let conflict_id = conflict.id();
+        let mut a2_txs = vec![advance(&mut inputs[0])];
+        let mut b1_txs = vec![advance(&mut inputs[1])];
+        // B2 spends B1's first output within this merge set.
+        let consume = advance(&mut inputs[1]);
+        for pair in inputs[2..].chunks_exact_mut(2) {
+            b1_txs.push(advance(&mut pair[0]));
+            a2_txs.push(advance(&mut pair[1]));
+        }
+        b1_txs.insert(width / 2, conflict);
+        let conflict_index = width / 2 + 1; // Include the coinbase at index 0.
+        for (hash, parents, txs) in [
+            (b1, vec![base], b1_txs),
+            (a1, vec![base], vec![]),
+            (b2, vec![b1], vec![consume]),
+            (a2, vec![a1], a2_txs),
+            (merge, vec![a2, b2], vec![]),
+        ] {
+            let miner = MinerData::new(script.clone(), vec![]);
+            let mut block = ctx.consensus.build_utxo_valid_block_with_parents(hash, parents, miner, txs);
+            // The sequencing commitment includes the selected parent's timestamp.
+            ctx.simulated_time += config.target_time_per_block();
+            block.header.timestamp = ctx.simulated_time;
+            ctx.validate_and_insert_block(block.to_immutable()).await;
+        }
+
+        let consensus = &ctx.consensus;
+        assert_eq!(consensus.block_status(merge), BlockStatus::StatusUTXOValid);
+        // B2 accepted the conflicting spend on its own branch.
+        let branch = consensus.get_block_acceptance_data(b2).unwrap();
+        assert_eq!(branch[0].accepted_transactions[conflict_index].transaction_id, conflict_id);
+
+        let acceptance = consensus.get_block_acceptance_data(merge).unwrap();
+        let expected = [(a2, 0..width + 1), (b1, 1..width + 2), (b2, 1..2)];
+        assert_eq!(acceptance.len(), expected.len());
+        for (block, (hash, indices)) in acceptance.iter().zip(expected) {
+            assert_eq!(block.block_hash, hash);
+            let txs = consensus.get_block(hash).unwrap().transactions;
+            let expected_txs = indices.filter(|&i| hash != b1 || i != conflict_index).map(|i| (i as u32, txs[i].id()));
+            let actual_txs = block.accepted_transactions.iter().map(|tx| (tx.index_within_block, tx.transaction_id));
+            assert_eq!(actual_txs.collect::<Vec<_>>(), expected_txs.collect::<Vec<_>>(), "round {round}, block {hash}");
+        }
+
+        let header = consensus.get_header(merge).unwrap();
+        commitments.push((header.utxo_commitment, header.accepted_id_merkle_root));
+        base = merge;
+    }
+    commitments
+}
+
 #[tokio::test]
 async fn populated_transactions_by_acceptance_multi_id_test() {
     use kaspa_consensus_core::{

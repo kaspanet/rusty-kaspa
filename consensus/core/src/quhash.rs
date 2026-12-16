@@ -1,7 +1,9 @@
+#[cfg(test)]
+use crate::tx::VerifiableTransaction;
 use crate::{
     hashing::utxo::{CovenantIdEncoding, write_utxo},
     muhash::UtxoAccumulator,
-    tx::{TransactionOutpoint, UtxoEntry, VerifiableTransaction},
+    tx::{TransactionOutpoint, UtxoEntry},
     utxo::utxo_diff::UtxoDiff,
 };
 use alloc::vec::Vec;
@@ -35,6 +37,7 @@ impl UtxoAccumulator for Vec<HashedEvent> {
 }
 
 /// Hash spends in input order, then creations in output order at the accepting DAA score.
+#[cfg(test)]
 pub fn transaction_events(tx: &impl VerifiableTransaction, pov_daa_score: u64) -> Vec<HashedEvent> {
     Vec::from_transaction(tx, pov_daa_score)
 }
