@@ -576,6 +576,14 @@ async fn template_mining_sanity_test() {
     }
 }
 
+#[test]
+#[should_panic(expected = "QuHash virtual processing is not yet available")]
+fn quhash_requires_a_queue_backend() {
+    use kaspa_consensus_core::config::params::TESTNET14_PARAMS;
+
+    TestConsensus::new(&ConfigBuilder::new(TESTNET14_PARAMS).build());
+}
+
 #[tokio::test]
 async fn block_template_uses_current_block_version() {
     let config = ConfigBuilder::new(MAINNET_PARAMS).skip_proof_of_work().build();

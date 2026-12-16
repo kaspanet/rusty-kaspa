@@ -5,7 +5,7 @@ pub use super::{
 };
 use crate::{
     BlockLevel, KType,
-    constants::{BLOCK_VERSION, STORAGE_MASS_PARAMETER},
+    constants::{BLOCK_VERSION, BLOCK_VERSION_PQ, STORAGE_MASS_PARAMETER},
     mass::{BlockLaneLimits, BlockMassLimits, MassCofactors},
     network::{NetworkId, NetworkType},
 };
@@ -264,7 +264,7 @@ pub struct OverrideParams {
     /// Crescendo activation DAA score
     pub crescendo_activation: Option<ForkActivation>,
 
-    /// Activation DAA score for the post-quantum signature opcodes
+    /// Activation DAA score for the post-quantum signature opcodes and QuHash
     pub pq_activation: Option<ForkActivation>,
 }
 
@@ -362,7 +362,7 @@ pub struct Params {
     /// Crescendo activation DAA score
     pub crescendo_activation: ForkActivation,
 
-    /// Activation DAA score for the post-quantum signature opcodes
+    /// Activation DAA score for the post-quantum signature opcodes and QuHash
     pub pq_activation: ForkActivation,
 }
 
@@ -473,7 +473,11 @@ impl Params {
     }
 
     pub fn block_version(&self) -> u16 {
-        BLOCK_VERSION
+        match self.pq_activation.0 {
+            ForkActivation::NEVER => BLOCK_VERSION,
+            ForkActivation::ALWAYS => BLOCK_VERSION_PQ,
+            _ => panic!("Scheduled PQ activation requires QuHash migration support"),
+        }
     }
 
     pub fn network_name(&self) -> String {
@@ -848,6 +852,27 @@ pub const DEVNET_PARAMS: Params = Params {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_version_follows_fixed_pq_activation() {
+        for params in [MAINNET_PARAMS, TESTNET_PARAMS, DEVNET_PARAMS, SIMNET_PARAMS] {
+            assert_eq!(params.block_version(), 2);
+        }
+        assert_eq!(TESTNET14_PARAMS.block_version(), 3);
+
+        let enable = OverrideParams { pq_activation: Some(ForkActivation::always()), ..DEVNET_PARAMS.into() };
+        let disable = OverrideParams { pq_activation: Some(ForkActivation::never()), ..TESTNET14_PARAMS.into() };
+        assert_eq!(DEVNET_PARAMS.override_params(enable).block_version(), 3);
+        assert_eq!(TESTNET14_PARAMS.override_params(disable).block_version(), 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "Scheduled PQ activation requires QuHash migration support")]
+    fn block_version_rejects_scheduled_pq_activation() {
+        let mut params = DEVNET_PARAMS;
+        params.pq_activation = ForkActivation::new(42);
+        params.block_version();
+    }
 
     #[test]
     fn override_params_rejects_unknown_top_level_fields() {

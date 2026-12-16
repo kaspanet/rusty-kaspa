@@ -55,6 +55,7 @@ use kaspa_consensus_core::{
     blockhash::BlockHashExtensions,
     blockstatus::BlockStatus,
     coinbase::MinerData,
+    constants::BLOCK_VERSION,
     daa_score_timestamp::DaaScoreTimestamp,
     errors::{
         coinbase::CoinbaseResult,
@@ -177,6 +178,9 @@ impl Consensus {
         let params = &config.params;
         let perf_params = &config.perf;
         let is_consensus_exiting: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+
+        // Until virtual processing supports QuHash, never build a version 3 block with MuHash.
+        assert_eq!(params.block_version(), BLOCK_VERSION, "QuHash virtual processing is not yet available");
 
         //
         // Storage layer
