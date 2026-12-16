@@ -9,8 +9,16 @@ pub trait UtxoAccumulator: Sized {
     /// The capacity hint counts individual UTXO additions and removals.
     fn with_capacity(capacity: usize) -> Self;
 
+    fn identity() -> Self {
+        Self::with_capacity(0)
+    }
+
     fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
     fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
+
+    /// Merge consecutive transaction ranges, with `self` preceding `other`.
+    /// This must be associative with [`Self::identity()`] as the identity.
+    fn merge(&mut self, other: Self);
 
     fn add_transaction(&mut self, tx: &impl VerifiableTransaction, block_daa_score: u64) {
         for (input, entry) in tx.populated_inputs() {
@@ -63,5 +71,9 @@ impl UtxoAccumulator for MuHash {
         let mut writer = self.remove_element_builder();
         write_utxo(&mut writer, entry, outpoint, CovenantIdEncoding::Legacy);
         writer.finalize();
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.combine(&other);
     }
 }

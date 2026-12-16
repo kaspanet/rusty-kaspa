@@ -17,6 +17,7 @@ pub fn hash_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Hash384 {
 }
 
 /// Keep the outpoint alongside the event until the merge-set diff is complete.
+#[derive(Debug, PartialEq, Eq)]
 pub struct HashedEvent {
     outpoint: TransactionOutpoint,
     event: Event,
@@ -33,6 +34,10 @@ impl UtxoAccumulator for Vec<HashedEvent> {
 
     fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
         self.push(HashedEvent { outpoint: *outpoint, event: Event::Spend(hash_utxo(outpoint, entry)) });
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.extend(other);
     }
 }
 

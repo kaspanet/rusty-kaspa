@@ -28,7 +28,7 @@ use kaspa_consensus_core::{
     coinbase::*,
     hashing,
     header::Header,
-    muhash::MuHashExtensions,
+    muhash::UtxoAccumulator,
     tx::{MutableTransaction, PopulatedTransaction, Transaction, ValidatedTransaction, VerifiableTransaction},
     utxo::{
         utxo_diff::UtxoDiff,
@@ -139,7 +139,7 @@ impl VirtualStateProcessor {
             // context is not monotonic (the threshold can be crossed), but it is only used by script checks,
             // which we skip for selected-parent transactions.
             let validation_flags = if is_selected_parent { TxValidationFlags::SkipScriptChecks } else { TxValidationFlags::Full };
-            let (validated_transactions, inner_multiset) = self.validate_transactions_with_muhash_in_parallel(
+            let (validated_transactions, inner_multiset) = self.validate_transactions_with_accumulator_in_parallel::<_, MuHash>(
                 &txs,
                 &composed_view,
                 pov_daa_score,
@@ -314,9 +314,8 @@ impl VirtualStateProcessor {
         })
     }
 
-    /// Same as validate_transactions_in_parallel except during the iteration this will also
-    /// calculate the muhash in parallel for valid transactions
-    pub(crate) fn validate_transactions_with_muhash_in_parallel<'a, V: UtxoView + Sync>(
+    /// Same as `validate_transactions_in_parallel`, but also accumulates UTXO changes for valid transactions in block order.
+    pub(crate) fn validate_transactions_with_accumulator_in_parallel<'a, V: UtxoView + Sync, A: UtxoAccumulator + Send>(
         &self,
         txs: &'a Vec<Transaction>,
         utxo_view: &V,
@@ -324,7 +323,7 @@ impl VirtualStateProcessor {
         block_daa_score: u64,
         flags: TxValidationFlags,
         selected_parent: Hash,
-    ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, MuHash) {
+    ) -> (SmallVec<[(ValidatedTransaction<'a>, u32); 2]>, A) {
         self.thread_pool.install(|| {
             txs
                 .par_iter() // We can do this in parallel without complications since block body validation already ensured
@@ -332,15 +331,15 @@ impl VirtualStateProcessor {
                 .enumerate()
                 .skip(1) // Skip the coinbase tx.
                 .filter_map(|(i, tx)| self.validate_transaction_in_utxo_context(tx, &utxo_view, pov_daa_score, block_daa_score, flags, selected_parent).ok().map(|vtx| {
-                    let mh = MuHash::from_transaction(&vtx, pov_daa_score);
-                    (smallvec![(vtx, i as u32)], mh)
+                    let acc = A::from_transaction(&vtx, pov_daa_score);
+                    (smallvec![(vtx, i as u32)], acc)
                 }
                 ))
                 .reduce(
-                    || (smallvec![], MuHash::new()),
+                    || (smallvec![], A::identity()),
                     |mut a, mut b| {
                         a.0.append(&mut b.0);
-                        a.1.combine(&b.1);
+                        a.1.merge(b.1);
                         a
                     },
                 )
@@ -658,9 +657,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_parallel_quhash_accumulation() {
+        use crate::consensus::test_consensus::TestConsensus;
+        use kaspa_consensus_core::{
+            config::{ConfigBuilder, params::DEVNET_PARAMS},
+            constants::SOMPI_PER_KASPA,
+            quhash::HashedEvent,
+            subnets::SUBNETWORK_ID_NATIVE,
+            tx::{ScriptPublicKey, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry},
+            utxo::utxo_collection::UtxoCollection,
+        };
+        use kaspa_txscript::opcodes::codes::OpTrue;
+
+        let mut config = ConfigBuilder::new(DEVNET_PARAMS).build();
+        config.perf.virtual_processor_num_threads = 8;
+        let consensus = TestConsensus::new(&config);
+        let mut txs = config.genesis.build_genesis_transactions();
+        let mut view = UtxoCollection::default();
+        let mut expected = Vec::<HashedEvent>::new();
+        let script = ScriptPublicKey::from_vec(0, vec![OpTrue]);
+        let pov_daa_score = 42;
+        for i in 1..=129 {
+            let outpoint = TransactionOutpoint::new(i.into(), 0);
+            let tx = Transaction::new(
+                0,
+                vec![TransactionInput::new(outpoint, vec![], 0, 0)],
+                vec![TransactionOutput::new(SOMPI_PER_KASPA, script.clone())],
+                0,
+                SUBNETWORK_ID_NATIVE,
+                0,
+                vec![],
+            );
+            // Leave the middle transaction unfunded. Its neighbors must retain their original order and indices.
+            if i != 65 {
+                let entry = UtxoEntry::new(SOMPI_PER_KASPA, script.clone(), 0, false, None);
+                view.insert(outpoint, entry.clone());
+                expected.add_transaction(&PopulatedTransaction::new(&tx, vec![entry]), pov_daa_score);
+            }
+            txs.push(tx);
+        }
+
+        let (accepted, events) =
+            consensus.virtual_processor().validate_transactions_with_accumulator_in_parallel::<_, Vec<HashedEvent>>(
+                &txs,
+                &view,
+                pov_daa_score,
+                40,
+                TxValidationFlags::Full,
+                config.genesis.hash,
+            );
+        assert!(accepted.iter().map(|(_, i)| *i).eq((1..=129).filter(|&i| i != 65)));
+        assert_eq!(events, expected);
+    }
+
+    #[test]
     fn test_rayon_reduce_retains_order() {
         // this is an independent test to replicate the behavior of
-        // validate_txs_in_parallel and validate_txs_with_muhash_in_parallel
+        // validate_transactions_in_parallel and validate_transactions_with_accumulator_in_parallel
         // and assert that the order of data is retained when doing par_iter
         let data: Vec<u16> = (1..=1000).collect();
 
