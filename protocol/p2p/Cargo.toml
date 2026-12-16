@@ -30,6 +30,7 @@ kaspa-utils = { workspace = true, features = ["peer-id"] }
 kaspa-utils-tower.workspace = true
 
 borsh.workspace = true
+bytes.workspace = true
 ctrlc.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 h2.workspace = true
@@ -37,6 +38,7 @@ itertools.workspace = true
 log.workspace = true
 parking_lot.workspace = true
 prost.workspace = true
+prost-types.workspace = true
 rand.workspace = true
 seqlock.workspace = true
 serde.workspace = true
@@ -48,6 +50,9 @@ tonic-prost.workspace = true
 uuid.workspace = true
 
 [build-dependencies]
+heck = "0.5.0"
+prost.workspace = true
+prost-types.workspace = true
 tonic-prost-build = { workspace = true }
 
 [dev-dependencies]

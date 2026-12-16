@@ -4,7 +4,7 @@
 //!
 
 use itertools::Itertools;
-use kaspa_consensus_core::{block::Block, trusted::TrustedHeader};
+use kaspa_consensus_core::{block::Block, errors::consensus::ConsensusError, trusted::TrustedHeader};
 use kaspa_p2p_lib::{
     IncomingRoute, Router,
     common::ProtocolError,
@@ -52,9 +52,11 @@ impl PruningPointAndItsAnticoneRequestsFlow {
             debug!("Got request for pruning point and its anticone");
 
             let consensus = self.ctx.consensus();
-            let mut session = consensus.session().await;
+            // Release the session after each consensus read. Calling `enqueue` with a session held
+            // would block pruning while `enqueue` waits for outbound queue capacity.
+            let pp_headers = consensus.session().await.async_pruning_point_headers().await;
+            let pruning_point = pp_headers.last().expect("pruning point headers include the current pruning point").hash;
 
-            let pp_headers = session.async_pruning_point_headers().await;
             self.router
                 .enqueue(make_response!(
                     Payload::PruningPoints,
@@ -63,7 +65,14 @@ impl PruningPointAndItsAnticoneRequestsFlow {
                 ))
                 .await?;
 
-            let trusted_data = session.async_get_pruning_point_anticone_and_trusted_data().await?;
+            let trusted_data = consensus.session().await.async_get_pruning_point_anticone_and_trusted_data().await?;
+            // We release the session before sending the pruning-point headers, so the pruning point
+            // may advance before we fetch trusted data. Abort before sending the metadata if the
+            // first anticone entry differs from the pruning point we announced.
+            if trusted_data.anticone.first() != Some(&pruning_point) {
+                return Err(ConsensusError::UnexpectedPruningPoint.into());
+            }
+
             if self.use_trusted_data_chunks {
                 for (i, (chunk, chunk_size)) in
                     trusted_data_chunks(&trusted_data.daa_window_blocks, TRUSTED_DATA_CHUNK_SIZE).enumerate()
@@ -99,12 +108,18 @@ impl PruningPointAndItsAnticoneRequestsFlow {
                 .map(|hash| (hash, false))
                 .chain(trusted_data.header_only_chain_segment.iter().copied().map(|hash| (hash, true)));
             for (i, (hash, send_header_only)) in blocks_iter.enumerate() {
-                let block = if send_header_only {
-                    let header = session.async_get_header(hash).await?;
-                    Block::from_header_arc(header)
-                } else {
-                    session.async_get_block(hash).await?
-                };
+                // Hold one session for the pruning-point check and block read, then release it
+                // before queueing the block so even a slow peer cannot hold up pruning.
+                let block = consensus
+                    .session()
+                    .await
+                    .spawn_blocking(move |c| {
+                        if c.pruning_point() != pruning_point {
+                            return Err(ConsensusError::UnexpectedPruningPoint);
+                        }
+                        if send_header_only { c.get_header(hash).map(Block::from_header_arc) } else { c.get_block(hash) }
+                    })
+                    .await?;
                 self.router
                     .enqueue(make_response!(
                         Payload::BlockWithTrustedDataV4,
@@ -118,9 +133,7 @@ impl PruningPointAndItsAnticoneRequestsFlow {
                 if sent.is_multiple_of(IBD_BATCH_SIZE) {
                     // No timeout here, as we don't care if the syncee takes its time computing,
                     // since it only blocks this dedicated flow
-                    drop(session); // Avoid holding the session through dequeue calls
                     dequeue!(self.incoming_route, Payload::RequestNextPruningPointAndItsAnticoneBlocks)?;
-                    session = consensus.session().await;
                 }
             }
 
@@ -185,6 +198,7 @@ fn trusted_data_chunks(
 mod tests {
     use super::*;
     use crate::ibd::trusted_data::receive_trusted_data;
+    use crate::queued_test_message;
     use kaspa_consensus_core::{header::Header, trusted::ExternalGhostdagData};
     use kaspa_hashes::Hash;
     use kaspa_p2p_lib::{convert::model::trusted::TrustedDataEntry, make_message, pb};
@@ -262,9 +276,9 @@ mod tests {
         let mut route = IncomingRoute::new(rx);
         let send = async move {
             for (chunk, _) in chunks {
-                tx.send(make_message!(Payload::TrustedDataChunk, chunk)).await.unwrap();
+                tx.send(queued_test_message(make_message!(Payload::TrustedDataChunk, chunk))).await.unwrap();
             }
-            tx.send(make_message!(Payload::TrustedDataChunksEnd, TrustedDataChunksEndMessage {})).await.unwrap();
+            tx.send(queued_test_message(make_message!(Payload::TrustedDataChunksEnd, TrustedDataChunksEndMessage {}))).await.unwrap();
         };
         let (_, received) = tokio::join!(send, receive_trusted_data(&mut route, true));
         let received = received.unwrap();

@@ -2,7 +2,6 @@ pub mod error;
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use kaspa_txscript_errors::SerializationError;
-use smallvec::SmallVec;
 
 use crate::{
     TxScriptError,
@@ -48,7 +47,7 @@ impl OpcodeData<Fr> for StackEntry {
     fn serialize(from: &Fr) -> Result<Self, SerializationError> {
         let mut bytes = Vec::new();
         from.0.serialize_uncompressed(&mut bytes).map_err(|_| SerializationError::ArkSerialization)?;
-        Ok(SmallVec::from_vec(bytes))
+        Ok(bytes.into())
     }
 }
 

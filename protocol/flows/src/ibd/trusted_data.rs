@@ -67,6 +67,7 @@ pub(crate) async fn receive_trusted_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queued_test_message;
     use kaspa_p2p_lib::{make_message, pb};
     use tokio::sync::mpsc;
 
@@ -78,8 +79,12 @@ mod tests {
             let receive = receive_trusted_data(&mut route, true);
             tokio::pin!(receive);
             assert!(futures::poll!(&mut receive).is_pending());
-            tx.send(make_message!(Payload::TrustedDataChunksEnd, pb::TrustedDataChunksEndMessage {})).await.unwrap();
-            tx.send(make_message!(Payload::DoneBlocksWithTrustedData, pb::DoneBlocksWithTrustedDataMessage {})).await.unwrap();
+            tx.send(queued_test_message(make_message!(Payload::TrustedDataChunksEnd, pb::TrustedDataChunksEndMessage {})))
+                .await
+                .unwrap();
+            tx.send(queued_test_message(make_message!(Payload::DoneBlocksWithTrustedData, pb::DoneBlocksWithTrustedDataMessage {})))
+                .await
+                .unwrap();
             receive.await.unwrap()
         };
         assert!(pkg.daa_window.is_empty());
@@ -99,7 +104,9 @@ mod tests {
     async fn trusted_data_rejects_empty_chunk() {
         let (tx, rx) = mpsc::channel(1);
         let mut route = IncomingRoute::new(rx);
-        tx.send(make_message!(Payload::TrustedDataChunk, pb::TrustedDataChunkMessage { headers: vec![] })).await.unwrap();
+        tx.send(queued_test_message(make_message!(Payload::TrustedDataChunk, pb::TrustedDataChunkMessage { headers: vec![] })))
+            .await
+            .unwrap();
         assert!(matches!(receive_trusted_data(&mut route, true).await, Err(ProtocolError::Other(_))));
     }
 
@@ -112,7 +119,7 @@ mod tests {
         ] {
             let (tx, rx) = mpsc::channel(1);
             let mut route = IncomingRoute::new(rx);
-            tx.send(msg).await.unwrap();
+            tx.send(queued_test_message(msg)).await.unwrap();
             assert!(matches!(receive_trusted_data(&mut route, chunked).await, Err(ProtocolError::UnexpectedMessage(..))));
         }
     }
@@ -122,9 +129,12 @@ mod tests {
         let (tx, rx) = mpsc::channel(1);
         let mut route = IncomingRoute::new(rx);
         // A DAA entry must contain both a header and GHOSTDAG metadata.
-        tx.send(make_message!(Payload::TrustedDataChunk, pb::TrustedDataChunkMessage { headers: vec![pb::DaaBlockV4::default()] }))
-            .await
-            .unwrap();
+        tx.send(queued_test_message(make_message!(
+            Payload::TrustedDataChunk,
+            pb::TrustedDataChunkMessage { headers: vec![pb::DaaBlockV4::default()] }
+        )))
+        .await
+        .unwrap();
         assert!(matches!(receive_trusted_data(&mut route, true).await, Err(ProtocolError::ConversionError(_))));
     }
 
@@ -135,9 +145,12 @@ mod tests {
         let pair = pb::BlockGhostdagDataHashPair { hash: Some(kaspa_hashes::Hash::from(2u64).into()), ghostdag_data: Some(ghostdag) };
         let (tx, rx) = mpsc::channel(1);
         let mut route = IncomingRoute::new(rx);
-        tx.send(make_message!(Payload::TrustedData, pb::TrustedDataMessage { daa_window: vec![], ghostdag_data: vec![pair.clone()] }))
-            .await
-            .unwrap();
+        tx.send(queued_test_message(make_message!(
+            Payload::TrustedData,
+            pb::TrustedDataMessage { daa_window: vec![], ghostdag_data: vec![pair.clone()] }
+        )))
+        .await
+        .unwrap();
         let pkg = receive_trusted_data(&mut route, false).await.unwrap();
         assert_eq!(pkg.ghostdag_window.len(), 1);
         assert_eq!(pb::BlockGhostdagDataHashPair::from(&pkg.ghostdag_window[0]), pair);

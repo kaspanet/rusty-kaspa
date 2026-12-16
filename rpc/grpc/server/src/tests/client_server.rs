@@ -1,11 +1,12 @@
 use super::rpc_core_mock::RpcCoreMock;
 use crate::{adaptor::Adaptor, manager::Manager};
 use kaspa_core::info;
-use kaspa_grpc_client::GrpcClient;
+use kaspa_grpc_client::{GrpcClient, error::Error};
 use kaspa_notify::scope::{NewBlockTemplateScope, Scope};
 use kaspa_rpc_core::api::rpc::RpcApi;
 use kaspa_utils::networking::{ContextualNetAddress, NetAddress};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::time::{Instant, sleep};
 
 #[tokio::test]
 async fn test_client_server_sanity_check() {
@@ -204,7 +205,16 @@ fn create_server(core_service: Arc<RpcCoreMock>) -> Arc<Adaptor> {
 
 async fn create_client(server_address: NetAddress) -> GrpcClient {
     let server_url = format!("grpc://localhost:{}", server_address.port);
-    GrpcClient::connect(server_url).await.unwrap()
+    // The server binds its listener in a spawned task.
+    let started = Instant::now();
+    loop {
+        match GrpcClient::connect(server_url.clone()).await {
+            Err(Error::EndpointConnectionError(_)) if started.elapsed() < Duration::from_secs(5) => {
+                sleep(Duration::from_millis(10)).await
+            }
+            result => return result.unwrap(),
+        }
+    }
 }
 
 fn get_free_net_address() -> NetAddress {

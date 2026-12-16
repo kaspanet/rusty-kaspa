@@ -10,10 +10,10 @@ use thiserror::Error;
 
 #[derive(Error, Debug)]
 pub enum ReachabilityError {
-    #[error("data store error")]
+    #[error("data store error: {0}")]
     StoreError(#[from] StoreError),
 
-    #[error("data overflow error")]
+    #[error("data overflow error: {0}")]
     DataOverflow(String),
 
     #[error("data inconsistency error")]

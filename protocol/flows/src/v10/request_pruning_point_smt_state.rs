@@ -48,14 +48,14 @@ impl RequestPruningPointSmtStateFlow {
 
     async fn handle_request(&mut self, expected_pp: Hash) -> Result<(), ProtocolError> {
         let consensus = self.ctx.consensus();
-        let session = consensus.session().await;
 
-        // Get metadata synchronously
-        let metadata = match session.async_get_pruning_point_smt_metadata(expected_pp).await {
+        // Release the session before matching the result so `enqueue` can wait for
+        // outbound queue capacity on either path without blocking pruning.
+        let result = consensus.session().await.async_get_pruning_point_smt_metadata(expected_pp).await;
+        let metadata = match result {
             Err(ConsensusError::UnexpectedPruningPoint) => return self.send_unexpected_pruning_point().await,
             res => res,
         }?;
-        drop(session);
 
         let expected_count = metadata.active_lanes_count;
 
