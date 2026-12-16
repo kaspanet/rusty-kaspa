@@ -37,6 +37,8 @@ use kaspa_consensus_core::{
 };
 use kaspa_core::{info, trace};
 use kaspa_hashes::Hash;
+#[cfg(test)]
+use kaspa_quhash::{Queue, QueueReader, QueueUpdate};
 use kaspa_utils::refs::Refs;
 
 use crate::model::services::seq_commit_accessor::SeqCommitAccessor;
@@ -174,6 +176,26 @@ impl VirtualStateProcessor {
                 BlockRewardData::new(coinbase_data.subsidy, block_fee, coinbase_data.miner_data.script_public_key),
             );
         }
+    }
+
+    /// Accumulate accepted transactions before applying their net events to the selected parent's queue.
+    #[cfg(test)]
+    pub(super) fn calculate_quhash_state<V: UtxoView + Sync, R: QueueReader + Sync>(
+        &self,
+        ctx: &mut UtxoProcessingContext,
+        selected_parent_queue: Queue<'_, R>,
+        selected_parent_utxo_view: &V,
+        pov_daa_score: u64,
+    ) -> Result<QueueUpdate, R::Error>
+    where
+        R::Error: Send,
+    {
+        use kaspa_consensus_core::quhash::{HashedEvent, net_events};
+
+        let mut events = Vec::<HashedEvent>::new();
+        self.calculate_utxo_state(ctx, &mut events, selected_parent_utxo_view, pov_daa_score);
+        let events = net_events(events, &ctx.mergeset_diff);
+        self.thread_pool.install(|| selected_parent_queue.apply(&events))
     }
 
     /// Verify that the current block fully respects its own UTXO view. We define a block as

@@ -3110,6 +3110,7 @@ dependencies = [
  "kaspa-muhash",
  "kaspa-notify",
  "kaspa-pow",
+ "kaspa-quhash",
  "kaspa-seq-commit",
  "kaspa-smt",
  "kaspa-smt-store",

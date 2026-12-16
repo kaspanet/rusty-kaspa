@@ -8,10 +8,13 @@ use kaspa_consensus_core::{
     coinbase::MinerData,
     config::{ConfigBuilder, params::MAINNET_PARAMS},
     constants::BLOCK_VERSION,
+    quhash::hash_utxo,
     tx::{ScriptPublicKey, ScriptVec, Transaction},
+    utxo::utxo_collection::{UtxoCollection, UtxoCollectionExtensions},
 };
 use kaspa_hashes::Hash;
-use std::{collections::VecDeque, thread::JoinHandle};
+use kaspa_quhash::{Cursor, Event, Frame, Hash384, Queue, QueueReader, QueueUpdate, SpendSet};
+use std::{collections::VecDeque, sync::Arc, thread::JoinHandle};
 
 struct OnetimeTxSelector {
     txs: Option<Vec<Transaction>>,
@@ -153,39 +156,47 @@ impl TestContext {
     }
 }
 
-/// Pin merge-set processing on MuHash networks before integrating QuHash. MuHash
-/// is insensitive to transaction order, and a creation and its spend cancel out.
-/// Check the sequencing commitment and acceptance data for reordered or omitted transactions.
+/// Run each DAG through the MuHash consensus pipeline, then replay its selected chain
+/// with QuHash in memory after each round. Check acceptance order separately since
+/// MuHash is insensitive to transaction order and a creation and its spend cancel out.
 ///
-/// The expected indices follow from the DAG below. The final header commitments
-/// come from upstream `master` at `eb30fc43`, before QuHash development began.
+/// The final MuHash and sequencing commitments come from upstream `master` at
+/// `eb30fc43`, before QuHash development began. The QuHash pins are the final
+/// cursor commitments from this replay, before QuHash header validation. When
+/// recording them, we also built net events directly from stored acceptance data
+/// and UTXO diffs. Applying those events with `Queue::apply` reproduced every cursor.
 #[tokio::test]
-async fn muhash_mergeset_commitments_and_acceptance_test() {
+async fn muhash_quhash_mergeset_commitments_and_acceptance_test() {
     // Each round adds five blocks, three on the selected chain, and 2 * width + 2 regular transactions.
-    for (rounds, width, muhash, seq_commit) in [
+    for (rounds, width, muhash, seq_commit, quhash) in [
         (
             1,
             2,
             "959aba52b97066c707dc1a593f36ff153fa7b1ccae0abd9a7d997fcb95c19cf8",
             "f52ef8f5f2172b4c76382d8e163d10853760f823f8e999898ce6e56e01427b3b",
+            "23a911611e2506ea47147d1eb5683fffdf6b9986e2291ee95eb033a9fc28ab81",
         ),
         (
             16,
             7,
             "2a69b81a713a15b9e074a0ea09af04fef67422ec3403dc0c2266f524bbdd588d",
             "92d60a120a716d18f2a25f1be37fdd196750a111398bfd069b3c79fec24fc93c",
+            "53deb60dc10ad53176b7e4a17c730b7dfb7f6a4ab4648ba03a136a1961871469",
         ),
         (
             10,
             128,
             "d21d9bcc0f629b6cf88975eb3d818dd2ad52e660827d57374973ace22c8e91c9",
             "148620ca38e77fbf21666de7c04a86507647382d5d2675e2a99f46199b5cca6a",
+            "4722622d95ee1696062c5d29e345413d8f563d99900da4648c4f1c3fb6844467",
         ),
     ] {
-        let serial = run_muhash_dag(rounds, width, 1).await;
-        let parallel = run_muhash_dag(rounds, width, 8).await;
+        // Compare every selected-chain block across worker counts. The final pins
+        // also catch changes that affect both runs identically.
+        let serial = run_muhash_quhash_dag(rounds, width, 1).await;
+        let parallel = run_muhash_quhash_dag(rounds, width, 8).await;
         assert_eq!(serial, parallel, "{rounds} rounds, width {width}");
-        let expected = (muhash.parse().unwrap(), seq_commit.parse().unwrap());
+        let expected = (muhash.parse().unwrap(), seq_commit.parse().unwrap(), quhash.parse().unwrap());
         assert_eq!(serial.last(), Some(&expected), "{rounds} rounds, width {width}");
     }
 }
@@ -200,7 +211,10 @@ async fn muhash_mergeset_commitments_and_acceptance_test() {
 ///      \        /
 ///       B1 -- B2
 /// ```
-async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash, Hash)> {
+/// Returns (MuHash, sequencing commitment, QuHash) for each selected-chain block.
+async fn run_muhash_quhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash, Hash, Hash)> {
+    use super::utxo_validation::UtxoProcessingContext;
+    use crate::model::stores::{ghostdag::GhostdagStoreReader, utxo_diffs::UtxoDiffsStoreReader};
     use kaspa_consensus_core::{
         config::params::DEVNET_PARAMS,
         constants::SOMPI_PER_KASPA,
@@ -212,6 +226,8 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
     use kaspa_muhash::MuHash;
     use kaspa_txscript::opcodes::codes::OpTrue;
 
+    // Give both branches spendable outputs at genesis. The node imports these
+    // through its pruning-point UTXO path and the replay starts from the same set.
     let script = ScriptPublicKey::from_vec(0, vec![OpTrue]);
     let funding = (100..100 + 2 * width as u64)
         .map(|id| (TransactionOutpoint::new(id.into(), 0), UtxoEntry::new(SOMPI_PER_KASPA, script.clone(), 0, false, None)))
@@ -228,6 +244,15 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
     let mut imported = MuHash::new();
     consensus.append_imported_pruning_point_utxos(&funding, &mut imported);
     consensus.import_pruning_point_utxo_set(config.genesis.hash, imported).unwrap();
+
+    // Seed the queue in funding order, independent of the UTXO map's iteration order.
+    let mut utxos: UtxoCollection = funding.iter().cloned().collect();
+    let mut store = TestQueueStore::default();
+    let seed = consensus.virtual_processor().thread_pool.install(|| {
+        let events = funding.iter().map(|(outpoint, entry)| Event::Create(hash_utxo(outpoint, entry))).collect::<Vec<_>>();
+        Queue::new(Cursor::initial(), &store).apply(&events).unwrap()
+    });
+    let mut cursor = store.commit(seed);
     let mut ctx = TestContext::new(consensus);
 
     let spend = |outpoint, amount| {
@@ -252,6 +277,7 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
     let mut base = config.genesis.hash;
     let mut commitments = Vec::new();
     for round in 0..rounds {
+        // 1. Build competing branches with deterministic hashes to break the tie at the merge.
         let [b1, a1, b2, a2, merge] = [1, 2, 3, 4, 5].map(|i| Hash::from(5 * round + i));
         // A2 wins the equal-work tie. Its first spend invalidates B1's middle transaction.
         let conflict = spend(inputs[0], SOMPI_PER_KASPA - 1);
@@ -266,6 +292,9 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
         }
         b1_txs.insert(width / 2, conflict);
         let conflict_index = width / 2 + 1; // Include the coinbase at index 0.
+
+        // 2. Submit each block through the normal MuHash pipeline. The test helper
+        // waits for virtual_state_task before building the next block.
         for (hash, parents, txs) in [
             (b1, vec![base], b1_txs),
             (a1, vec![base], vec![]),
@@ -281,6 +310,8 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
             ctx.validate_and_insert_block(block.to_immutable()).await;
         }
 
+        // 3. Check the stored acceptance order. The merge accepts A2 first, so it
+        // must omit the conflicting B1 transaction while preserving its neighbors' indices.
         let consensus = &ctx.consensus;
         assert_eq!(consensus.block_status(merge), BlockStatus::StatusUTXOValid);
         // B2 accepted the conflicting spend on its own branch.
@@ -298,14 +329,86 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
             assert_eq!(actual_txs.collect::<Vec<_>>(), expected_txs.collect::<Vec<_>>(), "round {round}, block {hash}");
         }
 
-        let header = consensus.get_header(merge).unwrap();
-        assert_quhash_mergeset(consensus, merge, header.daa_score);
-        commitments.push((header.utxo_commitment, header.accepted_id_merkle_root));
+        // 4. Replay the selected chain with QuHash. A1 and A2 process only their
+        // selected parent's coinbase. The merge processes A2, B1 and B2 in that order.
+        let processor = consensus.virtual_processor();
+        for block in [a1, a2, merge] {
+            let header = consensus.get_header(block).unwrap();
+            let mut utxo_ctx = UtxoProcessingContext::new(processor.ghostdag_store.get_data(block).unwrap().into());
+            let queue = Queue::new(cursor, &store);
+            let update = processor.calculate_quhash_state(&mut utxo_ctx, queue, &utxos, header.daa_score).unwrap();
+
+            // Advance the reference UTXO set using the node's stored diff, then
+            // check the queue before carrying both states into the next block.
+            let diff = processor.utxo_diffs_store.get(block).unwrap();
+            assert_eq!(utxo_ctx.mergeset_diff, *diff);
+            utxos.remove_collection(&diff.remove);
+            utxos.add_collection(&diff.add);
+            cursor = store.commit(update);
+            store.assert_matches(cursor, &utxos);
+            commitments.push((header.utxo_commitment, header.accepted_id_merkle_root, cursor.commitment()));
+            if block == merge {
+                assert_quhash_mergeset(consensus, merge, header.daa_score);
+            }
+        }
         base = merge;
     }
     commitments
 }
 
+#[derive(Default)]
+struct TestQueueStore {
+    frames: Vec<Arc<Frame>>,
+    spends: SpendSet,
+}
+
+impl QueueReader for TestQueueStore {
+    type Error = u64;
+
+    fn frame(&self, seq: u64) -> Result<Arc<Frame>, Self::Error> {
+        self.frames.get(seq as usize).cloned().ok_or(seq)
+    }
+
+    fn is_spent(&self, digest: &Hash384) -> Result<bool, Self::Error> {
+        Ok(self.spends.contains(digest))
+    }
+}
+
+impl TestQueueStore {
+    fn commit(&mut self, update: QueueUpdate) -> Cursor {
+        for digest in update.spends.removed {
+            assert!(self.spends.remove(&digest));
+        }
+        for digest in update.spends.added {
+            assert!(self.spends.insert(digest));
+        }
+        if let Some(frame) = update.frame {
+            self.frames.push(Arc::new(frame));
+        }
+        assert_eq!(update.cursor.next_seq, self.frames.len() as u64);
+        update.cursor
+    }
+
+    // Reconstruct the live set and spend markers from the active suffix alone.
+    fn assert_matches(&self, cursor: Cursor, utxos: &UtxoCollection) {
+        let mut live = std::collections::HashSet::new();
+        let mut spends = SpendSet::new();
+        let frames = &self.frames[cursor.first_seq() as usize..];
+        assert_eq!(cursor.length + cursor.skip, frames.iter().map(|frame| frame.events().len() as u64).sum::<u64>());
+        let events = frames.iter().flat_map(|frame| frame.events()).skip(cursor.skip as usize);
+        for &event in events {
+            match event {
+                Event::Create(digest) => assert!(live.insert(digest)),
+                Event::Spend(digest) if live.remove(&digest) => assert!(spends.insert(digest)),
+                Event::Spend(_) => {} // Its creation has already left the queue.
+            }
+        }
+        assert_eq!(spends, self.spends);
+        assert_eq!(live, utxos.iter().map(|(outpoint, entry)| hash_utxo(outpoint, entry)).collect());
+    }
+}
+
+// Check the raw event order before net_events removes the B1/B2 creation and spend.
 fn assert_quhash_mergeset(consensus: &TestConsensus, merge: Hash, daa_score: u64) {
     use super::utxo_validation::UtxoProcessingContext;
     use crate::model::stores::{ghostdag::GhostdagStoreReader, utxo_diffs::UtxoDiffsStoreReader};

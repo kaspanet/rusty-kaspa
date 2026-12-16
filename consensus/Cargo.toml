@@ -58,6 +58,7 @@ criterion.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 rand_distr.workspace = true
+kaspa-quhash = { workspace = true, features = ["parallel"] }
 kaspa-txscript-errors = { workspace = true, features = ["std"] }
 kaspa-addresses.workspace = true
 
