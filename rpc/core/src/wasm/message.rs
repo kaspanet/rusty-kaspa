@@ -1474,6 +1474,12 @@ declare! {
          * If not passed, it will be interpreted as 0.
          */
         minConfirmationCount?: number;
+        /**
+         * If passed, only accepted transactions whose subnetwork id is in this list are returned
+         * (for example the subnetworks of the KIP-21 lanes a client follows). Chain block hashes and
+         * headers are still returned for every chain block. Nodes that predate this field ignore it.
+         */
+        subnetworkIds?: HexString[];
     }
     "#,
 }

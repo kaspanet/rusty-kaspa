@@ -3128,20 +3128,34 @@ pub struct GetVirtualChainFromBlockV2Request {
     pub start_hash: RpcHash,
     pub data_verbosity_level: Option<RpcDataVerbosityLevel>,
     pub min_confirmation_count: Option<u64>,
+    /// If set, only accepted transactions whose subnetwork id is in this list are returned
+    /// (for example the subnetworks of the KIP-21 lanes a client follows). Chain block hashes
+    /// and headers are returned for every chain block as without the filter.
+    /// If not set, all accepted transactions are returned.
+    ///
+    /// Nodes released before this field existed ignore it and return all transactions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnetwork_ids: Option<Vec<RpcSubnetworkId>>,
 }
 
 impl GetVirtualChainFromBlockV2Request {
     pub fn new(start_hash: RpcHash, data_verbosity_level: Option<RpcDataVerbosityLevel>, min_confirmation_count: Option<u64>) -> Self {
-        Self { start_hash, data_verbosity_level, min_confirmation_count }
+        Self { start_hash, data_verbosity_level, min_confirmation_count, subnetwork_ids: None }
+    }
+
+    /// Return only accepted transactions of the given subnetworks.
+    pub fn with_subnetwork_ids(self, subnetwork_ids: Vec<RpcSubnetworkId>) -> Self {
+        Self { subnetwork_ids: Some(subnetwork_ids), ..self }
     }
 }
 
 impl Serializer for GetVirtualChainFromBlockV2Request {
     fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
-        store!(u16, &1, writer)?;
+        store!(u16, &2, writer)?;
         store!(RpcHash, &self.start_hash, writer)?;
         serialize!(Option<RpcDataVerbosityLevel>, &self.data_verbosity_level, writer)?;
         store!(Option<u64>, &self.min_confirmation_count, writer)?;
+        store!(Option<Vec<RpcSubnetworkId>>, &self.subnetwork_ids, writer)?;
 
         Ok(())
     }
@@ -3149,12 +3163,13 @@ impl Serializer for GetVirtualChainFromBlockV2Request {
 
 impl Deserializer for GetVirtualChainFromBlockV2Request {
     fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
-        let _version = load!(u16, reader)?;
+        let version = load!(u16, reader)?;
         let start_hash = load!(RpcHash, reader)?;
         let data_verbosity_level = deserialize!(Option<RpcDataVerbosityLevel>, reader)?;
         let min_confirmation_count = load!(Option<u64>, reader)?;
+        let subnetwork_ids = if version > 1 { load!(Option<Vec<RpcSubnetworkId>>, reader)? } else { None };
 
-        Ok(Self { start_hash, data_verbosity_level, min_confirmation_count })
+        Ok(Self { start_hash, data_verbosity_level, min_confirmation_count, subnetwork_ids })
     }
 }
 

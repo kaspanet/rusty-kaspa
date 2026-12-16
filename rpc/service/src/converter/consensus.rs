@@ -25,8 +25,8 @@ use kaspa_rpc_core::{
     RpcChainBlockAcceptedTransactions, RpcError, RpcHash, RpcHeaderVerbosity, RpcMempoolEntry, RpcMempoolEntryByAddress,
     RpcMergesetBlockAcceptanceDataVerbosity, RpcOptionalHeader, RpcOptionalTransaction, RpcOptionalTransactionInput,
     RpcOptionalTransactionInputVerboseData, RpcOptionalTransactionOutput, RpcOptionalTransactionOutputVerboseData,
-    RpcOptionalTransactionVerboseData, RpcOptionalUtxoEntry, RpcOptionalUtxoEntryVerboseData, RpcResult, RpcTransaction,
-    RpcTransactionInput, RpcTransactionInputVerboseDataVerbosity, RpcTransactionInputVerbosity, RpcTransactionOutput,
+    RpcOptionalTransactionVerboseData, RpcOptionalUtxoEntry, RpcOptionalUtxoEntryVerboseData, RpcResult, RpcSubnetworkId,
+    RpcTransaction, RpcTransactionInput, RpcTransactionInputVerboseDataVerbosity, RpcTransactionInputVerbosity, RpcTransactionOutput,
     RpcTransactionOutputVerboseData, RpcTransactionOutputVerboseDataVerbosity, RpcTransactionOutputVerbosity,
     RpcTransactionVerboseData, RpcTransactionVerboseDataVerbosity, RpcTransactionVerbosity, RpcUtxoEntryVerboseDataVerbosity,
     RpcUtxoEntryVerbosity,
@@ -535,7 +535,11 @@ impl ConsensusConverter {
         accepting_block: Hash,
         merged_block_data: &MergesetBlockAcceptanceData,
         verbosity: &RpcTransactionVerbosity,
+        subnetwork_ids: Option<&[RpcSubnetworkId]>,
     ) -> RpcResult<Vec<RpcOptionalTransaction>> {
+        // When filtering by subnetwork, keep only the transactions of the requested subnetworks
+        let keep = |subnetwork_id: &RpcSubnetworkId| subnetwork_ids.is_none_or(|ids| ids.contains(subnetwork_id));
+
         let merged_block_timestamp = consensus.async_get_header(merged_block_data.block_hash).await?.timestamp;
 
         let txs = consensus
@@ -555,7 +559,7 @@ impl ConsensusConverter {
             TransactionQueryResult::Transaction(txs) => {
                 let mut converted = Vec::with_capacity(txs.len());
 
-                for tx in txs.iter() {
+                for tx in txs.iter().filter(|tx| keep(&tx.subnetwork_id)) {
                     converted.push({
                         let rpc_tx = self
                             .convert_transaction_with_verbosity(
@@ -580,7 +584,7 @@ impl ConsensusConverter {
             TransactionQueryResult::SignableTransaction(txs) => {
                 let mut converted = Vec::with_capacity(txs.len());
 
-                for tx in txs.iter() {
+                for tx in txs.iter().filter(|tx| keep(&tx.tx.subnetwork_id)) {
                     converted.push({
                         let rpc_tx = self
                             .convert_signable_transaction_with_verbosity(
@@ -611,6 +615,7 @@ impl ConsensusConverter {
         accepting_block: Hash,
         mergeset_blocks_acceptance_data: &Arc<AcceptanceData>,
         verbosity: &RpcMergesetBlockAcceptanceDataVerbosity,
+        subnetwork_ids: Option<&[RpcSubnetworkId]>,
     ) -> RpcResult<Vec<RpcOptionalTransaction>> {
         let mut mergeset_accepted_transactions: Vec<RpcOptionalTransaction> = Vec::new();
 
@@ -622,6 +627,7 @@ impl ConsensusConverter {
                     accepting_block,
                     merged_block_acceptance_data,
                     accepted_transaction_verbosity,
+                    subnetwork_ids,
                 )
                 .await?
             } else {
@@ -640,6 +646,7 @@ impl ConsensusConverter {
         verbosity: &RpcAcceptanceDataVerbosity,
         chain_path: &ChainPath,
         merged_blocks_limit: Option<usize>,
+        subnetwork_ids: Option<&[RpcSubnetworkId]>,
     ) -> RpcResult<Vec<RpcChainBlockAcceptedTransactions>> {
         if verbosity.accepting_chain_header_verbosity.is_none() && verbosity.mergeset_block_acceptance_data_verbosity.is_none() {
             // specified verbosity doesn't need acceptance data
@@ -674,6 +681,7 @@ impl ConsensusConverter {
                         *accepting_chain_hash,
                         chain_block_mergeset_acceptance_data,
                         mergeset_block_acceptance_data_verbosity,
+                        subnetwork_ids,
                     )
                     .await?;
 
