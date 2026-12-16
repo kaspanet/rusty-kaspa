@@ -4,32 +4,53 @@ use crate::{
 };
 use kaspa_muhash::MuHash;
 
-pub trait MuHashExtensions {
-    fn add_transaction(&mut self, tx: &impl VerifiableTransaction, block_daa_score: u64);
-    fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
-    fn from_transaction(tx: &impl VerifiableTransaction, block_daa_score: u64) -> Self;
-    fn from_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Self;
-}
+/// Accumulates UTXO changes in transaction order, inputs before outputs.
+pub trait UtxoAccumulator: Sized {
+    /// The capacity hint counts individual UTXO additions and removals.
+    fn with_capacity(capacity: usize) -> Self;
 
-impl MuHashExtensions for MuHash {
+    fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
+    fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry);
+
     fn add_transaction(&mut self, tx: &impl VerifiableTransaction, block_daa_score: u64) {
-        let tx_id = tx.id();
         for (input, entry) in tx.populated_inputs() {
-            let mut writer = self.remove_element_builder();
-            write_utxo(&mut writer, entry, &input.previous_outpoint, CovenantIdEncoding::Legacy);
-            writer.finalize();
+            self.remove_utxo(&input.previous_outpoint, entry);
         }
+
+        let tx_id = tx.id();
+        let is_coinbase = tx.is_coinbase();
         for (i, output) in tx.outputs().iter().enumerate() {
             let outpoint = TransactionOutpoint::new(tx_id, i as u32);
             let entry = UtxoEntry::new(
                 output.value,
                 output.script_public_key.clone(),
                 block_daa_score,
-                tx.is_coinbase(),
+                is_coinbase,
                 output.covenant.map(|info| info.covenant_id),
             );
             self.add_utxo(&outpoint, &entry);
         }
+    }
+
+    fn from_transaction(tx: &impl VerifiableTransaction, block_daa_score: u64) -> Self {
+        let mut acc = Self::with_capacity(tx.inputs().len() + tx.outputs().len());
+        acc.add_transaction(tx, block_daa_score);
+        acc
+    }
+
+    fn from_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Self {
+        let mut acc = Self::with_capacity(1);
+        acc.add_utxo(outpoint, entry);
+        acc
+    }
+}
+
+pub use UtxoAccumulator as MuHashExtensions;
+
+impl UtxoAccumulator for MuHash {
+    fn with_capacity(_capacity: usize) -> Self {
+        // MuHash folds each update into a fixed-size numerator or denominator.
+        Self::new()
     }
 
     fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
@@ -38,15 +59,9 @@ impl MuHashExtensions for MuHash {
         writer.finalize();
     }
 
-    fn from_transaction(tx: &impl VerifiableTransaction, block_daa_score: u64) -> Self {
-        let mut mh = Self::new();
-        mh.add_transaction(tx, block_daa_score);
-        mh
-    }
-
-    fn from_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Self {
-        let mut mh = Self::new();
-        mh.add_utxo(outpoint, entry);
-        mh
+    fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
+        let mut writer = self.remove_element_builder();
+        write_utxo(&mut writer, entry, outpoint, CovenantIdEncoding::Legacy);
+        writer.finalize();
     }
 }

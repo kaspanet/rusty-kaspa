@@ -1,7 +1,6 @@
 use super::HasherExtensions;
 use crate::tx::{TransactionOutpoint, UtxoEntry};
 use kaspa_hashes::HasherBase;
-use kaspa_quhash::{Hash384, RecordHasher};
 
 pub(crate) enum CovenantIdEncoding {
     /// To preserve MuHash commitments from before covenants, an absent ID added
@@ -37,22 +36,17 @@ pub(crate) fn write_utxo(
     }
 }
 
-/// The same QuHash record digest identifies both the creation and the spend.
-pub fn hash_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Hash384 {
-    let mut hasher = RecordHasher::new();
-    write_utxo(&mut hasher, entry, outpoint, CovenantIdEncoding::Tagged);
-    hasher.finalize()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
         muhash::MuHashExtensions,
+        quhash::hash_utxo,
         tx::{ScriptPublicKey, scriptvec},
     };
     use kaspa_hashes::{Hash, ZERO_HASH};
     use kaspa_muhash::MuHash;
+    use kaspa_quhash::Hash384;
     use kaspa_utils::hex::FromHex;
 
     #[test]

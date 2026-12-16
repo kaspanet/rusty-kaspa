@@ -1,10 +1,18 @@
 use crate::{
-    hashing::utxo::hash_utxo,
+    hashing::utxo::{CovenantIdEncoding, write_utxo},
+    muhash::UtxoAccumulator,
     tx::{TransactionOutpoint, UtxoEntry, VerifiableTransaction},
     utxo::utxo_diff::UtxoDiff,
 };
 use alloc::vec::Vec;
-use kaspa_quhash::Event;
+use kaspa_quhash::{Event, Hash384, RecordHasher};
+
+/// The same QuHash record digest identifies both the creation and the spend.
+pub fn hash_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Hash384 {
+    let mut hasher = RecordHasher::new();
+    write_utxo(&mut hasher, entry, outpoint, CovenantIdEncoding::Tagged);
+    hasher.finalize()
+}
 
 /// Keep the outpoint alongside the event until the merge-set diff is complete.
 pub struct HashedEvent {
@@ -12,28 +20,23 @@ pub struct HashedEvent {
     event: Event,
 }
 
-/// Hash spends in input order, then creations in output order at the accepting DAA score.
-pub fn transaction_events(tx: &impl VerifiableTransaction, pov_daa_score: u64) -> Vec<HashedEvent> {
-    let mut events = Vec::with_capacity(tx.inputs().len() + tx.outputs().len());
-    for (input, entry) in tx.populated_inputs() {
-        let outpoint = input.previous_outpoint;
-        events.push(HashedEvent { outpoint, event: Event::Spend(hash_utxo(&outpoint, entry)) });
+impl UtxoAccumulator for Vec<HashedEvent> {
+    fn with_capacity(capacity: usize) -> Self {
+        Vec::with_capacity(capacity)
     }
 
-    let tx_id = tx.id();
-    let is_coinbase = tx.is_coinbase();
-    for (i, output) in tx.outputs().iter().enumerate() {
-        let outpoint = TransactionOutpoint::new(tx_id, i as u32);
-        let entry = UtxoEntry::new(
-            output.value,
-            output.script_public_key.clone(),
-            pov_daa_score,
-            is_coinbase,
-            output.covenant.map(|info| info.covenant_id),
-        );
-        events.push(HashedEvent { outpoint, event: Event::Create(hash_utxo(&outpoint, &entry)) });
+    fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
+        self.push(HashedEvent { outpoint: *outpoint, event: Event::Create(hash_utxo(outpoint, entry)) });
     }
-    events
+
+    fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
+        self.push(HashedEvent { outpoint: *outpoint, event: Event::Spend(hash_utxo(outpoint, entry)) });
+    }
+}
+
+/// Hash spends in input order, then creations in output order at the accepting DAA score.
+pub fn transaction_events(tx: &impl VerifiableTransaction, pov_daa_score: u64) -> Vec<HashedEvent> {
+    Vec::from_transaction(tx, pov_daa_score)
 }
 
 /// Return the net events for [`kaspa_quhash::Queue::apply`], preserving consensus order.
@@ -72,7 +75,7 @@ mod tests {
     };
     use alloc::{sync::Arc, vec};
     use kaspa_hashes::Hash;
-    use kaspa_quhash::{Cursor, Event::*, Frame, Hash384, Queue, QueueReader};
+    use kaspa_quhash::{Cursor, Event::*, Frame, Queue, QueueReader};
 
     fn input(outpoint: TransactionOutpoint) -> TransactionInput {
         TransactionInput::new_with_compute_budget(outpoint, vec![], 0, 0)
