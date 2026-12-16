@@ -450,10 +450,11 @@ impl VirtualStateProcessor {
                     let selected_parent_multiset_hash = self.utxo_multisets_store.get(selected_parent).unwrap();
                     let selected_parent_utxo_view = (&stores.utxo_set).compose(&*diff);
 
-                    let mut ctx = UtxoProcessingContext::new(mergeset_data.into(), selected_parent_multiset_hash);
+                    let mut ctx = UtxoProcessingContext::new(mergeset_data.into());
 
-                    self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, pov_daa_score);
-                    let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header);
+                    let mut multiset_hash = selected_parent_multiset_hash;
+                    self.calculate_utxo_state(&mut ctx, &mut multiset_hash, &selected_parent_utxo_view, pov_daa_score);
+                    let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header, multiset_hash.finalize());
 
                     match res {
                         Err(rule_error) => {
@@ -476,7 +477,7 @@ impl VirtualStateProcessor {
                             self.commit_utxo_state(
                                 current,
                                 ctx.mergeset_diff,
-                                ctx.multiset_hash,
+                                multiset_hash,
                                 ctx.mergeset_acceptance_data,
                                 ctx.pruning_sample_from_pov.expect("verified"),
                                 smt_build,
@@ -560,7 +561,7 @@ impl VirtualStateProcessor {
         accumulated_diff: &mut UtxoDiff,
     ) -> Result<Arc<VirtualState>, RuleError> {
         let selected_parent_utxo_view = (&virtual_stores.utxo_set).compose(&*accumulated_diff);
-        let mut ctx = UtxoProcessingContext::new((&virtual_ghostdag_data).into(), selected_parent_multiset);
+        let mut ctx = UtxoProcessingContext::new((&virtual_ghostdag_data).into());
 
         // Calc virtual DAA score, difficulty bits and past median time
         let virtual_daa_window = self.window_manager.block_daa_window(&virtual_ghostdag_data)?;
@@ -568,7 +569,8 @@ impl VirtualStateProcessor {
         let virtual_past_median_time = self.window_manager.calc_past_median_time(&virtual_ghostdag_data)?.0;
 
         // Calc virtual UTXO state relative to selected parent
-        self.calculate_utxo_state(&mut ctx, &selected_parent_utxo_view, virtual_daa_window.daa_score);
+        let mut multiset_hash = selected_parent_multiset;
+        self.calculate_utxo_state(&mut ctx, &mut multiset_hash, &selected_parent_utxo_view, virtual_daa_window.daa_score);
 
         // Update the accumulated diff
         accumulated_diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
@@ -582,7 +584,7 @@ impl VirtualStateProcessor {
             virtual_daa_window.daa_score,
             virtual_bits,
             virtual_past_median_time,
-            ctx.multiset_hash,
+            multiset_hash,
             ctx.mergeset_diff,
             seq_commit,
             ctx.mergeset_rewards,

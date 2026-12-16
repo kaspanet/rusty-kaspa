@@ -37,7 +37,6 @@ use kaspa_consensus_core::{
 };
 use kaspa_core::{info, trace};
 use kaspa_hashes::Hash;
-use kaspa_muhash::MuHash;
 use kaspa_utils::refs::Refs;
 
 use crate::model::services::seq_commit_accessor::SeqCommitAccessor;
@@ -75,7 +74,6 @@ pub(super) struct ParentBlockSeqState {
 /// Note this can also be the virtual block.
 pub(super) struct UtxoProcessingContext<'a> {
     pub ghostdag_data: Refs<'a, GhostdagData>,
-    pub multiset_hash: MuHash,
     pub mergeset_diff: UtxoDiff,
     pub mergeset_acceptance_data: Vec<MergesetBlockAcceptanceData>,
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
@@ -83,11 +81,10 @@ pub(super) struct UtxoProcessingContext<'a> {
 }
 
 impl<'a> UtxoProcessingContext<'a> {
-    pub fn new(ghostdag_data: Refs<'a, GhostdagData>, selected_parent_multiset_hash: MuHash) -> Self {
+    pub fn new(ghostdag_data: Refs<'a, GhostdagData>) -> Self {
         let mergeset_size = ghostdag_data.mergeset_size();
         Self {
             ghostdag_data,
-            multiset_hash: selected_parent_multiset_hash,
             mergeset_diff: UtxoDiff::default(),
 
             mergeset_rewards: BlockHashMap::with_capacity(mergeset_size),
@@ -103,9 +100,10 @@ impl<'a> UtxoProcessingContext<'a> {
 
 impl VirtualStateProcessor {
     /// Calculates UTXO state and transaction acceptance data relative to the selected parent state
-    pub(super) fn calculate_utxo_state<V: UtxoView + Sync>(
+    pub(super) fn calculate_utxo_state<V: UtxoView + Sync, A: UtxoAccumulator + Send>(
         &self,
         ctx: &mut UtxoProcessingContext,
+        acc: &mut A,
         selected_parent_utxo_view: &V,
         pov_daa_score: u64,
     ) {
@@ -113,7 +111,7 @@ impl VirtualStateProcessor {
         let validated_coinbase = ValidatedTransaction::new_coinbase(&selected_parent_transactions[0]);
 
         ctx.mergeset_diff.add_transaction(&validated_coinbase, pov_daa_score).unwrap();
-        ctx.multiset_hash.add_transaction(&validated_coinbase, pov_daa_score);
+        acc.add_transaction(&validated_coinbase, pov_daa_score);
         let validated_coinbase_id = validated_coinbase.id();
 
         for (i, (merged_block, txs)) in once((ctx.selected_parent(), selected_parent_transactions))
@@ -139,7 +137,7 @@ impl VirtualStateProcessor {
             // context is not monotonic (the threshold can be crossed), but it is only used by script checks,
             // which we skip for selected-parent transactions.
             let validation_flags = if is_selected_parent { TxValidationFlags::SkipScriptChecks } else { TxValidationFlags::Full };
-            let (validated_transactions, inner_multiset) = self.validate_transactions_with_accumulator_in_parallel::<_, MuHash>(
+            let (validated_transactions, block_acc) = self.validate_transactions_with_accumulator_in_parallel::<_, A>(
                 &txs,
                 &composed_view,
                 pov_daa_score,
@@ -148,7 +146,7 @@ impl VirtualStateProcessor {
                 ctx.selected_parent(),
             );
 
-            ctx.multiset_hash.combine(&inner_multiset);
+            acc.merge(block_acc);
 
             let mut block_fee = 0u64;
             for (validated_tx, _) in validated_transactions.iter() {
@@ -190,9 +188,9 @@ impl VirtualStateProcessor {
         ctx: &mut UtxoProcessingContext,
         selected_parent_utxo_view: &V,
         header: &Header,
+        expected_commitment: Hash,
     ) -> BlockProcessResult<Option<kaspa_smt_store::processor::SmtBuild>> {
         // Verify header UTXO commitment
-        let expected_commitment = ctx.multiset_hash.finalize();
         if expected_commitment != header.utxo_commitment {
             return Err(BadUTXOCommitment(header.hash, header.utxo_commitment, expected_commitment));
         }

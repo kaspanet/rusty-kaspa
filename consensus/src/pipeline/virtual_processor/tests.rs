@@ -299,10 +299,38 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
         }
 
         let header = consensus.get_header(merge).unwrap();
+        assert_quhash_mergeset(consensus, merge, header.daa_score);
         commitments.push((header.utxo_commitment, header.accepted_id_merkle_root));
         base = merge;
     }
     commitments
+}
+
+fn assert_quhash_mergeset(consensus: &TestConsensus, merge: Hash, daa_score: u64) {
+    use super::utxo_validation::UtxoProcessingContext;
+    use crate::model::stores::{ghostdag::GhostdagStoreReader, utxo_diffs::UtxoDiffsStoreReader};
+    use kaspa_consensus_core::{
+        quhash::{HashedEvent, net_events},
+        utxo::UtxoAccumulator,
+    };
+
+    let processor = consensus.virtual_processor();
+    let diff = processor.utxo_diffs_store.get(merge).unwrap();
+    let mut ctx = UtxoProcessingContext::new(processor.ghostdag_store.get_data(merge).unwrap().into());
+    let mut events = Vec::<HashedEvent>::new();
+    // Every selected-parent input queried in this DAG is spent by the merge set.
+    // B2's input comes from B1 via the in-progress merge-set diff.
+    processor.calculate_utxo_state(&mut ctx, &mut events, &diff.remove, daa_score);
+    assert_eq!(ctx.mergeset_diff, *diff);
+
+    // Replay the pinned acceptance order sequentially, including A2's coinbase and excluding B1's conflict.
+    let mut expected = Vec::<HashedEvent>::new();
+    for tx in processor.get_populated_transactions_by_accepting_block(None, merge).unwrap() {
+        expected.add_transaction(&tx.as_verifiable(), daa_score);
+    }
+    assert_eq!(events, expected);
+    // Only the creation in B1 and its spend in B2 cancel.
+    assert_eq!(net_events(events, &ctx.mergeset_diff).len(), expected.len() - 2);
 }
 
 #[tokio::test]
