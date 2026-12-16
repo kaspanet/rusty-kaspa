@@ -2,8 +2,14 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use blake2b_simd::{Params, State};
 use kaspa_hashes::{Hash, HasherBase, QuHashRoot};
+
+mod queue;
+pub use queue::{Queue, QueueReader, QueueUpdate, SpendDiff, SpendSet};
 
 #[cfg(test)]
 mod tests;
@@ -168,6 +174,27 @@ pub fn link_frame(before: &Hash384, event_count: usize, frame_root: &Hash384) ->
     finalize(&state)
 }
 
+/// A sealed nonempty batch of events and its cached root.
+pub struct Frame {
+    prev_tail: Hash384,
+    frame_root: Hash384,
+    events: Vec<Event>,
+}
+
+impl Frame {
+    pub fn prev_tail(&self) -> Hash384 {
+        self.prev_tail
+    }
+
+    pub fn frame_root(&self) -> Hash384 {
+        self.frame_root
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+}
+
 /// Identifies the active queue within the chain of frames. `head_hash` is the
 /// chain hash immediately before the oldest retained frame. `tail_hash` is the
 /// link hash of the newest retained frame. `skip` locates the first active event.
@@ -195,6 +222,38 @@ impl Cursor {
     pub fn initial() -> Self {
         let endpoint = finalize(&hasher(INIT));
         Self { head_hash: endpoint, tail_hash: endpoint, length: 0, frame_count: 0, skip: 0, next_seq: 0 }
+    }
+
+    /// Ordinal of the oldest retained frame, or `next_seq` if the queue is empty.
+    pub fn first_seq(&self) -> u64 {
+        self.next_seq.strict_sub(self.frame_count)
+    }
+
+    /// Seals and appends a frame. An empty batch leaves the cursor unchanged.
+    fn append_frame(&mut self, events: Vec<Event>) -> Option<Frame> {
+        let frame_root = frame_root(&events)?;
+        let prev_tail = self.tail_hash;
+        self.tail_hash = link_frame(&prev_tail, events.len(), &frame_root);
+        self.length = self.length.strict_add(events.len() as u64);
+        self.frame_count = self.frame_count.strict_add(1);
+        self.next_seq = self.next_seq.strict_add(1);
+        Some(Frame { prev_tail, frame_root, events })
+    }
+
+    /// Consumes `count` active events from the head. The caller must supply the
+    /// oldest retained frame and a positive count within its active suffix.
+    fn consume_head(&mut self, frame: &Frame, count: usize) {
+        let end = self.skip.strict_add(count as u64);
+        assert!(self.frame_count > 0 && count > 0 && end <= frame.events.len() as u64);
+        debug_assert_eq!(self.head_hash, frame.prev_tail);
+
+        self.length = self.length.strict_sub(count as u64);
+        self.skip = end;
+        if self.skip == frame.events.len() as u64 {
+            self.head_hash = link_frame(&self.head_hash, frame.events.len(), &frame.frame_root);
+            self.frame_count = self.frame_count.strict_sub(1);
+            self.skip = 0;
+        }
     }
 
     pub fn commitment(&self) -> Hash {

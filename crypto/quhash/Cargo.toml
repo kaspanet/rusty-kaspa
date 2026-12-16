@@ -16,6 +16,7 @@ parallel = ["std", "dep:rayon"]
 
 [dependencies]
 blake2b_simd.workspace = true
+hashbrown.workspace = true
 kaspa-hashes.workspace = true
 rayon = { workspace = true, optional = true }
 

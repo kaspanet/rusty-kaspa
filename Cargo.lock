@@ -3765,6 +3765,7 @@ name = "kaspa-quhash"
 version = "2.3.0"
 dependencies = [
  "blake2b_simd",
+ "hashbrown 0.15.5",
  "hex-literal",
  "kaspa-hashes",
  "rayon",

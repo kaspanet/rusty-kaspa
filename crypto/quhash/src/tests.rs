@@ -87,6 +87,42 @@ fn frame_link_and_cursor_commitment_vectors() {
     assert_eq!(drained.commitment(), Hash::from_bytes(hex!("6eb6ec03cd79014eb540b08670b1b21e0dd0c647828eb1b0879082816b313108")));
 }
 
+#[test]
+fn cursor_appends_and_consumes_frames() {
+    let initial = Cursor::initial();
+    let mut cursor = initial;
+    let events = events::<5>();
+    let first = cursor.append_frame(events[..3].to_vec()).unwrap();
+    assert_eq!(first.prev_tail(), initial.tail_hash);
+    assert_eq!(first.events(), &events[..3]);
+    assert_eq!(Some(first.frame_root()), frame_root(&events[..3]));
+    let first_tail = link_frame(&initial.tail_hash, 3, &first.frame_root());
+    assert_eq!(cursor, Cursor { tail_hash: first_tail, length: 3, frame_count: 1, next_seq: 1, ..initial });
+
+    let second = cursor.append_frame(events[3..].to_vec()).unwrap();
+    assert_eq!(second.prev_tail(), first_tail);
+    let tail_hash = link_frame(&first_tail, 2, &second.frame_root());
+    let full = Cursor { tail_hash, length: 5, frame_count: 2, next_seq: 2, ..initial };
+    assert_eq!(cursor, full);
+
+    cursor.consume_head(&first, 1);
+    let partial = Cursor { length: 4, skip: 1, ..full };
+    assert_eq!(cursor, partial);
+    assert!(cursor.append_frame(Vec::new()).is_none());
+    assert_eq!(cursor, partial);
+
+    cursor.consume_head(&first, 2);
+    assert_eq!(cursor, Cursor { head_hash: first_tail, length: 2, frame_count: 1, ..full });
+    cursor.consume_head(&second, 2);
+    let drained = Cursor { head_hash: tail_hash, tail_hash, next_seq: 2, ..initial };
+    assert_eq!(cursor, drained);
+
+    let next = cursor.append_frame(events[..1].to_vec()).unwrap();
+    assert_eq!(next.prev_tail(), drained.tail_hash);
+    let tail_hash = link_frame(&drained.tail_hash, 1, &next.frame_root());
+    assert_eq!(cursor, Cursor { tail_hash, length: 1, frame_count: 1, next_seq: 3, ..drained });
+}
+
 #[cfg(feature = "parallel")]
 #[test]
 fn frame_root_is_independent_of_worker_count() {
