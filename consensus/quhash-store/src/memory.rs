@@ -1,6 +1,6 @@
 //! In-memory backend for consensus tests.
 
-use super::QuHashStore;
+use super::{MissingKey, QuHashStore};
 use kaspa_hashes::Hash;
 use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff, SpendSet, link_frame};
 use parking_lot::RwLock;
@@ -20,13 +20,6 @@ struct Rows {
     frames: BTreeMap<(u64, [u8; 48]), Arc<Frame>>,
     active: BTreeMap<u64, Hash384>,
     spends: SpendSet,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum MissingKey {
-    Block(Hash),
-    Frame(u64, Hash384),
-    ActiveFrame(u64),
 }
 
 #[derive(Default)]

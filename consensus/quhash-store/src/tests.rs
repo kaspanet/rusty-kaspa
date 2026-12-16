@@ -1,13 +1,13 @@
 use super::*;
-use crate::memory::{MemoryBatch, MemoryQuHashStore, MissingKey};
+use crate::memory::{MemoryBatch, MemoryQuHashStore};
 use kaspa_quhash::{Event, Queue, QueueReader, QueueUpdate};
 
-fn digest(i: u8) -> Hash384 {
+pub(super) fn digest(i: u8) -> Hash384 {
     Hash384::from_bytes([i; 48])
 }
 
 // These transitions start on the published history, with no pending edits.
-struct ActiveQueue<'a>(&'a MemoryQuHashStore);
+pub(super) struct ActiveQueue<'a>(pub(super) &'a MemoryQuHashStore);
 
 impl QueueReader for ActiveQueue<'_> {
     type Error = MissingKey;
@@ -22,7 +22,7 @@ impl QueueReader for ActiveQueue<'_> {
 }
 
 impl ActiveQueue<'_> {
-    fn publish_block(&self, block: Hash, parent: Cursor, events: &[Event]) -> Cursor {
+    pub(super) fn publish_block(&self, block: Hash, parent: Cursor, events: &[Event]) -> Cursor {
         let QueueUpdate { cursor, frame, spends } = Queue::new(parent, self).apply(events).unwrap();
         let mut block_batch = MemoryBatch::default();
         self.0.insert_block(&mut block_batch, block, cursor, frame).unwrap();

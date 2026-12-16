@@ -5,16 +5,26 @@ use kaspa_hashes::Hash;
 use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff};
 use std::sync::Arc;
 
+mod view;
+pub use view::{QueueDiff, QueueView};
+
 #[cfg(any(test, feature = "test-utils"))]
 pub mod memory;
 
 #[cfg(test)]
 mod tests;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum MissingKey {
+    Block(Hash),
+    Frame(u64, Hash384),
+    ActiveFrame(u64),
+}
+
 /// Reads see committed rows. The caller stages writes in its own batch and
 /// publishes them together with the corresponding block or virtual state.
 pub trait QuHashStore {
-    type Error;
+    type Error: From<MissingKey>;
     type Batch;
 
     /// A missing cursor, frame or active mapping is an error.

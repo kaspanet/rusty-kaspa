@@ -5,7 +5,8 @@ use hashbrown::HashSet;
 #[cfg(test)]
 mod tests;
 
-const INSPECTIONS_PER_SPEND: u64 = 6;
+/// Maximum number of inherited events inspected for each net spend.
+pub const INSPECTIONS_PER_SPEND: u64 = 6;
 
 /// Read the queue and spend set at the selected parent. The caller can prefetch
 /// frames and spend markers for the first `6 * spends` active events.

@@ -9,7 +9,7 @@ use blake2b_simd::{Params, State};
 use kaspa_hashes::{Hash, HasherBase, QuHashRoot};
 
 mod queue;
-pub use queue::{Queue, QueueReader, QueueUpdate, SpendDiff, SpendSet};
+pub use queue::{INSPECTIONS_PER_SPEND, Queue, QueueReader, QueueUpdate, SpendDiff, SpendSet};
 
 #[cfg(test)]
 mod tests;
