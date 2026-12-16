@@ -1143,6 +1143,13 @@ async fn seq_commit_lane_proof_test() {
     assert!(coinbase_proof.lane.is_some(), "coinbase lane must be populated at B2");
     verify_lane_proof_locally(&header2, coinbase_lane_key, &coinbase_proof);
 
+    // The helper also checks the selected parent's commitment: B1 is B2's selected parent.
+    let seq_commit2 = header2.accepted_id_merkle_root;
+    use kaspa_seq_commit::verify::verify_lane_proof;
+    let coinbase_lane_proof = coinbase_proof.as_lane_proof(&coinbase_lane_key);
+    assert!(verify_lane_proof(&coinbase_lane_proof, seq_commit2, Some(header.accepted_id_merkle_root)).is_ok());
+    assert!(verify_lane_proof(&coinbase_lane_proof, seq_commit2, Some(seq_commit2)).is_err());
+
     wrpc.disconnect().await.unwrap();
     drop(wrpc);
     grpc.disconnect().await.unwrap();
@@ -1155,7 +1162,7 @@ fn verify_lane_proof_locally(header: &Header, lane_key: Hash, response: &GetSeqC
     use kaspa_seq_commit::{
         hashing::smt_leaf_hash,
         types::SmtLeafInput,
-        verify::{SmtMetadata, verify_smt_metadata},
+        verify::{SmtMetadata, verify_lane_proof, verify_smt_metadata},
     };
     use kaspa_smt::proof::OwnedSmtProof;
 
@@ -1180,4 +1187,9 @@ fn verify_lane_proof_locally(header: &Header, lane_key: Hash, response: &GetSeqC
         response.parent_seq_commit,
     )
     .expect("verify_smt_metadata");
+
+    // The same check through `verify_lane_proof`, against the header's commitment.
+    verify_lane_proof(&response.as_lane_proof(&lane_key), header.accepted_id_merkle_root, None).expect("verify_lane_proof");
+    let other = Hash::from_bytes([0xEE; 32]);
+    assert!(verify_lane_proof(&response.as_lane_proof(&lane_key), other, None).is_err());
 }

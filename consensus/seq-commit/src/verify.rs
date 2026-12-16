@@ -1,11 +1,12 @@
-//! IBD SMT verification: metadata check.
+//! IBD SMT verification: metadata check, and single-lane proofs ([`verify_lane_proof`]).
 //!
 //! Proof verification with branch caching uses [`SmtProof::compute_root_with_visitor`]
 //! from `kaspa-smt` with `&mut ProofBranchCache` as the visitor.
 
-use crate::hashing::{activity_root_hash, seq_state_root};
-use crate::types::SeqState;
-use kaspa_hashes::{Hash, HasherBase, SeqCommitMerkleBranch};
+use crate::hashing::{activity_root_hash, seq_state_root, smt_leaf_hash};
+use crate::types::{SeqState, SmtLeafInput};
+use kaspa_hashes::{Hash, HasherBase, SeqCommitActiveNode, SeqCommitMerkleBranch};
+use kaspa_smt::proof::OwnedSmtProof;
 
 /// Metadata sent before lane entries, verified against the pruning point header.
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +61,44 @@ pub fn verify_smt_metadata(
         return Err(SmtVerifyError::SeqCommitMismatch { expected: expected_seq_commit, computed });
     }
     Ok(())
+}
+
+/// A single lane's proof against a block's `seq_commit` (KIP-21), as served by `GetSeqCommitLaneProof`.
+#[derive(Clone, Copy, Debug)]
+pub struct SmtLaneProof<'a> {
+    /// The SMT proof in wire format (see `kaspa_smt::proof::OwnedSmtProof`).
+    pub proof: &'a [u8],
+    pub lane_key: &'a Hash,
+    /// Entry the proof is claimed to prove, `None` for a non-inclusion proof.
+    pub lane: Option<SmtLeafInput<'a>>,
+    pub payload_and_ctx_digest: &'a Hash,
+    pub parent_seq_commit: &'a Hash,
+    pub inactivity_shortcut: Hash,
+}
+
+/// Verify a lane proof against `expected_seq_commit`, the `accepted_id_merkle_root` of the queried block taken from the chain
+/// the caller follows itself, never from the proof.
+///
+/// This checks the lane state against that commitment; it does not show that the block is on the selected chain. If
+/// `expected_parent_seq_commit` (the selected parent's) is given, the proof must name it as its parent.
+pub fn verify_lane_proof(
+    proof: &SmtLaneProof<'_>,
+    expected_seq_commit: Hash,
+    expected_parent_seq_commit: Option<Hash>,
+) -> Result<(), SmtVerifyError> {
+    let smt_proof = OwnedSmtProof::from_bytes(proof.proof)?;
+    let leaf = proof.lane.as_ref().map(smt_leaf_hash);
+    let lanes_root = smt_proof.compute_root::<SeqCommitActiveNode>(proof.lane_key, leaf)?;
+    verify_smt_metadata(
+        &SmtMetadata {
+            lanes_root: &lanes_root,
+            payload_and_ctx_digest: proof.payload_and_ctx_digest,
+            parent_seq_commit: proof.parent_seq_commit,
+        },
+        proof.inactivity_shortcut,
+        expected_seq_commit,
+        expected_parent_seq_commit.unwrap_or(*proof.parent_seq_commit),
+    )
 }
 
 #[cfg(test)]
@@ -213,5 +252,115 @@ mod tests {
         );
         assert!(branches.len() >= after_first);
         assert!(branches.len() < 512);
+    }
+
+    /// A lane proof served for one lane of a three-lane tree, and the `seq_commit` it verifies against.
+    struct LaneProofFixture {
+        proof: alloc::vec::Vec<u8>,
+        key: Hash,
+        lane: Option<(Hash, u64)>,
+        payload_and_ctx_digest: Hash,
+        parent_seq_commit: Hash,
+        inactivity_shortcut: Hash,
+        seq_commit: Hash,
+    }
+
+    impl LaneProofFixture {
+        /// Lanes 1, 2 and 3 with tips derived from `salt`; the proof is for lane `queried`.
+        fn new(queried: u8, salt: u8) -> Self {
+            let entries: alloc::vec::Vec<(LaneId, Hash, u64)> =
+                [1u8, 2, 3].iter().map(|&b| ([b; 20], tip(b ^ salt), 1000 + b as u64)).collect();
+            let (lanes_root, tree) = build_ref(&entries);
+            let key = lane_key(&[queried; 20]);
+            let payload_and_ctx_digest = Hash::from_bytes([0xd0; 32]);
+            let parent_seq_commit = Hash::from_bytes([0xd1; 32]);
+            let inactivity_shortcut = Hash::from_bytes([0xd2; 32]);
+            Self {
+                proof: tree.prove(&key).unwrap().to_bytes(),
+                key,
+                lane: entries.iter().find(|(id, ..)| lane_key(id) == key).map(|(_, t, bs)| (*t, *bs)),
+                payload_and_ctx_digest,
+                parent_seq_commit,
+                inactivity_shortcut,
+                seq_commit: build_expected_seq_commit(&lanes_root, &payload_and_ctx_digest, &parent_seq_commit, inactivity_shortcut),
+            }
+        }
+
+        fn lane_proof(&self) -> SmtLaneProof<'_> {
+            SmtLaneProof {
+                proof: &self.proof,
+                lane_key: &self.key,
+                lane: self.lane.as_ref().map(|(lane_tip, blue_score)| SmtLeafInput { lane_tip, blue_score: *blue_score }),
+                payload_and_ctx_digest: &self.payload_and_ctx_digest,
+                parent_seq_commit: &self.parent_seq_commit,
+                inactivity_shortcut: self.inactivity_shortcut,
+            }
+        }
+
+        fn verify(&self) -> Result<(), SmtVerifyError> {
+            verify_lane_proof(&self.lane_proof(), self.seq_commit, None)
+        }
+    }
+
+    #[test]
+    fn lane_proof_active_lane_verifies() {
+        let f = LaneProofFixture::new(2, 0);
+        assert_eq!(f.lane, Some((tip(2), 1002)));
+        assert!(f.verify().is_ok());
+        assert!(verify_lane_proof(&f.lane_proof(), f.seq_commit, Some(f.parent_seq_commit)).is_ok());
+    }
+
+    #[test]
+    fn lane_proof_absent_lane_verifies_as_inactive() {
+        let f = LaneProofFixture::new(9, 0);
+        assert!(f.lane.is_none());
+        assert!(f.verify().is_ok());
+    }
+
+    #[test]
+    fn lane_proof_altered_fields_are_rejected() {
+        let base = LaneProofFixture::new(2, 0);
+        let reject = |change: &dyn Fn(&mut LaneProofFixture)| {
+            let mut f = LaneProofFixture::new(2, 0);
+            change(&mut f);
+            assert!(f.verify().is_err());
+        };
+        assert!(base.verify().is_ok());
+        reject(&|f| f.lane = Some((tip(7), 1002)));
+        reject(&|f| f.lane = Some((tip(2), 1003)));
+        // An active lane cannot pass as absent.
+        reject(&|f| f.lane = None);
+        reject(&|f| f.payload_and_ctx_digest = Hash::from_bytes([0xee; 32]));
+        reject(&|f| f.inactivity_shortcut = Hash::from_bytes([0xee; 32]));
+        reject(&|f| f.parent_seq_commit = Hash::from_bytes([0xee; 32]));
+        reject(&|f| {
+            let last = f.proof.len() - 1;
+            f.proof[last] ^= 1;
+        });
+        reject(&|f| f.proof.truncate(10));
+    }
+
+    #[test]
+    fn lane_proof_wrong_block_lane_or_parent_is_rejected() {
+        let f = LaneProofFixture::new(2, 0);
+        assert!(verify_lane_proof(&f.lane_proof(), Hash::from_bytes([0xee; 32]), None).is_err());
+        let other_key = lane_key(&[3; 20]);
+        assert!(verify_lane_proof(&SmtLaneProof { lane_key: &other_key, ..f.lane_proof() }, f.seq_commit, None).is_err());
+        assert!(matches!(
+            verify_lane_proof(&f.lane_proof(), f.seq_commit, Some(Hash::from_bytes([0xee; 32]))),
+            Err(SmtVerifyError::ParentSeqCommitMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn lane_proof_for_another_commitment_is_rejected() {
+        let real = LaneProofFixture::new(2, 0);
+        let forged = LaneProofFixture::new(2, 0x40);
+        // The forged proof is valid against its own commitment, but not against the one the caller tracks.
+        assert!(forged.verify().is_ok());
+        assert!(matches!(
+            verify_lane_proof(&forged.lane_proof(), real.seq_commit, None),
+            Err(SmtVerifyError::SeqCommitMismatch { .. })
+        ));
     }
 }
