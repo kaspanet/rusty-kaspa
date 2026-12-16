@@ -2,9 +2,8 @@
 use crate::tx::VerifiableTransaction;
 use crate::{
     hashing::utxo::{CovenantIdEncoding, write_utxo},
-    muhash::UtxoAccumulator,
     tx::{TransactionOutpoint, UtxoEntry},
-    utxo::utxo_diff::UtxoDiff,
+    utxo::{UtxoAccumulator, utxo_diff::UtxoDiff},
 };
 use alloc::vec::Vec;
 use kaspa_quhash::{Event, Hash384, RecordHasher};

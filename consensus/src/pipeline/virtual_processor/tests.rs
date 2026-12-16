@@ -205,9 +205,9 @@ async fn run_muhash_dag(rounds: u64, width: usize, workers: usize) -> Vec<(Hash,
         config::params::DEVNET_PARAMS,
         constants::SOMPI_PER_KASPA,
         header::Header,
-        muhash::MuHashExtensions,
         subnets::SUBNETWORK_ID_NATIVE,
         tx::{TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry},
+        utxo::UtxoAccumulator,
     };
     use kaspa_muhash::MuHash;
     use kaspa_txscript::opcodes::codes::OpTrue;
@@ -313,13 +313,15 @@ async fn populated_transactions_by_acceptance_multi_id_test() {
         constants::SOMPI_PER_KASPA,
         errors::consensus::ConsensusError,
         header::Header,
-        muhash::MuHashExtensions,
         subnets::SUBNETWORK_ID_NATIVE,
         tx::{
             MutableTransaction, TransactionInput, TransactionOutpoint, TransactionOutput, TransactionQueryResult, TransactionType,
             UtxoEntry,
         },
-        utxo::utxo_inquirer::{UtxoInquirerError, UtxoInquirerFindTxsFromAcceptanceDataError},
+        utxo::{
+            UtxoAccumulator,
+            utxo_inquirer::{UtxoInquirerError, UtxoInquirerFindTxsFromAcceptanceDataError},
+        },
     };
     use kaspa_muhash::MuHash;
     use kaspa_txscript::opcodes::codes::OpTrue;

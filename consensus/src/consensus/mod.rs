@@ -67,7 +67,6 @@ use kaspa_consensus_core::{
     mass::{ContextualMasses, NonContextualMasses},
     merkle::calc_hash_merkle_root,
     mining_rules::MiningRules,
-    muhash::MuHashExtensions,
     network::NetworkType,
     pruning::{PruningPointProof, PruningPointTrustedData, PruningPointsList, PruningProofMetadata},
     trusted::{ExternalGhostdagData, TrustedBlock},
@@ -75,6 +74,7 @@ use kaspa_consensus_core::{
         ComputeCommit, MutableTransaction, Transaction, TransactionId, TransactionIndexType, TransactionOutpoint,
         TransactionQueryResult, TransactionType, UtxoEntry,
     },
+    utxo::UtxoAccumulator,
 };
 use kaspa_consensus_notify::root::ConsensusNotificationRoot;
 

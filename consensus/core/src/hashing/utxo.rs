@@ -40,9 +40,9 @@ pub(crate) fn write_utxo(
 mod tests {
     use super::*;
     use crate::{
-        muhash::MuHashExtensions,
         quhash::hash_utxo,
         tx::{ScriptPublicKey, scriptvec},
+        utxo::UtxoAccumulator,
     };
     use kaspa_hashes::{Hash, ZERO_HASH};
     use kaspa_muhash::MuHash;

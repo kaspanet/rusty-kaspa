@@ -28,9 +28,9 @@ use kaspa_consensus_core::{
     coinbase::*,
     hashing,
     header::Header,
-    muhash::UtxoAccumulator,
     tx::{MutableTransaction, PopulatedTransaction, Transaction, ValidatedTransaction, VerifiableTransaction},
     utxo::{
+        UtxoAccumulator,
         utxo_diff::UtxoDiff,
         utxo_view::{UtxoView, UtxoViewComposition},
     },
