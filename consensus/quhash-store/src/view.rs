@@ -39,6 +39,28 @@ impl QueueDiff {
         self.spends.extend(spends.added.into_iter().map(|x| (x, true)));
     }
 
+    /// Rewind one block or virtual transition from child to parent. Read the
+    /// retained frames before changing any mappings so a failed read leaves the diff intact.
+    pub fn detach<S: QuHashStore>(&mut self, store: &S, parent: &Cursor, child: &Cursor) -> Result<(), S::Error> {
+        debug_assert_eq!(child.next_seq, self.split_seq.strict_add(self.tails.len() as u64));
+        let spends = QueueView::new(store, self).transition_spends(parent, child)?;
+        self.truncate_active(parent.next_seq);
+        self.spends.extend(spends.added.into_iter().map(|x| (x, false)));
+        self.spends.extend(spends.removed.into_iter().map(|x| (x, true)));
+        Ok(())
+    }
+
+    /// Follow a previously validated child of the current candidate.
+    pub fn attach_cached<S: QuHashStore>(&mut self, store: &S, parent: &Cursor, child: &Cursor) -> Result<(), S::Error> {
+        debug_assert_eq!(parent.next_seq, self.split_seq.strict_add(self.tails.len() as u64));
+        let spends = QueueView::new(store, self).transition_spends(parent, child)?;
+        if child.next_seq != parent.next_seq {
+            self.append_frame(child.tail_hash);
+        }
+        self.apply_spends(spends);
+        Ok(())
+    }
+
     /// Stage the winning history in the caller's virtual batch.
     pub fn write_batch<S: QuHashStore>(self, store: &S, batch: &mut S::Batch) -> Result<(), S::Error> {
         let mut seq = self.split_seq;
@@ -76,6 +98,70 @@ pub struct QueueView<'a, S> {
 impl<'a, S: QuHashStore> QueueView<'a, S> {
     pub fn new(store: &'a S, diff: &'a QueueDiff) -> Self {
         Self { store, diff, frames: HashMap::new(), spends: HashMap::new() }
+    }
+
+    /// Recover the forward spend diff from parent = C S and child = S A.
+    /// Only the consumed prefix C and the appended frame A need to be read.
+    fn transition_spends(&self, parent: &Cursor, child: &Cursor) -> Result<SpendDiff, S::Error> {
+        // A cached child may belong to a different branch at this ordinal.
+        let frame = if child.next_seq != parent.next_seq {
+            debug_assert_eq!(child.next_seq, parent.next_seq.strict_add(1));
+            Some(self.store.frame(parent.next_seq, child.tail_hash)?)
+        } else {
+            None
+        };
+        let appended = frame.as_deref().map_or(&[][..], Frame::events);
+        let retained = child.length.strict_sub(appended.len() as u64);
+        let mut remaining = parent.length.strict_sub(retained);
+        let mut spends = SpendDiff::default();
+        if remaining == 0 {
+            return Ok(spends);
+        }
+
+        let mut creations = SpendSet::new();
+        let mut skip = parent.skip as usize;
+        for seq in parent.first_seq()..parent.next_seq {
+            let frame = self.frame(seq)?;
+            let active = &frame.events()[skip..];
+            let count = remaining.min(active.len() as u64);
+            for &event in &active[..count as usize] {
+                match event {
+                    Event::Create(x) => {
+                        creations.insert(x);
+                    }
+                    // When S is empty, apply drops all new spends. The only
+                    // edits are the old markers, exactly the pairs in C.
+                    Event::Spend(x) if retained == 0 && creations.contains(&x) => spends.removed.push(x),
+                    Event::Spend(_) => {}
+                }
+            }
+            remaining = remaining.strict_sub(count);
+            if remaining == 0 {
+                break;
+            }
+            skip = 0;
+        }
+        debug_assert_eq!(remaining, 0);
+        if retained == 0 {
+            return Ok(spends);
+        }
+
+        // A consumed creation either rotated (+x in A), was spent in this
+        // transition (-x in A), or had a marker in the parent (neither).
+        for &event in appended {
+            match event {
+                Event::Create(x) => {
+                    creations.remove(&x);
+                }
+                Event::Spend(x) => {
+                    if !creations.remove(&x) {
+                        spends.added.insert(x);
+                    }
+                }
+            }
+        }
+        spends.removed.extend(creations);
+        Ok(spends)
     }
 
     /// Fetch the prefix that [`Queue::apply`](kaspa_quhash::Queue::apply) will inspect for this merge set.

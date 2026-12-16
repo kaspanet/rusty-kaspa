@@ -22,21 +22,33 @@ fn candidate_reads_its_own_frames_and_spends_before_publication() {
     let a = active.publish_block(4.into(), parent, &[Create(digest(11)), Spend(digest(7))]);
 
     let mut diff = QueueDiff::new(a.next_seq);
-    diff.truncate_active(parent.next_seq);
-    diff.apply_spends(SpendDiff { removed: vec![digest(7)], ..Default::default() });
+    diff.detach(&store, &parent, &a).unwrap();
     assert!(matches!(QueueView::new(&store, &diff).frame(2), Err(MissingKey::ActiveFrame(2))));
-    diff.append_frame(b.cursor.tail_hash);
-    diff.apply_spends(b.spends);
+    diff.attach_cached(&store, &parent, &b.cursor).unwrap();
 
     // On B we inspect +7, +8, +9, +10, +12, -8. The diff answers 7 and 8,
     // and the new spend answers 9. Only 10 and 12 require a store lookup.
     let events = [Spend(digest(9))];
+    let on_a = Queue::new(a, &active).apply(&events).unwrap();
     let view = QueueView::new(&store, &diff).prefetch(&b.cursor, &events).unwrap();
     assert_eq!(view.frames.len(), 3);
     assert_eq!(view.spends, HashMap::from([(digest(10), false), (digest(12), false)]));
     let update = Queue::new(b.cursor, &view).apply(&events).unwrap();
-    assert_eq!(update.frame.unwrap().events(), &[Spend(digest(9)), Create(digest(7)), Create(digest(10)), Create(digest(12))]);
+    assert_eq!(
+        update.frame.as_ref().unwrap().events(),
+        &[Spend(digest(9)), Create(digest(7)), Create(digest(10)), Create(digest(12))]
+    );
     assert_eq!(update.spends.removed, [digest(8)]);
+
+    // The consumed prefix reaches frame 2. Cached traversal must follow B's
+    // mapping in the diff even though A is still published at that ordinal.
+    let mut batch = MemoryBatch::default();
+    store.insert_block(&mut batch, 5.into(), update.cursor, update.frame).unwrap();
+    store.write(batch);
+    diff.attach_cached(&store, &b.cursor, &update.cursor).unwrap();
+    assert_eq!(diff.spends, HashMap::from([(digest(7), false), (digest(8), false)]));
+    diff.detach(&store, &b.cursor, &update.cursor).unwrap();
+    assert_eq!(diff.spends, HashMap::from([(digest(7), false), (digest(8), true)]));
 
     let mut batch = MemoryBatch::default();
     diff.write_batch(&store, &mut batch).unwrap();
@@ -46,6 +58,94 @@ fn candidate_reads_its_own_frames_and_spends_before_publication() {
     assert_eq!(store.active_tail(2), Ok(b.cursor.tail_hash));
     assert_eq!(store.is_spent_batch(&[digest(7), digest(8)]).unwrap(), [false, true]);
     assert_eq!(Queue::new(b.cursor, &active).apply(&events).unwrap().cursor, update.cursor);
+
+    // Switch back from the newly published B and compare with fresh execution on A.
+    let mut diff = QueueDiff::new(b.cursor.next_seq);
+    diff.detach(&store, &parent, &b.cursor).unwrap();
+    diff.attach_cached(&store, &parent, &a).unwrap();
+    let mut batch = MemoryBatch::default();
+    diff.write_batch(&store, &mut batch).unwrap();
+    store.write(batch);
+    assert_eq!(store.active_tail(2), Ok(a.tail_hash));
+    assert_eq!(store.is_spent_batch(&[digest(7), digest(8)]).unwrap(), [true, false]);
+    assert_eq!(Queue::new(a, &active).apply(&events).unwrap().cursor, on_a.cursor);
+}
+
+#[test]
+fn cached_spends_match_fresh_execution_across_a_partial_head() {
+    let store = MemoryQuHashStore::default();
+    let active = ActiveQueue(&store);
+    let initial = (1..=10).map(|i| Create(digest(i))).collect::<Vec<_>>();
+    let first = active.publish_block(1.into(), Cursor::initial(), &initial);
+    let parent = active.publish_block(2.into(), first, &[Spend(digest(10)), Create(digest(11)), Create(digest(12))]);
+    assert_eq!(parent.skip, 6);
+
+    // The first spend consumes +7 before -7 occurs. The prefix also contains
+    // the old pair for 10. Only +12 survives in the inherited suffix.
+    let events = [Spend(digest(12)), Spend(digest(7))];
+    let fresh = Queue::new(parent, &active).apply(&events).unwrap();
+    let child = fresh.cursor;
+    assert_eq!(fresh.spends.removed, [digest(10)]);
+    assert_eq!(fresh.spends.added, SpendSet::from([digest(12)]));
+    let mut batch = MemoryBatch::default();
+    store.insert_block(&mut batch, 3.into(), child, fresh.frame).unwrap();
+    store.write(batch);
+
+    let mut diff = QueueDiff::new(parent.next_seq);
+    diff.attach_cached(&store, &parent, &child).unwrap();
+    assert_eq!(diff.spends, HashMap::from([(digest(10), false), (digest(12), true)]));
+    diff.detach(&store, &parent, &child).unwrap();
+    assert_eq!(diff.spends, HashMap::from([(digest(10), true), (digest(12), false)]));
+    assert_eq!(Queue::new(parent, &QueueView::new(&store, &diff)).apply(&events).unwrap().cursor, child);
+}
+
+#[test]
+fn exhaustion_restores_only_pairs_in_the_active_prefix() {
+    let store = MemoryQuHashStore::default();
+    let active = ActiveQueue(&store);
+    let initial = (1..=14).map(|i| Create(digest(i))).collect::<Vec<_>>();
+    let first = active.publish_block(1.into(), Cursor::initial(), &initial);
+    // +1 has already left the queue. Only -14 still has its creation.
+    let parent = active.publish_block(2.into(), first, &[Spend(digest(1)), Spend(digest(14))]);
+    assert_eq!(parent.skip, 12);
+
+    // Exhaust the inherited queue, once with surviving rotations and once
+    // with no append at all. Neither child records the new spends.
+    for count in [3, 12] {
+        let events = (2..=count + 1).map(|i| Spend(digest(i))).collect::<Vec<_>>();
+        let fresh = Queue::new(parent, &active).apply(&events).unwrap();
+        let child = fresh.cursor;
+        assert_eq!(child.first_seq(), parent.next_seq);
+        assert_eq!(fresh.frame.is_none(), count == 12);
+        assert_eq!(fresh.spends.removed, [digest(14)]);
+        assert!(fresh.spends.added.is_empty());
+        let mut batch = MemoryBatch::default();
+        store.insert_block(&mut batch, (count as u64).into(), child, fresh.frame).unwrap();
+        store.write(batch);
+
+        let mut diff = QueueDiff::new(parent.next_seq);
+        diff.attach_cached(&store, &parent, &child).unwrap();
+        assert_eq!(diff.spends, HashMap::from([(digest(14), false)]));
+        diff.detach(&store, &parent, &child).unwrap();
+        assert_eq!(diff.spends, HashMap::from([(digest(14), true)]));
+        assert_eq!(Queue::new(parent, &QueueView::new(&store, &diff)).apply(&events).unwrap().cursor, child);
+    }
+}
+
+#[test]
+fn missing_consumed_frame_leaves_the_candidate_unchanged() {
+    let store = MemoryQuHashStore::default();
+    let active = ActiveQueue(&store);
+    let parent = active.publish_block(1.into(), Cursor::initial(), &[Create(digest(1)), Create(digest(2))]);
+    let child = active.publish_block(2.into(), parent, &[Spend(digest(1))]);
+    let mut batch = MemoryBatch::default();
+    store.prune_below(&mut batch, 1).unwrap();
+    store.write(batch);
+
+    let mut diff = QueueDiff::new(child.next_seq);
+    assert_eq!(diff.detach(&store, &parent, &child), Err(MissingKey::ActiveFrame(0)));
+    assert!(diff.spends.is_empty());
+    assert_eq!(QueueView::new(&store, &diff).frame(1).unwrap().events(), &[Create(digest(2))]);
 }
 
 #[test]
