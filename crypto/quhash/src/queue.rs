@@ -81,18 +81,16 @@ impl<'a, R: QueueReader> Queue<'a, R> {
     /// All spends are known before rotation, so a creation spent later in
     /// this merge set is dropped as soon as it reaches the head.
     /// A failed read discards the whole update.
-    pub fn apply(mut self, events: impl IntoIterator<Item = Event>) -> Result<QueueUpdate, R::Error> {
-        let events: Vec<_> = events.into_iter().collect();
-
+    pub fn apply(mut self, events: &[Event]) -> Result<QueueUpdate, R::Error> {
         // Mark all spends up front so processing -a does not rotate an inherited +b
         // when -b appears later in the merge set.
-        for &event in &events {
+        for &event in events {
             if let Event::Spend(digest) = event {
                 self.spends.mark(digest);
             }
         }
 
-        for event in events {
+        for &event in events {
             self.push(event)?;
         }
 

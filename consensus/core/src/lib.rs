@@ -50,6 +50,7 @@ pub mod mining_rules;
 pub mod muhash;
 pub mod network;
 pub mod pruning;
+pub mod quhash;
 #[cfg(feature = "sign")]
 pub mod sign;
 pub mod subnets;

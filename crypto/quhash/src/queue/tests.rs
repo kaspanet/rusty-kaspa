@@ -91,7 +91,7 @@ fn queue_matches_fifo_model_across_batches() {
             tail.retain(|event| matches!(event, Event::Create(_)));
         }
         expected.extend(tail);
-        let update = Queue::new(cursor, &reader).apply(batch.iter().copied()).unwrap();
+        let update = Queue::new(cursor, &reader).apply(batch).unwrap();
         cursor = reader.commit(update);
         assert_eq!(reader.events(cursor).as_slice(), expected.make_contiguous());
         let spent = expected.iter().filter_map(|event| match event {
@@ -110,11 +110,11 @@ fn earlier_inspection_consumes_a_later_spend_marker() {
     use Event::{Create, Spend};
     let mut reader = TestReader::default();
     let [a, b, c, d, e, f, g, h] = [0, 1, 2, 3, 4, 5, 6, 7].map(digest);
-    let seed = Queue::new(Cursor::initial(), &reader).apply([a, b, c, d, e, f, g, h].map(Create)).unwrap();
+    let seed = Queue::new(Cursor::initial(), &reader).apply(&[a, b, c, d, e, f, g, h].map(Create)).unwrap();
     let parent = reader.commit(seed);
 
     // Spending a drops both +a and +b. Spending b finishes the parent at +h.
-    let update = Queue::new(parent, &reader).apply([Spend(a), Spend(b)]).unwrap();
+    let update = Queue::new(parent, &reader).apply(&[Spend(a), Spend(b)]).unwrap();
     assert_eq!(update.frame.unwrap().events(), [c, d, e, f, g, h].map(Create));
     assert!(update.spends.added.is_empty() && update.spends.removed.is_empty());
     assert_eq!(reader.frame_reads.get(), 1);
@@ -126,15 +126,15 @@ fn exhausted_parent_drops_spends_and_preserves_creation_order() {
     use Event::{Create, Spend};
     let mut reader = TestReader::default();
     let [a, b, c, d, e, f] = [0, 1, 2, 3, 4, 5].map(digest);
-    let seed = Queue::new(Cursor::initial(), &reader).apply([a, b, c].map(Create)).unwrap();
+    let seed = Queue::new(Cursor::initial(), &reader).apply(&[a, b, c].map(Create)).unwrap();
     let parent = reader.commit(seed);
 
     // The first spend exhausts the parent and rotates +b between +d and +e.
-    let update = Queue::new(parent, &reader).apply([Create(d), Spend(a), Create(e), Spend(c), Create(f)]).unwrap();
+    let update = Queue::new(parent, &reader).apply(&[Create(d), Spend(a), Create(e), Spend(c), Create(f)]).unwrap();
     assert_eq!(update.frame.unwrap().events(), [d, b, e, f].map(Create));
     assert_eq!((reader.frame_reads.get(), reader.marker_reads.get()), (1, 1));
 
-    let empty = Queue::new(parent, &reader).apply([a, b, c].map(Spend)).unwrap();
+    let empty = Queue::new(parent, &reader).apply(&[a, b, c].map(Spend)).unwrap();
     assert!(empty.frame.is_none());
     assert!(empty.spends.added.is_empty() && empty.spends.removed.is_empty());
     assert_eq!(empty.cursor, Cursor { head_hash: parent.tail_hash, length: 0, frame_count: 0, ..parent });
@@ -143,9 +143,9 @@ fn exhausted_parent_drops_spends_and_preserves_creation_order() {
 #[test]
 fn empty_net_diff_preserves_the_parent_without_reads() {
     let mut reader = TestReader::default();
-    let seed = Queue::new(Cursor::initial(), &reader).apply([Event::Create(digest(0))]).unwrap();
+    let seed = Queue::new(Cursor::initial(), &reader).apply(&[Event::Create(digest(0))]).unwrap();
     let parent = reader.commit(seed);
-    let update = Queue::new(parent, &reader).apply([]).unwrap();
+    let update = Queue::new(parent, &reader).apply(&[]).unwrap();
     assert_eq!(update.cursor, parent);
     assert!(update.frame.is_none());
     assert!(update.spends.added.is_empty() && update.spends.removed.is_empty());
@@ -157,9 +157,9 @@ fn missing_second_frame_aborts_the_update() {
     let mut reader = TestReader::default();
     let mut cursor = Cursor::initial();
     for i in 0..2 {
-        let update = Queue::new(cursor, &reader).apply([Event::Create(digest(i))]).unwrap();
+        let update = Queue::new(cursor, &reader).apply(&[Event::Create(digest(i))]).unwrap();
         cursor = reader.commit(update);
     }
     reader.frames.pop();
-    assert!(matches!(Queue::new(cursor, &reader).apply([Event::Spend(digest(0))]), Err(1)));
+    assert!(matches!(Queue::new(cursor, &reader).apply(&[Event::Spend(digest(0))]), Err(1)));
 }
