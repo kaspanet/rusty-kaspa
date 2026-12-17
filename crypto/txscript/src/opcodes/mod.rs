@@ -1,5 +1,9 @@
 #[macro_use]
 mod macros;
+mod sphincs_plus;
+
+pub use sphincs_plus::SphincsPlusParameterSet;
+
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
 use crate::zk_precompiles::{parse_tag, verify_zk};
 use crate::{
@@ -8,7 +12,7 @@ use crate::{
     data_stack::{OpcodeData, StackEntry, serialize_i64},
 };
 use blake2b_simd::Params;
-use kaspa_consensus_core::hashing::sighash::SigHashReusedValues;
+use kaspa_consensus_core::hashing::sighash::{SigHashReusedValues, calc_schnorr_signature_hash};
 use kaspa_consensus_core::hashing::sighash_type::SigHashType;
 use kaspa_consensus_core::mass::ScriptUnits;
 use kaspa_consensus_core::tx::{ScriptPublicKey, VerifiableTransaction};
@@ -31,6 +35,8 @@ pub const OP_DATA_MIN_VAL: u8 = self::codes::OpData1;
 pub const OP_DATA_MAX_VAL: u8 = self::codes::OpData75;
 /// Minus 1 value
 pub const OP_1_NEGATE_VAL: u8 = 0x81;
+
+const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {
@@ -1505,8 +1511,39 @@ opcode_list! {
 
     }
 
-    opcode OpUnknown219<0xdb, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown220<0xdc, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    // Pop order is tag, public key, 32-byte message hash, signature.
+    // Verify using pure SLH-DSA with an empty context.
+    opcode OpSphincs<0xdb, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [tag]: [i64; 1] = vm.dstack.pop_items()?;
+        let parameter_set = SphincsPlusParameterSet::try_from(tag)?;
+        let [signature, msg_hash, pubkey] = vm.dstack.pop_raw()?;
+        let msg_hash: &[u8; 32] = msg_hash.as_slice().try_into()
+            .map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
+        vm.consume_script_units(SPHINCS_PLUS_SCRIPT_UNITS)?;
+        let is_valid = parameter_set.verify(&pubkey, msg_hash, &signature)?;
+        vm.dstack.push_item(is_valid)
+    }
+
+    // Consume the raw one-byte flag and push the current input's OpCheckSig digest.
+    opcode OpSigHash<0xdc, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let ScriptSource::TxInput { tx, idx, .. } = vm.script_source else {
+            return Err(TxScriptError::NotATransactionInput);
+        };
+        let [flag] = vm.dstack.pop_raw()?;
+        let &[flag_byte] = flag.as_slice() else {
+            return Err(TxScriptError::InvalidSigHashTypeLength(flag.len()));
+        };
+        let hash_type = SigHashType::from_u8(flag_byte).map_err(|_| TxScriptError::InvalidSigHashType(flag_byte))?;
+        let hash = calc_schnorr_signature_hash(tx, idx, hash_type, vm.reused_values);
+        vm.dstack.push_item(hash)
+    }
+
     opcode OpUnknown221<0xdd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown222<0xde, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown223<0xdf, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1695,8 +1732,8 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown219::empty().expect("Should accept empty"),
-            opcodes::OpUnknown220::empty().expect("Should accept empty"),
+            opcodes::OpSphincs::empty().expect("Should accept empty"),
+            opcodes::OpSigHash::empty().expect("Should accept empty"),
             opcodes::OpUnknown221::empty().expect("Should accept empty"),
             opcodes::OpUnknown222::empty().expect("Should accept empty"),
             opcodes::OpUnknown223::empty().expect("Should accept empty"),

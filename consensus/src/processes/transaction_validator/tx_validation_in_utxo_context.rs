@@ -164,10 +164,13 @@ impl TransactionValidator {
         &self,
         tx: &(impl VerifiableTransaction + Sync),
         covenants_ctx: CovenantsContext,
-        _block_daa_score: u64,
+        block_daa_score: u64,
         seq_commit_accessor: Option<&dyn SeqCommitAccessor>,
     ) -> TxResult<()> {
-        let ctx = EngineCtx::new(&self.sig_cache).with_covenants_ctx(&covenants_ctx).with_seq_commit_accessor_opt(seq_commit_accessor);
+        let ctx = EngineCtx::new(&self.sig_cache)
+            .with_covenants_ctx(&covenants_ctx)
+            .with_seq_commit_accessor_opt(seq_commit_accessor)
+            .with_pq_opcodes(self.pq_activation.is_active(block_daa_score));
         let flags: EngineFlags = EngineFlags { sigop_script_units: Gram(self.mass_per_sig_op).into() };
 
         check_scripts(tx, ctx, flags)
@@ -225,7 +228,10 @@ fn map_script_err(script_err: TxScriptError, input: &TransactionInput) -> TxRule
 mod tests {
     use super::super::errors::TxRuleError;
     use super::{CHECK_SCRIPTS_PARALLELISM_THRESHOLD, TxValidationFlags, check_scripts};
-    use crate::{params::MAINNET_PARAMS, processes::transaction_validator::TransactionValidator};
+    use crate::{
+        params::{ForkActivation, MAINNET_PARAMS, TESTNET14_PARAMS},
+        processes::transaction_validator::TransactionValidator,
+    };
     use core::str::FromStr;
     use itertools::Itertools;
     use kaspa_consensus_core::mass::{ComputeBudget, free_script_units_per_input};
@@ -240,7 +246,7 @@ mod tests {
     use kaspa_txscript::opcodes::codes::{OpCheckSigVerify, OpDup};
     use kaspa_txscript::{
         EngineCtx, EngineFlags,
-        opcodes::codes::{OpCheckSig, OpDrop},
+        opcodes::codes::{OpCheckSig, OpDrop, OpSigHash, OpTrue},
         script_builder::ScriptBuilder,
         standard::{pay_to_script_hash_script, pay_to_script_hash_signature_script},
     };
@@ -330,6 +336,41 @@ mod tests {
         tx.inputs.iter_mut().for_each(|input| input.compute_commit = ComputeBudget(10).into());
         let populated_tx = PopulatedTransaction::new(&tx, entries);
         check_scripts(&populated_tx, EngineCtx::new(&sig_cache), flags).expect("should succeed");
+    }
+
+    #[test]
+    fn check_scripts_respects_pq_activation_at_the_block_daa_score() {
+        let spk = ScriptPublicKey::new(0, SmallVec::from_slice(&[OpTrue, OpSigHash, OpDrop, OpTrue]));
+        let tx = Transaction::new(
+            1,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint::new(TransactionId::default(), 0),
+                signature_script: vec![],
+                sequence: 0,
+                compute_commit: ComputeBudget(0).into(),
+            }],
+            vec![TransactionOutput::new(1, spk.clone())],
+            0,
+            SubnetworkId::default(),
+            0,
+            vec![],
+        );
+        let tx = PopulatedTransaction::new(&tx, vec![UtxoEntry::new(2, spk, 0, false, None)]);
+        let validator = TransactionValidator::new_for_tests(1, 1, 100, 100, 100, 0, 0, Default::default());
+
+        for (activation, score, expected) in [
+            (MAINNET_PARAMS.pq_activation, 42, false),
+            (TESTNET14_PARAMS.pq_activation, 0, true),
+            (ForkActivation::new(42), 41, false),
+            (ForkActivation::new(42), 42, true),
+        ] {
+            let result = validator.clone().with_pq_activation(activation).check_scripts(&tx, Default::default(), score, None);
+            if expected {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_match!(result, Err(TxRuleError::SignatureEmpty(TxScriptError::InvalidOpcode(_))));
+            }
+        }
     }
 
     #[test]
