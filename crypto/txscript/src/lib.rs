@@ -930,10 +930,11 @@ mod tests {
     use crate::opcodes::codes::{
         OpBlake2b, OpBlake2bWithKey, OpBlake3, OpBlake3WithKey, OpCheckMultiSig, OpCheckSig, OpCheckSigECDSA, OpCheckSigFromStack,
         OpCheckSigFromStackECDSA, OpCheckSigVerify, OpData1, OpData2, OpData32, OpDrop, OpDup, OpEndIf, OpEqual, OpFalse, OpIf, OpNop,
-        OpPushData1, OpSHA256, OpSigHash, OpSphincsPlus, OpTrue, OpVerify,
+        OpPushData1, OpSHA256, OpSigHash, OpSphincs, OpTrue, OpVerify,
     };
 
     use super::*;
+    use crate::opcodes::SphincsPlusParameterSet;
     use crate::script_builder::{ScriptBuilder, ScriptBuilderResult};
     use kaspa_addresses::{Address, Prefix, Version};
     use kaspa_consensus_core::config::params::MAINNET_PARAMS;
@@ -2231,8 +2232,13 @@ mod tests {
     fn test_sphincs_plus_spends_p2sh_using_sighash_opcode() -> ScriptBuilderResult<()> {
         let signing_key = SigningKey::<Sha2_128s>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
         let public_key = signing_key.as_ref().to_bytes();
-        let redeem_script =
-            ScriptBuilder::new().add_op(OpTrue)?.add_op(OpSigHash)?.add_data(&public_key)?.add_op(OpSphincsPlus)?.drain();
+        let redeem_script = ScriptBuilder::new()
+            .add_op(OpTrue)?
+            .add_op(OpSigHash)?
+            .add_data(&public_key)?
+            .add_i64(SphincsPlusParameterSet::Sha2_128s as i64)?
+            .add_op(OpSphincs)?
+            .drain();
         let spk = pay_to_script_hash_script(&redeem_script);
         let entry = UtxoEntry::new(100, spk.clone(), 0, false, None);
         let mut tx = Transaction::new(
@@ -2276,6 +2282,48 @@ mod tests {
         signature[0] ^= 1;
         assert_eq!(verify(&mut tx, &signature, budget)?, Err(TxScriptError::EvalFalse));
         assert_eq!(verify(&mut tx, &signature[..signature.len() - 1], budget)?, Err(TxScriptError::InvalidSphincsPlusSignature));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sphincs_plus_requires_parameter_set_on_top_of_stack() -> ScriptBuilderResult<()> {
+        use slh_dsa::Shake128f;
+
+        let signing_key = SigningKey::<Shake128f>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
+        let msg_hash = [42; 32];
+        let signature = signing_key.sign(&msg_hash).to_bytes();
+        let pubkey = signing_key.as_ref().to_bytes();
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let verify = |tag: Option<i64>, msg_hash: &[u8], signature: &[u8]| -> ScriptBuilderResult<_> {
+            let mut builder = ScriptBuilder::new();
+            builder.add_data(signature)?.add_data(msg_hash)?.add_data(&pubkey)?;
+            if let Some(tag) = tag {
+                builder.add_i64(tag)?;
+            }
+            let script = builder.add_op(OpSphincs)?.drain();
+            let mut vm =
+                TxScriptEngine::<VerifiableTransactionMock, _>::from_script(&script, &reused_values, &cache, Default::default())
+                    .with_pq_opcodes(true);
+            Ok(vm.execute())
+        };
+
+        let shake128f = Some(0x03);
+        assert_eq!(verify(shake128f, &msg_hash, &signature)?, Ok(()));
+        assert_eq!(verify(shake128f, &msg_hash, &signature[1..])?, Err(TxScriptError::InvalidSphincsPlusSignature));
+        assert_eq!(
+            verify(shake128f, &msg_hash[1..], &signature)?,
+            Err(TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))
+        );
+        assert_eq!(verify(Some(SphincsPlusParameterSet::Sha2_128f as i64), &msg_hash, &signature)?, Err(TxScriptError::EvalFalse));
+        assert_eq!(
+            verify(Some(SphincsPlusParameterSet::Shake192f as i64), &msg_hash, &signature)?,
+            Err(TxScriptError::InvalidSphincsPlusPublicKey)
+        );
+        for tag in [-1, 0x0c, 0x103] {
+            assert_eq!(verify(Some(tag), &msg_hash, &signature)?, Err(TxScriptError::InvalidSphincsPlusParameterSet(tag)));
+        }
+        assert_match!(verify(None, &msg_hash, &signature)?, Err(TxScriptError::NumberTooBig(_)));
         Ok(())
     }
 

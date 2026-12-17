@@ -42,10 +42,12 @@ pub enum TxScriptError {
     InvalidPubkey(Secp256k1Error),
     #[error("signature invalid: {0}")]
     InvalidSignature(Secp256k1Error),
-    #[error("invalid SLH-DSA-SHA2-128s public key")]
+    #[error("invalid SLH-DSA public key")]
     InvalidSphincsPlusPublicKey,
-    #[error("invalid SLH-DSA-SHA2-128s signature")]
+    #[error("invalid SLH-DSA signature")]
     InvalidSphincsPlusSignature,
+    #[error("unknown SLH-DSA parameter-set tag {0}")]
+    InvalidSphincsPlusParameterSet(i64),
     #[error("invalid signature in sig cache")]
     SigcacheSignatureInvalid,
     #[error("exceeded max operation limit of {0}")]

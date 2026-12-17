@@ -273,7 +273,7 @@ pub enum Opcodes {
     OpCheckSigFromStackECDSA = 0xd8,
     OpBlake3 = 0xd9,
     OpBlake3WithKey = 0xda,
-    OpSphincsPlus = 0xdb,
+    OpSphincs = 0xdb,
     OpSigHash = 0xdc,
     OpUnknown221 = 0xdd,
     OpUnknown222 = 0xde,

@@ -1,5 +1,9 @@
 #[macro_use]
 mod macros;
+mod sphincs_plus;
+
+pub use sphincs_plus::SphincsPlusParameterSet;
+
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
 use crate::zk_precompiles::{parse_tag, verify_zk};
 use crate::{
@@ -16,7 +20,6 @@ use kaspa_hashes::Hash;
 use kaspa_hashes::ZERO_HASH;
 use kaspa_utils::hex::FromHex;
 use sha2::{Digest, Sha256};
-use slh_dsa::{Sha2_128s, Signature, VerifyingKey, signature::Verifier};
 use std::{
     fmt::{Debug, Formatter},
     num::TryFromIntError,
@@ -1490,18 +1493,20 @@ opcode_list! {
 
     }
 
-    // Stack order is signature, 32-byte message hash, public key.
-    // Verify with the pure SLH-DSA-SHA2-128s variant and an empty context.
-    opcode OpSphincsPlus<0xdb, 1>(self, vm) {
+    // Pop order is tag, public key, 32-byte message hash, signature.
+    // Verify using pure SLH-DSA with an empty context.
+    opcode OpSphincs<0xdb, 1>(self, vm) {
         if !vm.pq_opcodes_enabled {
             return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
         }
+        let [tag]: [i64; 1] = vm.dstack.pop_items()?;
+        let parameter_set = SphincsPlusParameterSet::try_from(tag)?;
         let [signature, msg_hash, pubkey] = vm.dstack.pop_raw()?;
-        let msg_hash = Hash::try_from(msg_hash.as_slice()).map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
+        let msg_hash: &[u8; 32] = msg_hash.as_slice().try_into()
+            .map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
         vm.consume_script_units(SPHINCS_PLUS_SCRIPT_UNITS)?;
-        let pubkey = VerifyingKey::<Sha2_128s>::try_from(pubkey.as_slice()).map_err(|_| TxScriptError::InvalidSphincsPlusPublicKey)?;
-        let signature = Signature::<Sha2_128s>::try_from(signature.as_slice()).map_err(|_| TxScriptError::InvalidSphincsPlusSignature)?;
-        vm.dstack.push_item(pubkey.verify(msg_hash.as_bytes().as_slice(), &signature).is_ok())
+        let is_valid = parameter_set.verify(&pubkey, msg_hash, &signature)?;
+        vm.dstack.push_item(is_valid)
     }
 
     // Consume the raw one-byte flag and push the current input's OpCheckSig digest.
@@ -1692,7 +1697,7 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpSphincsPlus::empty().expect("Should accept empty"),
+            opcodes::OpSphincs::empty().expect("Should accept empty"),
             opcodes::OpSigHash::empty().expect("Should accept empty"),
             opcodes::OpUnknown221::empty().expect("Should accept empty"),
             opcodes::OpUnknown222::empty().expect("Should accept empty"),
