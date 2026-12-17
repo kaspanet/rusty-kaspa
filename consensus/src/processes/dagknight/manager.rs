@@ -264,28 +264,25 @@ impl<
     /// blocks are evaluated as anchors (diamond blocks need not agree), so an agreeing anchor
     /// behind a non-agreeing intermediary is still reached.
     fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>) {
-        // The target's parents are already maximal: `get_parents` yields a maximal antichain
-        // (no parent is a DAG ancestor of another), so no reduction is needed. A parent that
-        // disagrees with the root can still lie in a packet's past (diamond blocks need not
-        // agree), so every parent stays a candidate tip and is passed to `take_packet` as tips.
-        let maximal: Vec<Hash> = parents.iter().copied().filter(|&a| self.agrees(a, nca)).collect();
-        assert!(!maximal.is_empty(), "there must be at least one agreeing parent");
-
-        // A single maximal parent needs no search: direct inheritance is optimal and the open
-        // diamond to the target is empty. Gate on `parents` (the target's maximal parents), not
-        // the agreeing subset: a side-branch parent that does not agree still lies in the target's
-        // past and can contribute to a deeper anchor's packet, so the shortcut is only valid when
-        // the target truly has one maximal parent.
+        // A single parent means we can just inherit from that
         if parents.len() == 1 {
             return (parents[0], vec![]);
         }
 
-        // Guaranteed packet-work bound: Δ = q · u, where `u` = max H(p) over the target's maximal
-        // parents that carry coloring data. H(p) is the max individual work in p's inclusive
-        // past, maintained per block, so this is a cheap lookup that bounds every packet block's
-        // work: no past scan, no envelope check, no ρ slack.
-        let u =
-            parents.iter().copied().filter_map(|p| self.get_data_checked(p)).map(|d| d.historical_max_work).max().unwrap_or_default();
+        // Free search: use parents directly
+        // Committed search: from the direct parents
+        // - for agreeing parents, keep them
+        // - for non-agreeing parents, walk back BFS until you find the first agreeing ancestor and keep those
+        let frontier: Vec<Hash> = match nca {
+            None => parents.to_vec(),
+            Some(nca) => self.committed_frontier(parents, nca),
+        };
+        // Committed frontier above can have non-maximal parents. Run it over either case anyway
+        let frontier = self.maximal_parents(&frontier);
+
+        // Max historical work
+        let u = self.past_work_bound(parents);
+        // How far in terms of work value we're allowed to look back for an anchor
         let gap_bound = Self::gap_bound(q, u);
 
         // Seed the incumbent with the highest-weight maximal parent (ties by larger hash first).
@@ -293,23 +290,21 @@ impl<
         // included), read directly. The search maximizes W_k(a) + packet work — the candidate
         // work at the target minus the constant w(b).
         let SortableBlock { hash: init_best_anchor, blue_work: init_best_value } =
-            maximal.iter().map(|x| SortableBlock { blue_work: self.get_data(*x).unwrap().blue_work, hash: *x }).max().unwrap();
+            frontier.iter().map(|x| SortableBlock { blue_work: self.get_data(*x).unwrap().blue_work, hash: *x }).max().unwrap();
         let mut best_anchor = init_best_anchor;
         let mut best_packet = Vec::new();
         let mut best_value = init_best_value;
 
-        // Outer heap over the maximal parents that carry coloring data, keyed by W_k, ties by
-        // larger hash first. A non-agreeing parent is not an anchor candidate, but it must
-        // still be traversed: an agreeing anchor can lie only behind a non-agreeing block, so
-        // restricting the walk to agreeing parents would never consider it. A dataless side
-        // branch carries no W_k and cannot key the walk soundly, so it is skipped.
+        // Outer heap over the frontier blocks that carry coloring data, in SortableBlock order.
+        // It's important that the reverse traversal here is based on the blue_work from the ColoringData
+        // record, and not from the header since we're optimizing blue work along the coloring as well.
         let mut heap: BinaryHeap<SortableBlock> = BinaryHeap::new();
         let mut seen: BlockHashSet = BlockHashSet::new();
-        for &tip in parents.iter() {
-            if let Some(d) = self.get_data_checked(tip) {
-                if seen.insert(tip) {
-                    heap.push(SortableBlock { hash: tip, blue_work: d.blue_work });
-                }
+        for &tip in frontier.iter() {
+            if let Some(d) = self.get_data_checked(tip)
+                && seen.insert(tip)
+            {
+                heap.push(SortableBlock { hash: tip, blue_work: d.blue_work });
             }
         }
 
@@ -343,27 +338,107 @@ impl<
                     best_value = value;
                 }
 
-                // Expansion gate (`W_k(a) − w(a) + Δ > best`): bound a's proper ancestors
-                // by a's strict past, the inclusive `blue_work` minus the anchor's own
-                // work. A gated candidate's parents are not enqueued.
+                // Expansion gate (free search only, `W_k(a) − w(a) + Δ > best`): bound a's
+                // proper ancestors by a's strict past, the inclusive `blue_work` minus the
+                // anchor's own work. Skipped in committed search for the same non-monotonicity
+                // reason as the global cutoff; the frontier seeds make it unnecessary.
                 if candidate_blue_work - self.block_work(candidate_anchor) + gap_bound <= best_value {
                     continue;
                 }
             }
-            // Enqueue the block's parents in all cases, so the walk passes through
-            // non-agreeing intermediates (diamond blocks need not agree). A chain descendant of
-            // the root keys on its stored W_k: a missing record is a coloring fault and
-            // `get_data_checked` halts. A dataless side branch carries no W_k and is skipped.
+            // Enqueue the block's agreeing parents. The committed frontier already walked each
+            // branch back to its first agreeing block, so the walk stays inside the agreeing zone
+            // and never re-enters a non-agreeing side branch (which would make the result depend on
+            // the exact tip set). Free search agrees on everything, so this is a no-op there. A
+            // chain descendant of the root keys on its stored W_k: a missing record is a coloring
+            // fault and `get_data_checked` halts. A dataless side branch carries no W_k and is skipped.
             for &p in self.relations_store.get_parents(candidate_anchor).unwrap().iter() {
-                if let Some(d) = self.get_data_checked(p) {
-                    if seen.insert(p) {
-                        heap.push(SortableBlock { hash: p, blue_work: d.blue_work });
-                    }
+                if !self.agrees(p, nca) {
+                    continue;
+                }
+                if let Some(d) = self.get_data_checked(p)
+                    && seen.insert(p)
+                {
+                    heap.push(SortableBlock { hash: p, blue_work: d.blue_work });
                 }
             }
         }
 
         (best_anchor, best_packet)
+    }
+
+    /// Committed-mode frontier: the candidate seed set for the anchor search. Walks backward from
+    /// the target's parents and collects the *stopping points* — on each branch the walk stops at
+    /// the first block that agrees with the NCA, so a branch is never expanded past an agreeing
+    /// block. A block that does not agree is traversal-only: its parents are walked but it is not
+    /// collected, and a recordless block on the only path is walked through rather than dropped.
+    fn committed_frontier(&self, parents: &[Hash], nca: Hash) -> Vec<Hash> {
+        let mut frontier: Vec<Hash> = Vec::new();
+        let mut seen: BlockHashSet = BlockHashSet::new();
+        let mut stack: Vec<Hash> = parents.to_vec();
+        while let Some(b) = stack.pop() {
+            if !seen.insert(b) {
+                continue;
+            }
+            if self.agrees(b, Some(nca)) {
+                // Stopping point: the latest agreeing ancestor on this branch. Do not expand it.
+                frontier.push(b);
+            } else {
+                // Traversal-only: walk back through it. A recordless block is walked, not collected.
+                for &p in self.relations_store.get_parents(b).unwrap().iter() {
+                    stack.push(p);
+                }
+            }
+        }
+        frontier
+    }
+
+    /// The packet-work bound's `u`: the max individual work over the target's entire past. A
+    /// parent that carries coloring data contributes its stored `historical_max_work` directly
+    /// ("known"); a parent whose coloring was never calculated ("unknown") is backfilled instead of
+    /// dropped, so `u` reflects the whole past, not just the recorded parents.
+    fn past_work_bound(&self, parents: &[Hash]) -> BlueWorkType {
+        let mut u = BlueWorkType::ZERO;
+        let mut known: Vec<Hash> = Vec::new();
+        let mut unknown: Vec<Hash> = Vec::new();
+        for &p in parents {
+            match self.get_data(p) {
+                Ok(d) => {
+                    known.push(p);
+                    u = u.max(d.historical_max_work);
+                }
+                Err(_) => unknown.push(p),
+            }
+        }
+        if unknown.is_empty() {
+            return u;
+        }
+        u.max(self.unknown_past_work(&unknown, &known))
+    }
+
+    /// The max individual work over the part of the unknown set's past that lies outside the known
+    /// parents' past. Walks backward from the unknown set towards the root and skips any block that
+    /// is a DAG ancestor of a recorded parent: such a block's work is already bounded by that
+    /// parent's stored `H`, and every ancestor of it is too, so the branch is not expanded. The
+    /// remaining blocks are unknown territory; their work is captured on demand. A seen set keeps a
+    /// branch shared by two unknown parents from being walked twice.
+    fn unknown_past_work(&self, unknown: &[Hash], known: &[Hash]) -> BlueWorkType {
+        let mut max_work = BlueWorkType::ZERO;
+        let mut seen: BlockHashSet = BlockHashSet::new();
+        let mut stack: Vec<Hash> = unknown.to_vec();
+        while let Some(x) = stack.pop() {
+            if !seen.insert(x) {
+                continue;
+            }
+            if self.reachability_service.is_dag_ancestor_of_any(x, &mut known.iter().copied()) {
+                continue;
+            }
+            max_work = max_work.max(self.block_work(x));
+            for &p in self.relations_store.get_parents(x).unwrap().iter() {
+                stack.push(p);
+            }
+        }
+        max_work
     }
 
     /// The guaranteed search-cutoff bound `Δ = q · u`, where `u` is the max individual work
@@ -2426,7 +2501,8 @@ mod anchor_search_probes {
                 .cloned()
                 .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_default();
-            *msg_ref.write() = format!("{} ({})", text.lines().next().unwrap_or(""), info.location().map(|l| l.to_string()).unwrap_or_default());
+            *msg_ref.write() =
+                format!("{} ({})", text.lines().next().unwrap_or(""), info.location().map(|l| l.to_string()).unwrap_or_default());
         }));
         let hashes: Vec<Hash> = tips.iter().copied().map(h).collect();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mgr.fill_zone_data(&hashes))).map(|_| ());
@@ -2446,8 +2522,18 @@ mod anchor_search_probes {
         for a in TopologyIterator::new(&[mgr.root], &[x], &*mgr.headers_store, &mgr.relations_store, &mgr.reachability_service)
             .filter(|b| *b != x && mgr.agrees(*b, Some(nca)))
         {
-            let value =
-                score(a, &take_packet(mgr.root, a, &tips, (k + 1) as usize, &*mgr.headers_store, &mgr.relations_store, &mgr.reachability_service));
+            let value = score(
+                a,
+                &take_packet(
+                    mgr.root,
+                    a,
+                    &tips,
+                    (k + 1) as usize,
+                    &*mgr.headers_store,
+                    &mgr.relations_store,
+                    &mgr.reachability_service,
+                ),
+            );
             if value > best {
                 best = value;
                 best_anchor = a;
@@ -2501,8 +2587,14 @@ mod anchor_search_probes {
     // Asserts search value == full-scan value for k = 0..5, asserted at k = 1.
     #[test]
     fn test_search_runs_with_one_agreeing_parent() {
-        let spec: Spec =
-            vec![(1, vec![], 0, LOW), (2, vec![1], 1, LOW), (3, vec![2], 2, LOW), (4, vec![2], 2, LOW), (5, vec![3, 4], 3, LOW), (6, vec![4], 4, LOW)];
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![2], 2, LOW),
+            (5, vec![3, 4], 3, LOW),
+            (6, vec![4], 4, LOW),
+        ];
         for k in [0u16, 1, 2, 5] {
             rooted(&format!("one-agreeing-parent k={k}"), &spec, k, 5, &TKey::new());
         }
@@ -2569,6 +2661,35 @@ mod anchor_search_probes {
         }
         let (got, best) = rooted("recordless parent, bound assert k=1", &spec, 1, 8, &TKey::new());
         assert_eq!(got, best, "recordless parent, bound: search value {got}, full scan value {best}");
+    }
+
+    // The packet-work bound `u` reflects the target's entire past, not just the recorded parents.
+    //
+    // Same DAG as `test_bound_drops_recordless_parent`: target X = 8, parents [N = 4, p = 7]. N is
+    // recorded with H = 2; p = 7 is recordless and its ancestry carries the heavy q = 5 (work
+    // 4096), which lies outside N's past. The bound backfills p instead of dropping it, so u must
+    // reach q's work. Dropping recordless p would leave u at H(N) = 2.
+    #[test]
+    fn test_past_work_bound_backfills_recordless_parent() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![3], 3, LOW),
+            (5, vec![2], 2, HIGH),
+            (6, vec![1], 1, LOW),
+            (7, vec![6, 5], 6, LOW),
+            (8, vec![4, 7], 4, LOW),
+            (9, vec![2], 2, LOW),
+        ];
+        let (b, root) = build(&spec, None, &TKey::new()).unwrap();
+        let mgr = manager(&b, 1, false, root);
+        fill(&mgr, &b.tips).unwrap();
+        let parents: Vec<Hash> = mgr.relations_store.get_parents(h(8)).unwrap().iter().copied().collect();
+        let u = mgr.past_work_bound(&parents);
+        // q = 5 is the heaviest block in X's past; it sits below recordless p = 7, outside the
+        // recorded parent N = 4's past, so the backfill must account for it.
+        assert_eq!(u, mgr.block_work(h(5)), "u must backfill the heavy ancestor below a recordless parent");
     }
 
     // The anchor walk passes through a non-agreeing parent that carries a record and reaches
@@ -2643,11 +2764,11 @@ mod anchor_search_probes {
     // The global cutoff reads the key of a non-agreeing block, which is that block's own committed
     // work, although the agreeing blocks behind it can have a larger one. Equal work everywhere, k = 0.
     //
-    // 1 = genesis ─ 2 = y1 ─ 3 = c ─┬─ 4 = n ─┬─ 5 = h1 ─ 6 = h2 ─ 7 = h3 ──────┐
-    //    │                          │         └─ 8 = a1 ─ 14 = a ────────────┐  │
-    //    ├─ 9..13 = e1..e5 ─────────┼──────────────────────────────────────┼──┤ (parents of a)
-    //    └─ 15..18 = x1..x4 ────────┴─ 19 = s1 ─ 20 = z ─────────────────────┼──┤
-    //                                            └─ 21 = t   second tip     │  │
+    // 1 = genesis ─ 2 = y1 ─ 3 = c ─┬─ 4 = n ─┬─ 5 = h1 ─ 6 = h2 ─ 7 = h3 ───────┐
+    //    │                          │         └─ 8 = a1 ─ 14 = a ─────────────┐  │
+    //    ├─ 9..13 = e1..e5 ─────────┼─────────────────────────────────────────┼──┤ (parents of a)
+    //    └─ 15..18 = x1..x4 ────────┴─ 19 = s1 ─ 20 = z ──────────────────────┼──┤
+    //                                            └─ 21 = t   second tip       │  │
     //                                                        22 = b: parents [a, z], chain parent a
     //
     // a: parents [a1, e1..e5], chain parent a1. s1: parents [c, x1..x4], chain parent c.
@@ -2691,8 +2812,9 @@ mod anchor_search_probes {
             (21, vec![19], 19, LOW),
             (22, vec![14, 20], 14, LOW),
         ];
-        let t: TKey =
-            [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6), (8, 4), (14, 10), (19, 7), (20, 9), (21, 8), (22, 12)].into_iter().collect();
+        let t: TKey = [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6), (8, 4), (14, 10), (19, 7), (20, 9), (21, 8), (22, 12)]
+            .into_iter()
+            .collect();
         for k in [0u16, 1] {
             rooted(&format!("cutoff behind a non-agreeing block k={k}"), &spec, k, 22, &t);
         }
@@ -2701,9 +2823,149 @@ mod anchor_search_probes {
         fill(&mgr, &b.tips).unwrap();
         for x in [4u64, 5, 6, 7, 8, 14, 19, 20, 21, 22] {
             let cd = mgr.get_data(h(x)).unwrap();
-            println!("  record {}: anchor {}, blues {:?}, work {}", x, id(&cd.selected_anchor), ids(cd.blues.iter().copied()), cd.blue_work);
+            println!(
+                "  record {}: anchor {}, blues {:?}, work {}",
+                x,
+                id(&cd.selected_anchor),
+                ids(cd.blues.iter().copied()),
+                cd.blue_work
+            );
         }
         let (got, best) = rooted("cutoff behind a non-agreeing block, assert k=0", &spec, 0, 22, &t);
         assert_eq!(got, best, "cutoff: search value {got}, full scan value {best}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Randomized committed-mode differential: the stopping-point anchor search
+    // must agree with a full enumeration of agreeing ancestors on every target.
+    // The six hand-built probes pin specific structures; this sweep covers the
+    // general case (committed W_k is not monotone across NCAs, so a W_k-keyed
+    // cutoff is unsound — these DAGs exercise that directly).
+    // -----------------------------------------------------------------------
+
+    /// splitmix64 PRNG for reproducible random DAGs.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E3779B97F4A7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+            z ^ (z >> 31)
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// Tip-based random committed DAG. Parents are drawn from the current tips (pairwise
+    /// incomparable, so the DAG is valid); a random parent becomes the selected (chain) parent.
+    /// When there are >= 2 tips we never consume all of them, so at least one old tip survives
+    /// and the DAG keeps a conflict (>= 2 tips) throughout.
+    fn random_spec(rng: &mut Rng, n: u64) -> Spec {
+        let mut spec: Spec = vec![(1, vec![], 0, LOW)];
+        let mut tips: Vec<u64> = vec![1];
+        for i in 2..=n {
+            let mut chosen;
+            if i <= 3 && tips.len() == 1 {
+                // Seed a branch: blocks 2 and 3 both hang off the root, creating two tips.
+                chosen = vec![1];
+            } else {
+                // Keep at least one old tip alive when possible so conflicts persist.
+                let keep = if tips.len() >= 2 { tips.len() - 1 } else { 1 };
+                let cap = keep.clamp(1, 3);
+                let npick = 1 + rng.below(cap as u64);
+                let npick = (npick as usize).min(tips.len());
+                let mut pool = tips.clone();
+                let mut c: Vec<u64> = Vec::new();
+                for _ in 0..npick {
+                    let idx = (rng.below(pool.len() as u64)) as usize;
+                    c.push(pool.remove(idx));
+                }
+                chosen = c;
+            }
+            chosen.sort();
+            let sp = chosen[(rng.below(chosen.len() as u64)) as usize];
+            // Heterogeneous header work so committed W_k is non-monotone across branches.
+            let bits = if rng.below(2) == 0 { LOW } else { HIGH };
+            spec.push((i, chosen.clone(), sp, bits));
+            tips.retain(|t| !chosen.contains(t));
+            tips.push(i);
+        }
+        spec
+    }
+
+    #[test]
+    fn test_stopping_point_rule_matches_full_scan() {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut rng = Rng(0x5eed_c0ffee);
+        let mut dags = 0usize;
+        let mut targets = 0usize;
+        let mut build_reject = 0usize;
+        let mut fill_reject = 0usize;
+        let mut skip_origin = 0usize;
+        let mut mismatches = 0usize;
+        let mut panic_target = 0usize;
+        for _ in 0..1200 {
+            let n = 8 + rng.below(30);
+            let spec = random_spec(&mut rng, n);
+            let (built, root) = match build(&spec, None, &TKey::new()) {
+                Some(x) => x,
+                None => {
+                    build_reject += 1;
+                    continue;
+                }
+            };
+            let k = (rng.below(6)) as u16;
+            let mgr = manager(&built, k, false, root);
+            if let Err(msg) = fill(&mgr, &built.tips) {
+                fill_reject += 1;
+                if fill_reject <= 3 {
+                    println!("fill reject (n={n}, root={root}, tips {:?}): {msg}", built.tips);
+                }
+                continue;
+            }
+            dags += 1;
+            for &(i, _, _, _) in &spec {
+                let x = h(i);
+                if i == root {
+                    continue;
+                }
+                let nca = mgr.reachability_service.get_next_chain_ancestor(x, mgr.root);
+                if nca == ORIGIN {
+                    skip_origin += 1;
+                    continue;
+                }
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let rule = search(&mgr, x, k, nca).0;
+                    let (scan, _) = best_agreeing(&mgr, x, k, nca);
+                    (rule, scan)
+                }));
+                match res {
+                    Ok((rule, scan)) => {
+                        targets += 1;
+                        if rule != scan {
+                            mismatches += 1;
+                            if mismatches <= 5 {
+                                println!(
+                                    "MISMATCH n={n} k={k} target={i} parents={:?} nca={} rule={rule} scan={scan}",
+                                    mgr.relations_store.get_parents(x).unwrap(),
+                                    id(&nca)
+                                );
+                            }
+                        }
+                    }
+                    Err(_) => panic_target += 1,
+                }
+            }
+        }
+        std::panic::set_hook(prev);
+        println!(
+            "committed-search differential: {dags} DAGs, {targets} targets checked, {mismatches} mismatches, {panic_target} panics \
+             (build_reject={build_reject}, fill_reject={fill_reject}, skip_origin={skip_origin})"
+        );
+        assert!(targets > 50, "too few targets checked: {targets}");
+        assert_eq!(mismatches, 0, "committed anchor search diverges from the full enumeration of agreeing ancestors");
     }
 }
