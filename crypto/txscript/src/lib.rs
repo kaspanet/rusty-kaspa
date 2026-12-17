@@ -2308,7 +2308,7 @@ mod tests {
         let cache = Cache::new(0);
         let reused_values = SigHashReusedValuesUnsync::new();
         // The w = 32 verification charge plus one unit for the result.
-        let verification_units = ScriptUnits(112_346);
+        let verification_units = ScriptUnits(112_001);
 
         let verify = |signature: &[u8], msg_hash: &[u8], pubkey: &[u8], limit: ScriptUnits| -> ScriptBuilderResult<_> {
             let script = ScriptBuilder::new().add_data(signature)?.add_data(msg_hash)?.add_data(pubkey)?.add_op(OpWotsC)?.drain();
@@ -2327,8 +2327,8 @@ mod tests {
 
         assert_eq!(verify(&signature, &msg_hash, &pubkey, verification_units)?, Ok(()));
         assert_match!(
-            verify(&signature, &msg_hash, &pubkey, ScriptUnits(112_344))?,
-            Err(TxScriptError::ExceededCommittedScriptUnits { used: 112_345, limit: 112_344 })
+            verify(&signature, &msg_hash, &pubkey, ScriptUnits(111_999))?,
+            Err(TxScriptError::ExceededCommittedScriptUnits { used: 112_000, limit: 111_999 })
         );
         assert_eq!(verify(&off_sum_signature, &msg_hash, &pubkey, verification_units)?, Err(TxScriptError::EvalFalse));
         let mut changed_signature = signature.clone();

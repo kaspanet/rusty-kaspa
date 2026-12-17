@@ -1,7 +1,7 @@
 #[macro_use]
 mod macros;
-mod wots_c;
 mod sphincs_plus;
+mod wots_c;
 
 pub use sphincs_plus::SphincsPlusParameterSet;
 
@@ -39,7 +39,7 @@ pub const OP_1_NEGATE_VAL: u8 = 0x81;
 
 const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
 // This charge is based on empirical WOTS+C verification and block pricing benchmarks.
-const WOTS_C_SCRIPT_UNITS: ScriptUnits = ScriptUnits(112_345);
+const WOTS_C_SCRIPT_UNITS: ScriptUnits = ScriptUnits(112_000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {

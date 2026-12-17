@@ -59,6 +59,7 @@ pub(super) fn challenge_digits(
     digest_digits::<DIGIT_BITS>(challenge_digest(public_seed, msg_hash, counter))
 }
 
+#[allow(clippy::arithmetic_side_effects, reason = "The digest length and supported digit widths bound the offsets and shifts")]
 pub(super) fn digest_digits<const BITS: usize>(digest: [u8; WORD_SIZE]) -> impl Iterator<Item = usize> + Clone {
     (0..DigitWidth::<BITS>::CHAINS).map(move |index| {
         let bit_offset = index * BITS;

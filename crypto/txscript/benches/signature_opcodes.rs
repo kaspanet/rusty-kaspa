@@ -25,7 +25,7 @@ fn wots_c_width_fixture<const DIGIT_BITS: usize>(
     chain_hashers: &[Vec<wots_c::TweakHasher>],
 ) -> ([u8; wots_c::PUBLIC_KEY_SIZE], Vec<u8>) {
     let chains = wots_c::DigitWidth::<DIGIT_BITS>::CHAINS;
-    let target_sum = chains * wots_c::DigitWidth::<DIGIT_BITS>::MAX_DIGIT / 2;
+    let target_sum = const { wots_c::DigitWidth::<DIGIT_BITS>::CHAINS * wots_c::DigitWidth::<DIGIT_BITS>::MAX_DIGIT / 2 };
     let seed_label = format!("WOTS+C w={} benchmark public seed", 1usize << DIGIT_BITS);
     let public_seed = *blake3::hash(seed_label.as_bytes()).as_bytes();
     let (counter, digits) = (0u64..)
@@ -38,7 +38,8 @@ fn wots_c_width_fixture<const DIGIT_BITS: usize>(
         .unwrap();
 
     let mut endpoints = vec![[0; 32]; chains];
-    let mut signature = Vec::with_capacity(32 * (1 + chains) + wots_c::COUNTER_SIZE);
+    let signature_size = const { wots_c::WORD_SIZE * (1 + wots_c::DigitWidth::<DIGIT_BITS>::CHAINS) + wots_c::COUNTER_SIZE };
+    let mut signature = Vec::with_capacity(signature_size);
     signature.extend_from_slice(&public_seed);
     for (index, (endpoint, digit)) in endpoints.iter_mut().zip(digits).enumerate() {
         let chain_index = index as u8;
@@ -58,7 +59,7 @@ fn verify_wots_c_width<const DIGIT_BITS: usize>(
     chain_hashers: &[Vec<wots_c::TweakHasher>],
 ) -> bool {
     let chains = wots_c::DigitWidth::<DIGIT_BITS>::CHAINS;
-    let target_sum = chains * wots_c::DigitWidth::<DIGIT_BITS>::MAX_DIGIT / 2;
+    let target_sum = const { wots_c::DigitWidth::<DIGIT_BITS>::CHAINS * wots_c::DigitWidth::<DIGIT_BITS>::MAX_DIGIT / 2 };
     let (public_seed, signature) = signature.split_first_chunk::<32>().unwrap();
     let (chain_values, counter) = signature.split_last_chunk::<{ wots_c::COUNTER_SIZE }>().unwrap();
     let digits = wots_c::digest_digits::<DIGIT_BITS>(wots_c::challenge_digest(public_seed, msg_hash, counter));
@@ -106,7 +107,7 @@ fn signature_script(opcode: u8, signature: &[u8], msg_hash: &[u8; 32], pubkey: &
 }
 
 fn benchmark_signature_opcodes(c: &mut Criterion) {
-    let msg_hash = std::array::from_fn(|i| 0x20 + i as u8);
+    let msg_hash = std::array::from_fn(|i| 0x20 | i as u8);
     let decode = |hex: &str| Vec::from_hex(&hex.lines().collect::<String>()).unwrap();
     let wots_c_signature: [u8; wots_c::SIGNATURE_SIZE] =
         decode(include_str!("../src/opcodes/test-data/wots-c-valid.hex")).try_into().unwrap();
