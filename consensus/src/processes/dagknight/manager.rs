@@ -2286,3 +2286,424 @@ mod tests {
         assert_eq!(packet, vec![m], "H's open diamond to X yields m as its top-1 packet");
     }
 }
+
+/// Committed anchor search checked against the written recurrence: a full scan over the
+/// agreeing ancestors with a strict first maximum, packets taken with the search's own
+/// packet rule. Every manager is wired as production wires it: its relations store is a
+/// `FutureIntersectRelations` rooted at the conflict genesis.
+///
+/// Three of these tests fail on purpose at the head this module was added on. Each pins the
+/// recurrence for one known gap of the search and passes once the gap is closed:
+/// - the walk is keyed by a bound on the blocks behind a traversed block, not by the
+///   traversed block's own record (`test_cutoff_before_hidden_anchor`);
+/// - a zone parent without a record still counts toward the cut bound `u`/`H`
+///   (`test_bound_drops_recordless_parent`);
+/// - the walk opens a block without a record instead of stopping at it
+///   (`test_walk_stops_at_recordless_parent`).
+#[cfg(test)]
+#[allow(clippy::arc_with_non_send_sync)]
+mod anchor_search_probes {
+    use super::*;
+    use crate::model::stores::{
+        conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
+        relations::MemoryRelationsStore,
+    };
+    use crate::processes::reachability::tests::{DagBlock, DagBuilder};
+    use kaspa_consensus_core::blockhash::ORIGIN;
+    use kaspa_consensus_core::header::Header;
+    use parking_lot::RwLock;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// (id, parent ids, selected parent id (0 = ORIGIN), bits). Ids are numbered in topological order.
+    type Spec = Vec<(u64, Vec<u64>, u64, u32)>;
+    /// Header blue work overrides. The default key of a block is its id.
+    type TKey = HashMap<u64, u64>;
+    const LOW: u32 = 0x207fffff; // work 2
+    const HIGH: u32 = 0x1f0fffff; // work 4096
+
+    type Manager =
+        ConflictZoneManager<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>;
+
+    fn h(x: u64) -> Hash {
+        Hash::from_u64_word(x)
+    }
+
+    fn id(x: &Hash) -> u64 {
+        x.to_le_u64()[3]
+    }
+
+    fn ids(xs: impl IntoIterator<Item = Hash>) -> Vec<u64> {
+        xs.into_iter().map(|x| id(&x)).collect()
+    }
+
+    fn tkey(t: &TKey, x: u64) -> u64 {
+        t.get(&x).copied().unwrap_or(x)
+    }
+
+    struct Built {
+        headers: Arc<MemoryHeaderStore>,
+        relations: MemoryRelationsStore,
+        reach: MTReachabilityService<MemoryReachabilityStore>,
+        tips: Vec<u64>,
+    }
+
+    /// The latest common chain ancestor of `tips`, as `DagknightExecutor::common_chain_ancestor`.
+    fn lcca(spec: &Spec, tips: &[u64]) -> u64 {
+        let sp = |x: u64| spec[x as usize - 1].2;
+        let on_chain = |x: u64, a: u64| {
+            let mut cur = a;
+            while cur != 0 {
+                if cur == x {
+                    return true;
+                }
+                cur = sp(cur);
+            }
+            false
+        };
+        let mut cur = sp(tips[0]);
+        while cur != 0 {
+            if tips[1..].iter().all(|&t| on_chain(cur, t)) {
+                return cur;
+            }
+            cur = sp(cur);
+        }
+        unreachable!("the genesis is a chain ancestor of every block")
+    }
+
+    /// Stores for `spec`. Returns `None` when the DAG has one tip (no conflict) or is not a DAG of
+    /// valid blocks (a parent that is an ancestor of another parent; `check_parents_incest` rejects it).
+    fn build(spec: &Spec, fixed_root: Option<u64>, t: &TKey) -> Option<(Built, u64)> {
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let tips: Vec<u64> = (2..=spec.len() as u64).filter(|i| !spec.iter().any(|(_, ps, _, _)| ps.contains(i))).collect();
+        let root = match fixed_root {
+            Some(r) => r,
+            None if tips.len() >= 2 => lcca(spec, &tips),
+            None => return None,
+        };
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut b = DagBuilder::new(&mut reachability, &mut relations);
+            b.init();
+            for &(i, ref ps, sp, bits) in spec {
+                let parents: Vec<Hash> = ps.iter().copied().map(h).collect();
+                let mut header = Header::from_precomputed_hash(h(i), parents.clone());
+                header.bits = bits;
+                header.blue_work = BlueWorkType::from_u64(tkey(t, i));
+                headers.insert(Arc::new(header));
+                b.add_block_with_selected_parent(DagBlock::new(h(i), parents), if sp == 0 { ORIGIN } else { h(sp) });
+            }
+        }));
+        std::panic::set_hook(prev);
+        ok.ok()?;
+        Some((Built { headers, relations, reach: MTReachabilityService::new(Arc::new(RwLock::new(reachability))), tips }, root))
+    }
+
+    fn manager(b: &Built, k: u16, free: bool, root: u64) -> Manager {
+        ConflictZoneManager::with_free_search(
+            k,
+            h(root),
+            Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
+            b.headers.clone(),
+            FutureIntersectRelations::new(b.relations.clone(), b.reach.clone(), h(root)),
+            b.reach.clone(),
+            free,
+        )
+    }
+
+    /// Fills the zone; on panic returns the message with its location.
+    fn fill(mgr: &Manager, tips: &[u64]) -> Result<(), String> {
+        let prev = std::panic::take_hook();
+        let msg = Arc::new(RwLock::new(String::new()));
+        let msg_ref = msg.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info.payload();
+            let text = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            *msg_ref.write() = format!("{} ({})", text.lines().next().unwrap_or(""), info.location().map(|l| l.to_string()).unwrap_or_default());
+        }));
+        let hashes: Vec<Hash> = tips.iter().copied().map(h).collect();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mgr.fill_zone_data(&hashes))).map(|_| ());
+        std::panic::set_hook(prev);
+        res.map_err(|_| msg.read().clone())
+    }
+
+    /// Full scan over agreeing ancestors, with the search's own `take_packet` and a strict first maximum.
+    fn best_agreeing(mgr: &Manager, x: Hash, k: u16, nca: Hash) -> (BlueWorkType, Hash) {
+        let parents: Vec<Hash> = mgr.relations_store.get_parents(x).unwrap().iter().copied().collect();
+        let tips = mgr.maximal_parents(&parents);
+        let score = |a: Hash, packet: &[Hash]| -> BlueWorkType {
+            mgr.get_data(a).unwrap().blue_work + packet.iter().copied().map(|b| mgr.block_work(b)).sum::<BlueWorkType>()
+        };
+        let mut best = BlueWorkType::default();
+        let mut best_anchor = ORIGIN;
+        for a in TopologyIterator::new(&[mgr.root], &[x], &*mgr.headers_store, &mgr.relations_store, &mgr.reachability_service)
+            .filter(|b| *b != x && mgr.agrees(*b, Some(nca)))
+        {
+            let value =
+                score(a, &take_packet(mgr.root, a, &tips, (k + 1) as usize, &*mgr.headers_store, &mgr.relations_store, &mgr.reachability_service));
+            if value > best {
+                best = value;
+                best_anchor = a;
+            }
+        }
+        (best, best_anchor)
+    }
+
+    fn search(mgr: &Manager, x: Hash, k: u16, nca: Hash) -> (BlueWorkType, Hash, Vec<u64>) {
+        let parents: Vec<Hash> = mgr.relations_store.get_parents(x).unwrap().iter().copied().collect();
+        let (anchor, packet) = mgr.find_selected_anchor(&parents, k, Some(nca));
+        let value = mgr.get_data(anchor).unwrap().blue_work + packet.iter().copied().map(|y| mgr.block_work(y)).sum::<BlueWorkType>();
+        (value, anchor, ids(packet.iter().copied()))
+    }
+
+    /// One committed comparison of `target` in a DAG whose conflict genesis is the latest common chain
+    /// ancestor of its tips, as `dagknight()` computes it. Prints the search, the stored record and
+    /// the full scan, and returns both values.
+    fn rooted(name: &str, spec: &Spec, k: u16, target: u64, t: &TKey) -> (BlueWorkType, BlueWorkType) {
+        let (b, root) = build(spec, None, t).unwrap();
+        let mgr = manager(&b, k, false, root);
+        if let Err(msg) = fill(&mgr, &b.tips) {
+            println!("{name}: conflict genesis {root}, tips {:?}, k={k}: FILL PANIC {msg}", b.tips);
+            return (BlueWorkType::default(), BlueWorkType::from_u64(u64::MAX));
+        }
+        let x = h(target);
+        let nca = mgr.reachability_service.get_next_chain_ancestor(x, mgr.root);
+        let (got, anchor, packet) = search(&mgr, x, k, nca);
+        let (best, best_anchor) = best_agreeing(&mgr, x, k, nca);
+        let cd = mgr.get_data(x).unwrap();
+        println!(
+            "{name}: conflict genesis {root}, tips {:?}, k={k}, nca {} | search anchor {} packet {:?} value {got} | stored blues {:?} H {} | full scan anchor {} value {best}",
+            b.tips,
+            id(&nca),
+            id(&anchor),
+            packet,
+            cd.blues.iter().map(id).collect::<Vec<_>>(),
+            cd.historical_max_work,
+            id(&best_anchor)
+        );
+        (got, best)
+    }
+
+    // A single agreeing parent among the zone parents is enough for the search to run, and it
+    // matches the full scan at every width.
+    //
+    // 1 ─ 2 = c (conflict genesis) ─┬─ 3 = N   agreeing side
+    //                                └─ 4 = y   other side
+    // 5 = X: parents [N, y], chain parent N. 6 = child of y: second tip.
+    //
+    // Asserts search value == full-scan value for k = 0..5, asserted at k = 1.
+    #[test]
+    fn test_search_runs_with_one_agreeing_parent() {
+        let spec: Spec =
+            vec![(1, vec![], 0, LOW), (2, vec![1], 1, LOW), (3, vec![2], 2, LOW), (4, vec![2], 2, LOW), (5, vec![3, 4], 3, LOW), (6, vec![4], 4, LOW)];
+        for k in [0u16, 1, 2, 5] {
+            rooted(&format!("one-agreeing-parent k={k}"), &spec, k, 5, &TKey::new());
+        }
+        let (got, best) = rooted("one-agreeing-parent assert k=1", &spec, 1, 5, &TKey::new());
+        assert_eq!(got, best, "one-agreeing-parent: search value {got}, full scan value {best}");
+    }
+
+    // A non-agreeing maximal parent that carries a record contributes its work to the bound:
+    // the gate stays open and the heavy other-side block stays reachable.
+    //
+    // 1  genesis
+    // └─ 2 = A  conflict genesis
+    //    ├─ 3 = N ──┬─ 5 = Y1 ──┐
+    //    │          └─ 6 = Y2 ──┼─ 8 = X   chain parent Y1
+    //    └─ 4 = B ──── 7 = C ───┘         work: C 4096, every other block 2
+    // 9 = D, child of C: second tip
+    //
+    // Asserts search value == full-scan value at k = 0.
+    #[test]
+    fn test_bound_covers_recorded_other_side_parent() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![2], 2, LOW),
+            (5, vec![3], 3, LOW),
+            (6, vec![3], 3, LOW),
+            (7, vec![4, 3], 4, HIGH),
+            (8, vec![5, 6, 7], 5, LOW),
+            (9, vec![7], 7, LOW),
+        ];
+        let (got, best) = rooted("recorded heavy other-side parent, k=0", &spec, 0, 8, &TKey::new());
+        assert_eq!(got, best, "recorded heavy other-side parent: search value {got}, full scan value {best}");
+    }
+
+    // The committed fill colors only chain descendants of the conflict genesis, so a zone
+    // parent without a record contributes nothing to the bound `u`/`H` and the gate can close
+    // far above the conflict genesis.
+    //
+    // 1 ─ c (2) ─┬─ a1 (3) ── N (4) ────────────────────┐
+    //            ├─ q (5, work 4096) ──┐                 │
+    //            └─ t (9)  second tip  p (7) ────────────┴─ X (8)   parents [N, p], chain parent N
+    // 1 ─ r (6) ──────────────────────┘   p: parents [r, q], chain parent r: in the zone, no committed record
+    //
+    // Asserts search value == full-scan value. FAILS at this head: at k = 1 the gate closes the
+    // parents of a1 one step above c (`4 - 2 + 4 <= 6`) and X scores 6 where the full scan gives
+    // 4100 (anchor c, packet [p, q]). Passes when a zone parent without a record still counts
+    // toward `u` and `H`.
+    #[test]
+    fn test_bound_drops_recordless_parent() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![3], 3, LOW),
+            (5, vec![2], 2, HIGH),
+            (6, vec![1], 1, LOW),
+            (7, vec![6, 5], 6, LOW),
+            (8, vec![4, 7], 4, LOW),
+            (9, vec![2], 2, LOW),
+        ];
+        for k in [1u16, 0, 2] {
+            rooted(&format!("recordless parent, bound k={k}"), &spec, k, 8, &TKey::new());
+        }
+        let (got, best) = rooted("recordless parent, bound assert k=1", &spec, 1, 8, &TKey::new());
+        assert_eq!(got, best, "recordless parent, bound: search value {got}, full scan value {best}");
+    }
+
+    // The anchor walk passes through a non-agreeing parent that carries a record and reaches
+    // the agreeing anchor behind it.
+    //
+    // 1 = c ─┬─ 2 = n ─┬─ 3 = Y                    X's chain parent
+    //         │         └─ 4 = H ──┐              agrees with X, lies only below m
+    //         └─ 5 = z ──────────── 6 = m         m's chain parent is z: it has a record
+    // 7 = X: parents [Y, m], chain parent Y
+    // 8 = w, child of z: second tip
+    //
+    // Asserts search value == full-scan value at k = 0.
+    #[test]
+    fn test_walk_finds_anchor_behind_recorded_parent() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![2], 2, LOW),
+            (5, vec![1], 1, LOW),
+            (6, vec![4, 5], 5, LOW),
+            (7, vec![3, 6], 3, LOW),
+            (8, vec![5], 5, LOW),
+        ];
+        for k in [0u16, 1] {
+            rooted(&format!("recorded-parent walk k={k}"), &spec, k, 7, &TKey::new());
+        }
+        let (got, best) = rooted("recorded-parent walk assert k=0", &spec, 0, 7, &TKey::new());
+        assert_eq!(got, best, "recorded-parent walk: search value {got}, full scan value {best}");
+    }
+
+    // Same shape, but the only path from X to H passes through blocks without a record: the
+    // committed fill skips them, the walk stops at them, and the agreeing anchor behind them
+    // is never opened.
+    //
+    // 1 = genesis ─┬─ 2 = c ─┬─ 3 = n ─┬─ 4 = H ──────┐
+    //               │         │         └─ 5 = Y ──────────────────┐
+    //               │         └─ 9 = T   second tip               │
+    //               └─ 6 = u ─────── 7 = s ──────────┤             ├─ 10 = X   parents [Y, s, s2], chain parent Y
+    //                           └────── 8 = s2 ──────┘
+    //
+    // s, s2: parents [u, H], chain parent u. u is outside the zone (a sibling of c), so s and s2 are DAG
+    // descendants of c but not chain descendants: they never get a committed record.
+    //
+    // Header blue work: genesis 0, c 1, n 2, H 3, u 4, s 5, s2 5, T 6, Y 7, X 8.
+    //
+    // Asserts search value == full-scan value. FAILS at this head: at k = 1 the walk stops at
+    // s/s2, X anchors at n with [Y, s] (8) where the full scan anchors at H with [s, s2] (10).
+    // Passes when the walk opens blocks without a record instead of skipping them.
+    #[test]
+    fn test_walk_stops_at_recordless_parent() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![3], 3, LOW),
+            (5, vec![3], 3, LOW),
+            (6, vec![1], 1, LOW),
+            (7, vec![6, 4], 6, LOW),
+            (8, vec![6, 4], 6, LOW),
+            (9, vec![2], 2, LOW),
+            (10, vec![5, 7, 8], 5, LOW),
+        ];
+        let t: TKey = [(1, 0), (2, 1), (3, 2), (4, 3), (5, 7), (6, 4), (7, 5), (8, 5), (9, 6), (10, 8)].into_iter().collect();
+        for k in [1u16, 0, 2] {
+            rooted(&format!("recordless parent, walk k={k}"), &spec, k, 10, &t);
+        }
+        let (got, best) = rooted("recordless parent, walk assert k=1", &spec, 1, 10, &t);
+        assert_eq!(got, best, "recordless parent, walk: search value {got}, full scan value {best}");
+    }
+
+    // The global cutoff reads the key of a non-agreeing block, which is that block's own committed
+    // work, although the agreeing blocks behind it can have a larger one. Equal work everywhere, k = 0.
+    //
+    // 1 = genesis ─ 2 = y1 ─ 3 = c ─┬─ 4 = n ─┬─ 5 = h1 ─ 6 = h2 ─ 7 = h3 ──────┐
+    //    │                          │         └─ 8 = a1 ─ 14 = a ────────────┐  │
+    //    ├─ 9..13 = e1..e5 ─────────┼──────────────────────────────────────┼──┤ (parents of a)
+    //    └─ 15..18 = x1..x4 ────────┴─ 19 = s1 ─ 20 = z ─────────────────────┼──┤
+    //                                            └─ 21 = t   second tip     │  │
+    //                                                        22 = b: parents [a, z], chain parent a
+    //
+    // a: parents [a1, e1..e5], chain parent a1. s1: parents [c, x1..x4], chain parent c.
+    // z: parents [s1, h3], chain parent s1. t: parent s1.
+    //
+    // Committed colorings, in blocks: a 4 (c, n, a1, a), z 3 (c, s1, z), h3 5 (c, n, h1, h2, h3).
+    // For b the search pops a, then its expansion gate `4 - 1 + 1 <= 4` stops a's own parents, then
+    // z is the peak and `3 + 1 <= 4` ends the search. h3 lies only behind z; as b's anchor it
+    // collects the packet [z] and scores 6.
+    //
+    // Header blue work: genesis 0, y1 1, c 2, n 3, h1 4, h2 5, h3 6, a1 4, e 1 each, a 10, x 1 each,
+    // s1 7, z 9, t 8, b 12. It grows along every edge, and each chain parent is the parent with the
+    // largest key.
+    //
+    // Asserts search value == full-scan value. FAILS at this head: at k = 0 the search anchors b at
+    // a and scores 8 where the full scan anchors at h3 and scores 12. Passes when the walk is keyed
+    // by a bound on the blocks behind a traversed block instead of the block's own record.
+    #[test]
+    fn test_cutoff_before_hidden_anchor() {
+        let spec: Spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![2], 2, LOW),
+            (4, vec![3], 3, LOW),
+            (5, vec![4], 4, LOW),
+            (6, vec![5], 5, LOW),
+            (7, vec![6], 6, LOW),
+            (8, vec![4], 4, LOW),
+            (9, vec![1], 1, LOW),
+            (10, vec![1], 1, LOW),
+            (11, vec![1], 1, LOW),
+            (12, vec![1], 1, LOW),
+            (13, vec![1], 1, LOW),
+            (14, vec![8, 9, 10, 11, 12, 13], 8, LOW),
+            (15, vec![1], 1, LOW),
+            (16, vec![1], 1, LOW),
+            (17, vec![1], 1, LOW),
+            (18, vec![1], 1, LOW),
+            (19, vec![3, 15, 16, 17, 18], 3, LOW),
+            (20, vec![19, 7], 19, LOW),
+            (21, vec![19], 19, LOW),
+            (22, vec![14, 20], 14, LOW),
+        ];
+        let t: TKey =
+            [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (6, 5), (7, 6), (8, 4), (14, 10), (19, 7), (20, 9), (21, 8), (22, 12)].into_iter().collect();
+        for k in [0u16, 1] {
+            rooted(&format!("cutoff behind a non-agreeing block k={k}"), &spec, k, 22, &t);
+        }
+        let (b, root) = build(&spec, None, &t).unwrap();
+        let mgr = manager(&b, 0, false, root);
+        fill(&mgr, &b.tips).unwrap();
+        for x in [4u64, 5, 6, 7, 8, 14, 19, 20, 21, 22] {
+            let cd = mgr.get_data(h(x)).unwrap();
+            println!("  record {}: anchor {}, blues {:?}, work {}", x, id(&cd.selected_anchor), ids(cd.blues.iter().copied()), cd.blue_work);
+        }
+        let (got, best) = rooted("cutoff behind a non-agreeing block, assert k=0", &spec, 0, 22, &t);
+        assert_eq!(got, best, "cutoff: search value {got}, full scan value {best}");
+    }
+}
