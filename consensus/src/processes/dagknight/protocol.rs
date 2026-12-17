@@ -337,14 +337,9 @@ impl<
 
             let mut any_qualified = false;
             for g in groups.iter_mut() {
-                let Some(selected_representative) = self.select_parent_from_k_colouring(
-                    conflict_genesis,
-                    g.nca,
-                    g.subgroup.as_ref(),
-                    all_tips,
-                    k,
-                    &conflict_zone_manager,
-                ) else {
+                let Some(selected_representative) =
+                    self.select_parent_from_k_colouring(conflict_genesis, g, all_tips, k, &conflict_zone_manager)
+                else {
                     continue;
                 };
                 g.k = k;
@@ -389,27 +384,31 @@ impl<
     fn select_parent_from_k_colouring(
         &self,
         conflict_genesis: Hash,
-        nca: Hash,
-        subgroup: &[Hash],
+        group: &GroupMetadata,
         all_tips: &[Hash],
         k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
     ) -> Option<SortableBlock> {
         // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
         // group's NCA, so the anchor is constrained to the agreeing ancestors.
-        let (subgroup_virtual_anchor, packet) = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(nca));
-        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, subgroup_virtual_anchor, packet, None, Some(nca));
+        let (subgroup_virtual_anchor, packet) = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca));
+        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, subgroup_virtual_anchor, packet, None, Some(group.nca));
 
         let cascade_result =
-            self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
+            self.umc_cascade_voting(conflict_genesis, &group.subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
 
         #[cfg(feature = "baseline-debugging")]
         {
             // Compare baseline (per-blue recursive) against cascade (global virtual score)
             // These use different acceptance criteria and are not expected to always agree.
             // The baseline is Algorithm 6 from the paper; the cascade is the optimized implementation.
-            let baseline_result =
-                self.baseline_umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
+            let baseline_result = self.baseline_umc_cascade_voting(
+                conflict_genesis,
+                &group.subgroup,
+                virtual_cd.clone(),
+                k_to_check,
+                conflict_zone_manager,
+            );
 
             if baseline_result.virtual_score != cascade_result.virtual_score {
                 if baseline_result.accepted != cascade_result.accepted {
