@@ -392,7 +392,7 @@ impl<
         // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
         // group's NCA, so the anchor is constrained to the agreeing ancestors.
         let (subgroup_virtual_anchor, packet) = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca));
-        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, subgroup_virtual_anchor, packet, None, Some(group.nca));
+        let virtual_cd = conflict_zone_manager.diamond_coloring(all_tips, subgroup_virtual_anchor, packet, None);
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, &group.subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
