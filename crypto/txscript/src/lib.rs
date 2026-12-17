@@ -941,7 +941,7 @@ mod tests {
     use crate::opcodes::codes::{
         OpBlake2b, OpBlake2bWithKey, OpBlake3, OpBlake3WithKey, OpCheckMultiSig, OpCheckSig, OpCheckSigECDSA, OpCheckSigFromStack,
         OpCheckSigFromStackECDSA, OpCheckSigVerify, OpData1, OpData2, OpData32, OpDrop, OpDup, OpEndIf, OpEqual, OpFalse, OpIf, OpNop,
-        OpPushData1, OpSHA256, OpSigHash, OpSphincs, OpTrue, OpVerify,
+        OpPushData1, OpSHA256, OpSigHash, OpSphincs, OpTrue, OpVerify, OpWotsC,
     };
 
     use super::*;
@@ -2293,6 +2293,72 @@ mod tests {
         signature[0] ^= 1;
         assert_eq!(verify(&mut tx, &signature, budget)?, Err(TxScriptError::EvalFalse));
         assert_eq!(verify(&mut tx, &signature[..signature.len() - 1], budget)?, Err(TxScriptError::InvalidSphincsPlusSignature));
+        Ok(())
+    }
+
+    #[test]
+    fn test_wots_c_verification() -> ScriptBuilderResult<()> {
+        // Generated independently with Python BLAKE3 using message hash 20..3f.
+        let msg_hash: Vec<u8> = (0x20..0x40).collect();
+        let decode = |hex: &str| Vec::from_hex(&hex.lines().collect::<String>()).unwrap();
+        let pubkey = decode(include_str!("opcodes/test-data/wots-c-public-key.hex"));
+        let signature = decode(include_str!("opcodes/test-data/wots-c-valid.hex"));
+        // These chain values recover the same endpoints for an invalid digit sum.
+        let off_sum_signature = decode(include_str!("opcodes/test-data/wots-c-off-sum.hex"));
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        // The w = 32 verification charge plus one unit for the result.
+        let verification_units = ScriptUnits(112_001);
+
+        let verify = |signature: &[u8], msg_hash: &[u8], pubkey: &[u8], limit: ScriptUnits| -> ScriptBuilderResult<_> {
+            let script = ScriptBuilder::new().add_data(signature)?.add_data(msg_hash)?.add_data(pubkey)?.add_op(OpWotsC)?.drain();
+            let mut vm = TxScriptEngine::<VerifiableTransactionMock, _>::from_script_with_script_units_limit(
+                &script,
+                &reused_values,
+                &cache,
+                limit,
+                Default::default(),
+            )
+            .with_pq_opcodes(true);
+            let result = vm.execute();
+            assert_eq!(vm.used_sig_ops(), 0);
+            Ok(result)
+        };
+
+        assert_eq!(verify(&signature, &msg_hash, &pubkey, verification_units)?, Ok(()));
+        assert_match!(
+            verify(&signature, &msg_hash, &pubkey, ScriptUnits(111_999))?,
+            Err(TxScriptError::ExceededCommittedScriptUnits { used: 112_000, limit: 111_999 })
+        );
+        assert_eq!(verify(&off_sum_signature, &msg_hash, &pubkey, verification_units)?, Err(TxScriptError::EvalFalse));
+        let mut changed_signature = signature.clone();
+        changed_signature[32] ^= 1;
+        let mut changed_msg_hash = msg_hash.clone();
+        changed_msg_hash[0] ^= 1;
+        let mut changed_seed = signature.clone();
+        changed_seed[0] ^= 1;
+        let mut changed_pubkey = pubkey.clone();
+        changed_pubkey[0] ^= 1;
+        let mut changed_counter = signature.clone();
+        *changed_counter.last_mut().unwrap() ^= 1;
+        for (sig, msg, key) in [
+            (&changed_signature, &msg_hash, &pubkey),
+            (&signature, &changed_msg_hash, &pubkey),
+            (&changed_seed, &msg_hash, &pubkey),
+            (&signature, &msg_hash, &changed_pubkey),
+            (&changed_counter, &msg_hash, &pubkey),
+        ] {
+            assert_eq!(verify(sig, msg, key, verification_units)?, Err(TxScriptError::EvalFalse));
+        }
+        assert_eq!(
+            verify(&signature[..1727], &msg_hash, &pubkey, verification_units)?,
+            Err(TxScriptError::InvalidWotsCSignatureLength(1727))
+        );
+        assert_match!(verify(&signature, &msg_hash[..31], &pubkey, verification_units)?, Err(TxScriptError::InvalidState(_)));
+        assert_eq!(
+            verify(&signature, &msg_hash, &pubkey[..31], verification_units)?,
+            Err(TxScriptError::InvalidWotsCPublicKeyLength(31))
+        );
         Ok(())
     }
 
