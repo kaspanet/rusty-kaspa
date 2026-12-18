@@ -580,8 +580,17 @@ impl<
                 continue;
             }
 
-            let in_zone = self.free_search || self.reachability_service.is_chain_ancestor_of(self.root, curr);
-            if self.has(curr) && in_zone {
+            // We only care about blocks in the future of root
+            if !self.reachability_service.is_dag_ancestor_of(self.root, curr) {
+                continue;
+            }
+
+            // Stop and collect only at recorded blocks in the fill's scope
+            // - free search accepts any block
+            // - committed search will pass through non-chain descenendants of root
+            let in_scope = self.free_search || self.reachability_service.is_chain_ancestor_of(self.root, curr);
+
+            if self.has(curr) && in_scope {
                 roots.push(curr);
             } else {
                 for parent in self.relations_store.get_parents(curr).unwrap().iter() {
@@ -816,11 +825,12 @@ mod tests {
     /// DAG structure:
     ///
     ///         A <= B <= D <= F
-    ///          \           /
-    ///            \       /
+    ///          \\          /
+    ///            \\      /
     ///        Z <- C <= E <= W
-    ///         \    \      /
-    ///           \   \   /
+    ///         \    \\      /
+    ///          \    G    /
+    ///           \    \  /
     ///            Y <= X
     ///
     /// Selected parents:
@@ -832,21 +842,25 @@ mod tests {
     /// Parents:
     /// - A:[ORIGIN], B:[A], D:[B], F:[D,E]
     /// - Z:[ORIGIN], C:[A,Z], E:[C], W:[X,E]
-    /// - Y:[Z], X:[Y,C]
+    /// - G:[C]
+    /// - Y:[Z], X:[Y,G]
     ///
-    /// Chain ancestry from A: A→B→D, A→C→E
-    /// X is NOT a chain descendant of A
+    /// Chain ancestry from A: A→B→D, A→C→E, A→C→G
+    /// X is NOT a chain descendant of A (its chain is X→Y→Z→ORIGIN)
+    /// Y is NOT a DAG descendant of A (its only parents lead to ORIGIN)
     ///
-    /// Records filled for: A, B, C, D, E, Y, Z, X
+    /// Records filled for: A, B, C, D, E, G, Y, Z, X
     /// F and W are tips (no records)
     ///
     /// TEST with tips = [F, W]:
-    /// - free_search=false: find_last_known_tips returns [D, E, C]
-    ///   (F→D,E; W→X,E but X is out of zone: its chain goes through Z, not A,
-    ///   so it is walked through and not collected; C is recorded and in zone,
-    ///   collected below X as the boundary of that branch)
+    /// - free_search=false: find_last_known_tips returns [D, E, G]
+    ///   (F→D,E; W→X,E. X is a recorded diamond: out of zone, so it is walked
+    ///   through, not collected. G is recorded and in zone (A→C→G), and X is
+    ///   the only connector to it, so G is collected as the boundary of that
+    ///   branch. Y is pruned: not a DAG descendant of A.)
     /// - free_search=true: find_last_known_tips returns [D, E, X]
-    ///   (no chain scoping: X has data and is a DAG ancestor of W)
+    ///   (no chain scoping: X has data and is a DAG ancestor of W, so X is
+    ///   collected and stops the branch before G)
     #[test]
     fn test_find_last_known_tips_uses_correct_ancestry_type() {
         let hash_a: Hash = 1_u64.into(); // root
@@ -855,10 +869,11 @@ mod tests {
         let hash_z: Hash = 4_u64.into();
         let hash_c: Hash = 5_u64.into();
         let hash_e: Hash = 6_u64.into();
-        let hash_y: Hash = 7_u64.into();
-        let hash_x: Hash = 8_u64.into();
-        let hash_f: Hash = 9_u64.into();
-        let hash_w: Hash = 10_u64.into();
+        let hash_g: Hash = 7_u64.into();
+        let hash_y: Hash = 8_u64.into();
+        let hash_x: Hash = 9_u64.into();
+        let hash_f: Hash = 10_u64.into();
+        let hash_w: Hash = 11_u64.into();
 
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map.clone()));
@@ -877,7 +892,8 @@ mod tests {
             builder.add_block_with_selected_parent(DagBlock::new(hash_d, vec![hash_b]), hash_b);
             builder.add_block_with_selected_parent(DagBlock::new(hash_e, vec![hash_c]), hash_c);
             builder.add_block_with_selected_parent(DagBlock::new(hash_y, vec![hash_z]), hash_z);
-            builder.add_block_with_selected_parent(DagBlock::new(hash_x, vec![hash_y, hash_c]), hash_y);
+            builder.add_block_with_selected_parent(DagBlock::new(hash_g, vec![hash_c]), hash_c);
+            builder.add_block_with_selected_parent(DagBlock::new(hash_x, vec![hash_y, hash_g]), hash_y);
             builder.add_block_with_selected_parent(DagBlock::new(hash_f, vec![hash_d, hash_e]), hash_d); // Tip
             builder.add_block_with_selected_parent(DagBlock::new(hash_w, vec![hash_x, hash_e]), hash_e); // Tip
 
@@ -890,7 +906,7 @@ mod tests {
                 (hash_c, vec![hash_a, hash_z]),
                 (hash_e, vec![hash_c]),
                 (hash_y, vec![hash_z]),
-                (hash_x, vec![hash_y, hash_c]),
+                (hash_x, vec![hash_y, hash_g]),
                 (hash_f, vec![hash_d, hash_e]),
                 (hash_w, vec![hash_x, hash_e]),
             ] {
@@ -933,6 +949,7 @@ mod tests {
             (hash_d, hash_b),
             (hash_z, ORIGIN),
             (hash_c, hash_a),
+            (hash_g, hash_c),
             (hash_e, hash_c),
             (hash_y, hash_z),
             (hash_x, hash_y),
@@ -945,18 +962,20 @@ mod tests {
         // Tips are F and W (no records yet)
         let tips = vec![hash_f, hash_w];
 
-        // CG-scoped committed LKT: the walk descends through every block except the in-zone
-        // recorded ones. X is reached from W and walked through (its chain goes through Z, not
-        // A, so it is out of zone and not collected); C, recorded and in zone, lies below X and
-        // is collected as the boundary of that branch.
+        // CG-scoped committed LKT: the walk prunes non-descendants of A, collects recorded
+        // chain descendants, and walks through everything else. X is reached from W: recorded
+        // but its chain goes through Z, not A, so it is out of zone and walked through. G,
+        // recorded and in zone (A→C→G), lies below X, the only connector to it, and is
+        // collected as the boundary of that branch.
         let (roots_committed, _) = manager_committed.find_last_known_tips(&tips);
-        assert_eq!(roots_committed.len(), 3, "Committed LKT should find D, E and C");
+        assert_eq!(roots_committed.len(), 3, "Committed LKT should find D, E and G");
         assert!(roots_committed.contains(&hash_d));
         assert!(roots_committed.contains(&hash_e));
-        assert!(roots_committed.contains(&hash_c));
+        assert!(roots_committed.contains(&hash_g));
         assert!(!roots_committed.contains(&hash_x));
 
-        // Free search LKT: no chain filter, so X (has data, DAG ancestor of W) is a root too.
+        // Free search LKT: no chain scoping, so X (recorded, DAG ancestor of W) is collected
+        // and stops the branch before G.
         let (roots_free, _) = manager_free.find_last_known_tips(&tips);
         assert_eq!(roots_free.len(), 3, "Free search should find D, E, X");
         assert!(roots_free.contains(&hash_d));
