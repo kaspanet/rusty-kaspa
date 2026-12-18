@@ -3,9 +3,9 @@
 
 use std::sync::Arc;
 
-use kaspa_database::prelude::StoreResult;
+use kaspa_consensus_core::KType;
+use kaspa_database::prelude::{DbWriter, PruneStaged, StoreResult};
 use kaspa_hashes::Hash;
-use rocksdb::WriteBatch;
 
 use super::{umc_tree::UmcTreeStores, umc_voting::SignedWork};
 use crate::model::stores::conflict_zone_coloring::{ConflictZoneColoringStore, DbConflictZoneColoringStore, PrunedRegistration};
@@ -20,10 +20,12 @@ pub struct DagKnightStores {
 }
 
 /// What a rooted prune removed from the stores.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct DkPruned {
     /// Colorings removed together with the version id each was registered at.
     pub registrations: Vec<PrunedRegistration>,
+    /// Receipt of the staged registration prune, settled by [`DagKnightStores::forget`].
+    pub staged: PruneStaged,
 }
 
 impl DkPruned {
@@ -51,19 +53,20 @@ impl DagKnightStores {
     }
 
     /// Remove everything the conflict zone rooted at `root` stored, into
-    /// `batch`: its colorings with their registrations, and the UMC states
-    /// published under those registrations. Nothing becomes durable until the
-    /// batch commits; call [`Self::forget`] with the result afterwards.
-    pub fn prune_rooted_into(&self, batch: &mut WriteBatch, root: Hash) -> StoreResult<DkPruned> {
-        let registrations = self.coloring_store.delete_rooted_range(batch, root)?;
-        self.umc_tree_store.prune_versions_into(batch, &registrations)?;
-        Ok(DkPruned { registrations })
+    /// `writer`: its colorings with their registrations, the UMC states
+    /// published under those registrations, and the zone's speculative vote
+    /// states. Nothing becomes durable until the batch commits; call
+    /// [`Self::forget`] with the result afterwards.
+    pub fn prune_rooted_into(&self, writer: &mut impl DbWriter, root: Hash) -> StoreResult<DkPruned> {
+        let (registrations, staged) = self.coloring_store.delete_rooted_range(writer, root)?;
+        self.umc_tree_store.prune_versions_into(writer, &registrations)?;
+        Ok(DkPruned { registrations, staged })
     }
 
-    /// Drop what [`Self::prune_rooted_into`] removed from every read cache.
-    /// Only valid after that batch committed.
+    /// Drop what [`Self::prune_rooted_into`] removed from every read cache and
+    /// settle the staged prune. Only valid after that batch committed.
     pub fn forget(&self, pruned: &DkPruned) {
-        self.coloring_store.forget_rooted(&pruned.registrations);
+        self.coloring_store.forget_rooted(&pruned.registrations, &pruned.staged);
         self.umc_tree_store.forget_versions(pruned.registrations.iter().map(|registration| registration.version));
     }
 }

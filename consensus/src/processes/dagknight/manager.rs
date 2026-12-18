@@ -3156,7 +3156,7 @@ mod tests {
         // caches are forgotten.
         let dk = DagKnightStores::new(stores.coloring_store.clone(), stores.tree_store.clone());
         let mut batch = rocksdb::WriteBatch::default();
-        let pruned = dk.prune_rooted_into(&mut batch, zone.g).unwrap();
+        let pruned = dk.prune_rooted_into(&mut BatchDbWriter::new(&mut batch), zone.g).unwrap();
         assert_eq!(pruned.registrations.len(), 6, "every registration of the zone's root is pruned");
         stores.db.write(batch).unwrap();
         dk.forget(&pruned);
@@ -3164,7 +3164,7 @@ mod tests {
         assert!(!manager.has(pov), "the pruned pov is gone");
         assert_eq!(tree.resolve_anchor(&key).unwrap(), None, "the pruned key resolves to nothing");
 
-        manager.insert(pov, Arc::new(ColoringData::new_with_selected_parent(zone.a, 0))).unwrap();
+        manager.insert(pov, Arc::new(ColoringData::new_with_selected_anchor(zone.a, 0))).unwrap();
 
         let new_id = tree.resolve_anchor(&key).unwrap().expect("the re-insert registered a fresh id");
         assert!(new_id > old_id, "the fresh id is strictly greater than the pruned one");
@@ -3196,7 +3196,7 @@ mod tests {
 mod anchor_search_probes {
     use super::*;
     use crate::model::stores::conflict_zone_coloring::{
-        ConflictZoneColoringStore, ConflictZoneColoringStoreReader, DbConflictZoneColoringStore,
+        ConflictZoneColoringStore, ConflictZoneColoringStoreReader, DbConflictZoneColoringStore, PrunedRegistration,
     };
     use crate::model::stores::{
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
@@ -3209,7 +3209,7 @@ mod anchor_search_probes {
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
-    use kaspa_database::prelude::{DbWriter, ReservedId};
+    use kaspa_database::prelude::{DbWriter, PruneStaged, ReservedId};
     use kaspa_database::utils::DbLifetime;
     use parking_lot::Mutex;
     use parking_lot::RwLock;
@@ -3869,9 +3869,13 @@ mod anchor_search_probes {
             self.store.delete(key)
         }
 
-        fn delete_rooted_range(&self, batch: &mut WriteBatch, root: Hash) -> Result<u32, StoreError> {
+        fn delete_rooted_range(
+            &self,
+            writer: &mut impl DbWriter,
+            root: Hash,
+        ) -> Result<(Vec<PrunedRegistration>, PruneStaged), StoreError> {
             self.written.lock().retain(|(k, _)| k.root_hash != root);
-            self.store.delete_rooted_range(batch, root)
+            self.store.delete_rooted_range(writer, root)
         }
     }
 

@@ -50,6 +50,24 @@ impl ReservedId {
     }
 }
 
+/// A staged prefix prune awaiting its batch's commit: the removed entries,
+/// readable through [`Self::removed`], and the obligation to settle the entry
+/// cache once that batch committed.
+#[must_use]
+#[derive(Debug, Default)]
+pub struct PruneStaged {
+    /// Raw entry keys (namespace byte stripped) and versions the prune removes.
+    removed: Vec<(Vec<u8>, u64)>,
+}
+
+impl PruneStaged {
+    /// The removed raw entry keys (namespace byte stripped) and their
+    /// versions, for the reclamation bookkeeping above this map.
+    pub fn removed(&self) -> &[(Vec<u8>, u64)] {
+        &self.removed
+    }
+}
+
 /// Insert-once map from a key to the `u64` version registered under it: one
 /// entry per key, `prefix | key` to the version as eight big-endian bytes.
 ///
@@ -108,6 +126,36 @@ impl ReservedId {
 /// // ... stage the records published under the id into the same batch ...
 /// db.write(batch).unwrap(); // the id becomes durable with them
 /// assert_eq!(map.get(&id.get().to_be_bytes()).unwrap(), None);
+/// ```
+///
+/// Reclaiming the registrations under a key prefix, once their records are
+/// gone; the receipt settles the cache after the commit, so a read cannot
+/// refill what the prune removed:
+///
+/// ```
+/// use kaspa_database::create_temp_db;
+/// use kaspa_database::prelude::{BatchDbWriter, ConnBuilder, VersionMap, VersionNamespaces};
+/// use rocksdb::WriteBatch;
+///
+/// let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+/// let map = VersionMap::<[u8; 8]>::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+///
+/// let prune_me = [0x01, 0, 0, 0, 0, 0, 0, 1];
+/// let survivor = [0x02, 0, 0, 0, 0, 0, 0, 1];
+/// for key in [&prune_me, &survivor] {
+///     let id = map.reserve().unwrap();
+///     let mut batch = WriteBatch::default();
+///     map.register_into(&mut BatchDbWriter::new(&mut batch), key, id).unwrap();
+///     db.write(batch).unwrap();
+/// }
+///
+/// let mut batch = WriteBatch::default();
+/// let staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
+/// db.write(batch).unwrap();
+/// map.settle(&staged);
+/// assert_eq!(staged.removed().len(), 1);
+/// assert_eq!(map.get(&prune_me).unwrap(), None);
+/// assert!(map.get(&survivor).unwrap().is_some());
 /// ```
 #[derive(Clone)]
 pub struct VersionMap<K>
@@ -197,14 +245,14 @@ where
     }
 
     /// Delete every entry whose key starts with `key_prefix`, and the id marker
-    /// of each version it held, from `writer`; returns the removed raw entry
-    /// keys (namespace byte stripped) and their versions. Nothing becomes
-    /// visible until the caller's batch commits; the entry cache is not touched.
-    pub fn prune_prefix_into(&self, writer: &mut impl DbWriter, key_prefix: &[u8]) -> StoreResult<Vec<(Vec<u8>, u64)>> {
+    /// of each version it held, from `writer`, returning the staged prune.
+    /// Nothing becomes visible until the caller's batch commits; settle the
+    /// receipt through [`Self::settle`] once it did.
+    pub fn prune_prefix_into(&self, writer: &mut impl DbWriter, key_prefix: &[u8]) -> StoreResult<PruneStaged> {
         let mut seek = Vec::with_capacity(1 + key_prefix.len());
         seek.push(self.namespaces.entries);
         seek.extend_from_slice(key_prefix);
-        let mut pruned = Vec::new();
+        let mut removed = Vec::new();
         let mut iter = self.db.raw_iterator();
         iter.seek(&seek);
         while iter.valid() {
@@ -219,18 +267,26 @@ where
             let version = u64::from_be_bytes(value);
             writer.delete(key_bytes).map_err(StoreError::DbError)?;
             writer.delete(self.marker_key(version)).map_err(StoreError::DbError)?;
-            pruned.push((key_bytes[1..].to_vec(), version));
+            removed.push((key_bytes[1..].to_vec(), version));
             iter.next();
         }
         iter.status().map_err(StoreError::DbError)?;
         drop(iter);
-        Ok(pruned)
+        Ok(PruneStaged { removed })
+    }
+
+    /// Settle a staged prune after its batch committed: drop every cached
+    /// entry, so a read cannot serve what the prune removed. The cache clear
+    /// paired with a prune; settling before the commit lets a read refill the
+    /// cache with rows the database still serves.
+    pub fn settle(&self, _: &PruneStaged) {
+        self.clear_entry_cache();
     }
 
     /// Drop every cached entry. Call it only after the batch that deleted the
     /// entries committed: a cache cleared before the commit can be refilled
     /// with rows the database still serves.
-    pub fn clear_entry_cache(&self) {
+    fn clear_entry_cache(&self) {
         self.cache.remove_all();
     }
 
@@ -498,7 +554,8 @@ mod tests {
 
     /// A committed prune deletes the matching entries and their id markers and
     /// returns exactly those registrations, while every entry and marker
-    /// outside the prefix survives.
+    /// outside the prefix survives; a settled receipt leaves the pruned keys
+    /// reading as absent.
     #[test]
     fn prune_prefix_into_deletes_entries_and_markers() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -509,16 +566,18 @@ mod tests {
         assert_eq!(register(&db, &map, &prefixed(0x02, 0x02)), 3);
 
         let mut batch = WriteBatch::default();
-        let pruned = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
+        let staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
         db.write(batch).unwrap();
 
         assert_eq!(
-            pruned,
-            vec![(prefixed(0x01, 0x01).to_vec(), 0), (prefixed(0x01, 0x02).to_vec(), 1)],
+            staged.removed(),
+            [(prefixed(0x01, 0x01).to_vec(), 0), (prefixed(0x01, 0x02).to_vec(), 1)].as_slice(),
             "the prune returns exactly the matching registrations"
         );
+        map.settle(&staged);
         for pruned_key in [&prefixed(0x01, 0x01), &prefixed(0x01, 0x02)] {
             assert_eq!(db.get(entry(pruned_key)).unwrap(), None, "a pruned entry is gone");
+            assert_eq!(map.get(pruned_key).unwrap(), None, "a pruned key resolves to nothing");
         }
         for id in [0u64, 1] {
             assert_eq!(db.get(marker(id)).unwrap(), None, "a pruned id marker is gone");
@@ -531,8 +590,8 @@ mod tests {
         }
     }
 
-    /// A prefix no key starts with prunes nothing: the returned vec is empty
-    /// and every entry and marker is still present after the commit.
+    /// A prefix no key starts with prunes nothing: the staged receipt holds no
+    /// registrations and every entry and marker is still present after the commit.
     #[test]
     fn prune_prefix_into_empty_prefix_returns_nothing() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -541,10 +600,11 @@ mod tests {
         assert_eq!(register(&db, &map, &prefixed(0x02, 0x01)), 1);
 
         let mut batch = WriteBatch::default();
-        let pruned = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x07]).unwrap();
+        let staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x07]).unwrap();
         db.write(batch).unwrap();
+        map.settle(&staged);
 
-        assert!(pruned.is_empty(), "a prefix no key starts with removes nothing");
+        assert!(staged.removed().is_empty(), "a prefix no key starts with removes nothing");
         for survivor in [&prefixed(0x01, 0x01), &prefixed(0x02, 0x01)] {
             assert!(db.get(entry(survivor)).unwrap().is_some(), "every entry survives");
         }
@@ -565,8 +625,9 @@ mod tests {
             assert_eq!(register(&db, &map, &prefixed(0x02, 0x01)), 1);
             assert_eq!(register(&db, &map, &prefixed(0x02, 0x02)), 2);
             let mut batch = WriteBatch::default();
-            map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
+            let staged = map.prune_prefix_into(&mut BatchDbWriter::new(&mut batch), &[0x01]).unwrap();
             db.write(batch).unwrap();
+            map.settle(&staged);
         }
 
         let reopened = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);

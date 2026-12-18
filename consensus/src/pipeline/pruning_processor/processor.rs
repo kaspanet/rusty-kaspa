@@ -511,7 +511,7 @@ impl PruningProcessor {
                 // is already pruned but a new block (obviously should fail) would try to create a conflict.
                 // TODO[DK][Activation]: This PR makes no activation check here. The idea is that if the data isn't there,
                 // this is just a NOOP
-                let dk_pruned = self.dagknight_stores.prune_rooted_into(&mut batch, current).unwrap();
+                let dk_pruned = self.dagknight_stores.prune_rooted_into(&mut BatchDbWriter::new(&mut batch), current).unwrap();
                 if !dk_pruned.is_empty() {
                     trace!("[PRUNE::DK] Root: {} | registrations: {}", current, dk_pruned.registrations.len());
                 }

@@ -65,7 +65,7 @@ impl<T, S> DbUmcTreeStore<T, S> {
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
-    /// Put the node records and the metadata of `publish` into `batch`; the
+    /// Put the node records and the metadata of `publish` into `writer`; the
     /// caller commits it. An id that already names a published state of this
     /// `k` is `KeyAlreadyExists` with nothing written.
     pub(crate) fn write_publish(&self, writer: &mut impl DbWriter, k: KType, publish: &PublishedVersion<T, S>) -> StoreResult<()> {
@@ -81,14 +81,14 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
         Ok(())
     }
 
-    /// Delete the records and the metadata of `version` from `batch`. The
+    /// Delete the records and the metadata of `version` from `writer`. The
     /// version's records are one key range, so they leave as one range delete.
-    pub(crate) fn prune_version_into(&self, batch: &mut WriteBatch, k: KType, version: u64) -> StoreResult<()> {
+    pub(crate) fn prune_version_into(&self, writer: &mut impl DbWriter, k: KType, version: u64) -> StoreResult<()> {
         debug_assert!(version < u64::MAX, "the exclusive range end must not wrap");
         let first = NodeKey::new(self.node_prefix, version, 0, 0, 0);
         let end = NodeKey::new(self.node_prefix, version + 1, 0, 0, 0);
-        batch.delete_range(first.as_bytes(), end.as_bytes());
-        BatchDbWriter::new(batch).delete(VersionKey::new(self.version_prefix, version, k)).map_err(StoreError::DbError)
+        writer.delete_range(first.as_bytes(), end.as_bytes()).map_err(StoreError::DbError)?;
+        writer.delete(VersionKey::new(self.version_prefix, version, k)).map_err(StoreError::DbError)
     }
 }
 
@@ -425,7 +425,7 @@ mod tests {
         let before = tree_counts(&db);
 
         let mut batch = WriteBatch::default();
-        store.prune_version_into(&mut batch, 0, id_older).unwrap();
+        store.prune_version_into(&mut BatchDbWriter::new(&mut batch), 0, id_older).unwrap();
         assert_eq!(tree_counts(&db), before, "nothing is deleted before the batch commits");
         db.write(batch).unwrap();
 
@@ -453,7 +453,7 @@ mod tests {
         let before = tree_counts(&db);
 
         let mut batch = WriteBatch::default();
-        store.prune_version_into(&mut batch, 0, v0).unwrap();
+        store.prune_version_into(&mut BatchDbWriter::new(&mut batch), 0, v0).unwrap();
         db.write(batch).unwrap();
 
         assert_eq!(tree_counts(&db), (before.0 - 2, before.1 - 1), "k 0's two records and its metadata left");
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(tree_counts(&db), (0, 0));
 
         let mut batch = WriteBatch::default();
-        store.prune_version_into(&mut batch, 0, id).unwrap();
+        store.prune_version_into(&mut BatchDbWriter::new(&mut batch), 0, id).unwrap();
         db.write(batch).unwrap();
 
         assert_eq!(tree_counts(&db), (0, 0), "nothing in the tree namespaces changed");
