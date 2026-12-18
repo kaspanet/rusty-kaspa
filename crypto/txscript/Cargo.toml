@@ -87,5 +87,9 @@ name = "pricing"
 path = "benches/pricing.rs"
 harness = false
 
+[[bench]]
+name = "slh_dsa"
+harness = false
+
 [lints]
 workspace = true

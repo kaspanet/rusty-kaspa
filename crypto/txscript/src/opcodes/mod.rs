@@ -36,8 +36,6 @@ pub const OP_DATA_MAX_VAL: u8 = self::codes::OpData75;
 /// Minus 1 value
 pub const OP_1_NEGATE_VAL: u8 = 0x81;
 
-const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {
     False,
@@ -1522,7 +1520,7 @@ opcode_list! {
         let [signature, msg_hash, pubkey] = vm.dstack.pop_raw()?;
         let msg_hash: &[u8; 32] = msg_hash.as_slice().try_into()
             .map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
-        vm.consume_script_units(SPHINCS_PLUS_SCRIPT_UNITS)?;
+        vm.consume_script_units(parameter_set.script_units())?;
         let is_valid = parameter_set.verify(&pubkey, msg_hash, &signature)?;
         vm.dstack.push_item(is_valid)
     }
