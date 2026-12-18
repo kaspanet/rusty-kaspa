@@ -31,7 +31,6 @@ use crate::{
             umc_cascade_persistence::{UmcCascadeStore, UmcCascadeStoreReader},
             umc_voting::CascadeResult,
         },
-        ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
     },
 };
@@ -294,8 +293,9 @@ impl<
 
     /// Follows the Calculate-Rank algorithm in the DK paper
     ///
-    /// Currently returns both the Rank and a selected parent (deviates from the paper) since the tie breaking logic
-    /// in the caller is simply using blue_work + hash to break ties between subgroups.
+    /// Currently returns the Rank plus the comparison domain (deviates from the paper) since
+    /// the tie breaking logic in the caller breaks ties between subgroups by the side's NCA
+    /// hash (unique per side).
     ///
     /// Returns the minimum qualifying rank m and the sides ranked at most m+1 (the tiebreaking comparison domain: a side ranked m+1 can still win). Each side carries its actual rank; the returned m drives the tiebreaking reference width.
     fn rank(
@@ -306,16 +306,11 @@ impl<
     ) -> (KType, Vec<GroupMetadata>) {
         let mut groups: Vec<GroupMetadata> = agreeing_subgroups
             .iter()
-            .map(|(&nca, subgroup)| GroupMetadata {
-                nca,
-                subgroup: subgroup.clone(),
-                k: KType::MAX,
-                selected_representative: SortableBlock::new(nca, 0.into()),
-            })
+            .map(|(&nca, subgroup)| GroupMetadata { nca, subgroup: subgroup.clone(), k: KType::MAX })
             .collect();
 
         // Evaluates every side in `groups` at width k, retaining only qualifying sides
-        // and updating their rank/selected representative in place.
+        // and updating their rank in place.
         let evaluate_at = |groups: &mut Vec<GroupMetadata>, k: KType| -> bool {
             let reachability_service = self.reachability_service.clone();
             let relations_store = self.relations_store.read();
@@ -337,13 +332,10 @@ impl<
 
             let mut any_qualified = false;
             for g in groups.iter_mut() {
-                let Some(selected_representative) =
-                    self.select_parent_from_k_colouring(conflict_genesis, g.subgroup.as_ref(), all_tips, k, &conflict_zone_manager)
-                else {
+                if !self.select_parent_from_k_colouring(conflict_genesis, g, all_tips, k, &conflict_zone_manager) {
                     continue;
-                };
+                }
                 g.k = k;
-                g.selected_representative = selected_representative;
                 any_qualified = true;
             }
             // If any group qualified at k, keep only those winners; otherwise keep groups unchanged.
@@ -363,12 +355,7 @@ impl<
         let mut wide_groups: Vec<GroupMetadata> = agreeing_subgroups
             .iter()
             .filter(|(nca, _)| best_groups.iter().all(|g| g.nca != **nca))
-            .map(|(&nca, subgroup)| GroupMetadata {
-                nca,
-                subgroup: subgroup.clone(),
-                k: KType::MAX,
-                selected_representative: SortableBlock::new(nca, 0.into()),
-            })
+            .map(|(&nca, subgroup)| GroupMetadata { nca, subgroup: subgroup.clone(), k: KType::MAX })
             .collect();
         // All subgroups made it into the tiebreak when no side is left wide: skip the
         // m+1 pass (and its per-side colouring) entirely in that case
@@ -379,30 +366,36 @@ impl<
     }
 
     /// Applies a coloring to the conflict zone, and determines if the
-    /// coloring represents a majority over "g" only (as opposed to full UMC)
+    /// coloring represents a majority over "g" only (as opposed to full UMC).
+    /// Returns whether the side qualifies at `k_to_check`.
     /// TODO[DK]: Implement full UMC cascade voting after coloring
     fn select_parent_from_k_colouring(
         &self,
         conflict_genesis: Hash,
-        subgroup: &[Hash],
+        group: &GroupMetadata,
         all_tips: &[Hash],
         k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
-    ) -> Option<SortableBlock> {
-        // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
-        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied());
-        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, k_to_check, Some(subgroup_virtual_sp));
+    ) -> bool {
+        // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
+        // group's NCA, so the anchor is constrained to the agreeing ancestors.
+        let virtual_cd = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca), None);
 
         let cascade_result =
-            self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
+            self.umc_cascade_voting(conflict_genesis, &group.subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
 
         #[cfg(feature = "baseline-debugging")]
         {
             // Compare baseline (per-blue recursive) against cascade (global virtual score)
             // These use different acceptance criteria and are not expected to always agree.
             // The baseline is Algorithm 6 from the paper; the cascade is the optimized implementation.
-            let baseline_result =
-                self.baseline_umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
+            let baseline_result = self.baseline_umc_cascade_voting(
+                conflict_genesis,
+                &group.subgroup,
+                virtual_cd.clone(),
+                k_to_check,
+                conflict_zone_manager,
+            );
 
             if baseline_result.virtual_score != cascade_result.virtual_score {
                 if baseline_result.accepted != cascade_result.accepted {
@@ -431,14 +424,7 @@ impl<
             cascade_result.estimated_effort_total,
         );
 
-        if cascade_result.accepted {
-            Some(SortableBlock {
-                hash: subgroup_virtual_sp,
-                blue_work: self.headers_store.get_header(subgroup_virtual_sp).unwrap().blue_work,
-            })
-        } else {
-            None
-        }
+        cascade_result.accepted
     }
 }
 
@@ -672,9 +658,9 @@ mod tests {
     use std::str::FromStr;
     use std::{cell::RefCell, fs::File};
 
-    use kaspa_consensus_core::HashMapCustomHasher;
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
+    use kaspa_consensus_core::{BlueWorkType, HashMapCustomHasher};
     use kaspa_math::Uint192;
     use parking_lot::lock_api::RwLock;
 
@@ -1253,13 +1239,16 @@ mod tests {
         let mut chain = Vec::with_capacity(len);
         let mut parent = parent;
         for _ in 0..len {
-            let hash: Hash = (*next_id).into();
+            let id_value = *next_id;
+            let hash: Hash = (id_value).into();
             *next_id += 1;
             builder.add_block_with_selected_parent(DagBlock::new(hash, vec![parent]), parent);
             let mut header = Header::from_precomputed_hash(hash, vec![parent]);
             header.bits = 0x207fffff;
-            header.daa_score = 1;
-            header.blue_work = 1.into();
+            header.daa_score = id_value;
+            // Blue work must respect topology. Important for tests. Requirement is that self.blue_work > parent.blue_work for all parents.
+            // Assumes id value is increasing towards descendant records and therefore automatically satisfies the above requirement.
+            header.blue_work = BlueWorkType::from_u64(id_value);
             headers_store.insert(Arc::new(header));
             chain.push(hash);
             parent = hash;
@@ -1347,10 +1336,10 @@ mod tests {
         assert_eq!(ranks[&dag.side2[0]], 0);
     }
 
-    /// Sides of lengths 1 and 3 rank 2 and 0: the domain caps at m+1=1 and drops the rank-2 side
+    /// Sides of lengths 1 and 6 rank 2 and 0: the domain caps at m+1=1 and drops the rank-2 side
     #[test]
     fn test_rank_domain_caps_at_m_plus_one() {
-        let dag = RankDag::new(1, 3);
+        let dag = RankDag::new(1, 6);
         let ranked = dag.rank_sides();
         assert_eq!(ranked.len(), 1, "a side ranked beyond m+1 is excluded");
         assert_eq!(ranked[0], (dag.side2[0], 0));

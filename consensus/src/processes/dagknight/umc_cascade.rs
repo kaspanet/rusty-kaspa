@@ -452,15 +452,15 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
 
         while merging_chain_block.is_none() || merging_chain_block.unwrap() != conflict_genesis {
             let blues: Vec<(Hash, BlueWorkType)> =
-                curr_cd.mergeset_blues.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
+                curr_cd.blues.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
 
             let reds: Vec<(Hash, BlueWorkType)> =
-                curr_cd.mergeset_reds.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
+                curr_cd.reds.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
 
             mergeset_stack.push(Mergeset { merging_chain_block, mergeset_blues: blues, mergeset_reds: reds });
 
-            merging_chain_block = Some(curr_cd.selected_parent);
-            curr_cd = coloring_reader.get_coloring_data(curr_cd.selected_parent);
+            merging_chain_block = Some(curr_cd.selected_anchor);
+            curr_cd = coloring_reader.get_coloring_data(curr_cd.selected_anchor);
 
             // Check if a checkpoint exists for the next chain block.
             // If found, break — run_cascade will reload from that state and skip
