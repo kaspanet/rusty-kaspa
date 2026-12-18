@@ -580,7 +580,7 @@ mod tree_voter_tests {
         assert!(first.accepted, "the vote answered");
 
         let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the vote published a speculative entry");
-        assert_eq!(entry.sp, fixture.virtual_cd.selected_parent, "the entry names the run's selected parent");
+        assert_eq!(entry.sp, fixture.virtual_cd.selected_anchor, "the entry names the run's selected parent");
         assert_eq!(entry.events.len() as u64, first.voting_blocks, "the entry carries the run's whole event list");
         assert_eq!(entry.id, reserved, "the vote published at the id it reserved off the shared image");
         assert!(rig.tree_store.metadata(fixture.k, entry.id).unwrap().is_some(), "the speculative state is published");
@@ -610,10 +610,10 @@ mod tree_voter_tests {
         let fixture = Fixture::new();
         let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
         let new_blue: Hash = 101_u64.into();
-        fixture.add_child(new_blue, fixture.virtual_cd.selected_parent);
+        fixture.add_child(new_blue, fixture.virtual_cd.selected_anchor);
         let grown = {
-            let reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
-            Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent, new_blue], reds, 0))
+            let reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
+            Arc::new(make_cd(fixture.virtual_cd.selected_anchor, vec![fixture.virtual_cd.selected_anchor, new_blue], reds, 0))
         };
         let grown_ctx = UmcVotingContext {
             conflict_genesis: fixture.conflict_genesis,
@@ -657,13 +657,13 @@ mod tree_voter_tests {
     fn tree_vote_rebuilds_when_a_new_arrival_is_an_ancestor_of_an_applied_one() {
         let fixture = Fixture::new();
         let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
-        let tip = fixture.virtual_cd.selected_parent;
+        let tip = fixture.virtual_cd.selected_anchor;
         let gray_turned_blue: Hash = 102_u64.into();
         let red_above_it: Hash = 103_u64.into();
         let red17: Hash = 17_u64.into();
         fixture.add_child(gray_turned_blue, tip);
         fixture.add_block(red_above_it, &[gray_turned_blue, red17], red17);
-        let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
         reds.extend([gray_turned_blue, red_above_it]);
         // Vote 1: the chain child of the tip is gray for this side; the red above it is foreign.
         let first_cd = Arc::new(make_cd(tip, vec![tip], reds.clone(), 0));
@@ -719,8 +719,8 @@ mod tree_voter_tests {
         let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
         let moved: Hash = 17_u64.into();
         let blue_first = {
-            let reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().filter(|red| *red != moved).collect();
-            Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent, moved], reds, 0))
+            let reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().filter(|red| *red != moved).collect();
+            Arc::new(make_cd(fixture.virtual_cd.selected_anchor, vec![fixture.virtual_cd.selected_anchor, moved], reds, 0))
         };
         let original = fixture.context();
         let blue_first_ctx = UmcVotingContext {
@@ -739,7 +739,7 @@ mod tree_voter_tests {
         let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, entry.id),
-            Some(rig.state_ids[&fixture.virtual_cd.selected_parent]),
+            Some(rig.state_ids[&fixture.virtual_cd.selected_anchor]),
             "a changed color is not an extension: the run rebuilds on the committed state"
         );
 
@@ -767,7 +767,7 @@ mod tree_voter_tests {
         let mut state_ids: HashMap<Hash, u64> = HashMap::new();
         for &block in fixture.chain().iter() {
             let id = tree.register_version(ConflictZoneColoringKey::new(root, block, k, false)).unwrap();
-            let extends = state_ids.get(&fixture.reader.get_coloring_data(block).selected_parent).copied();
+            let extends = state_ids.get(&fixture.reader.get_coloring_data(block).selected_anchor).copied();
             let mut builder = tree.begin(k, OpenTree { extends, publishes_at: id }, fixture.ancestry_probe());
             builder.apply_delta(fixture.block_arrivals(block), SignedWork::zero());
             builder.publish().unwrap();
@@ -781,7 +781,7 @@ mod tree_voter_tests {
         );
         let side = SpeculativeKey::new(root, k, fixture.nca());
         let moved: Hash = 10_u64.into();
-        let other_virtual = Arc::new(make_cd(moved, vec![moved], fixture.virtual_cd.mergeset_reds.iter().copied().collect(), 0));
+        let other_virtual = Arc::new(make_cd(moved, vec![moved], fixture.virtual_cd.reds.iter().copied().collect(), 0));
         let other_ctx = UmcVotingContext {
             conflict_genesis: root,
             subgroup: &fixture.subgroup,
@@ -843,9 +843,9 @@ mod tree_voter_tests {
         let new_red: Hash = 100_u64.into();
         fixture.add_child(new_red, 17_u64.into());
         let grown_virtual = {
-            let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
             reds.push(new_red);
-            Arc::new(make_cd(fixture.virtual_cd.selected_parent, fixture.virtual_cd.mergeset_blues.iter().copied().collect(), reds, 0))
+            Arc::new(make_cd(fixture.virtual_cd.selected_anchor, fixture.virtual_cd.blues.iter().copied().collect(), reds, 0))
         };
         let grown_ctx = UmcVotingContext {
             conflict_genesis: fixture.conflict_genesis,
@@ -901,9 +901,9 @@ mod tree_voter_tests {
         let new_red: Hash = 100_u64.into();
         fixture.add_child(new_red, 17_u64.into());
         let grown_virtual = {
-            let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
             reds.push(new_red);
-            Arc::new(make_cd(fixture.virtual_cd.selected_parent, vec![fixture.virtual_cd.selected_parent], reds, 0))
+            Arc::new(make_cd(fixture.virtual_cd.selected_anchor, vec![fixture.virtual_cd.selected_anchor], reds, 0))
         };
         let grown_ctx = UmcVotingContext {
             conflict_genesis: fixture.conflict_genesis,
@@ -957,7 +957,7 @@ mod tree_voter_tests {
         voter.vote(&fixture.context());
 
         let sp: Hash = 10_u64.into();
-        let other_sp_virtual = Arc::new(make_cd(sp, vec![sp], fixture.virtual_cd.mergeset_reds.iter().copied().collect(), 0));
+        let other_sp_virtual = Arc::new(make_cd(sp, vec![sp], fixture.virtual_cd.reds.iter().copied().collect(), 0));
         let other_ctx = UmcVotingContext {
             conflict_genesis: fixture.conflict_genesis,
             subgroup: &fixture.subgroup,
@@ -972,7 +972,7 @@ mod tree_voter_tests {
         assert_eq!(entry.sp, sp, "the entry names the new run's selected parent");
         assert_eq!(
             entry.events.len(),
-            fixture.virtual_cd.mergeset_reds.len(),
+            fixture.virtual_cd.reds.len(),
             "the other-parent run replaced the entry, it did not extend it"
         );
     }
@@ -993,7 +993,7 @@ mod tree_voter_tests {
         let fixture = Fixture::new();
         let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
         let unit = SignedWork::from(calc_work(0x207fffff));
-        let tip = fixture.virtual_cd.selected_parent;
+        let tip = fixture.virtual_cd.selected_anchor;
         let rig = fixture.tree_rig();
         let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
         let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
@@ -1039,7 +1039,7 @@ mod tree_voter_tests {
         }
         let mut last = first;
         for step in 0..5u64 {
-            let mut reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+            let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
             reds.extend((0..=step).map(|i| Hash::from_u64_word(100 + i)));
             let grown_virtual = Arc::new(make_cd(tip, vec![tip], reds, 0));
             let grown_ctx = UmcVotingContext {
@@ -1086,7 +1086,7 @@ mod tree_voter_tests {
         let fresh_rig = fixture.tree_rig();
         let fresh_voter =
             TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), fresh_rig.tree_store.clone(), deficit);
-        let mut final_reds: Vec<Hash> = fixture.virtual_cd.mergeset_reds.iter().copied().collect();
+        let mut final_reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
         final_reds.extend((0..5u64).map(|i| Hash::from_u64_word(100 + i)));
         let final_virtual = Arc::new(make_cd(tip, vec![tip], final_reds.clone(), 0));
         let fresh_ctx = UmcVotingContext {

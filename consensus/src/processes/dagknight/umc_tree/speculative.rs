@@ -10,10 +10,9 @@
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, DbKey, DbWriter, StoreError, StoreResult};
+use kaspa_database::prelude::{DB, DbKey, DbWriter, StoreError, StoreResult};
 use kaspa_database::registry::DatabaseStorePrefixes;
 use kaspa_hashes::Hash;
-use rocksdb::WriteBatch;
 use zerocopy::byteorder::big_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -116,27 +115,26 @@ impl SpeculativeStore {
     }
 
     /// Put the side row of `key` and the existence key of `entry.id` into
-    /// `batch`, replacing the side's previous row; nothing becomes durable
+    /// `writer`, replacing the side's previous row; nothing becomes durable
     /// until the batch commits.
     pub(crate) fn write_into<S: Score + ScoreWire>(
         &self,
-        batch: &mut WriteBatch,
+        writer: &mut impl DbWriter,
         key: &SpeculativeKey,
         entry: &SpeculativeEntry<S>,
     ) -> StoreResult<()> {
-        let mut writer = BatchDbWriter::new(batch);
         writer.put(DbKey::new(&[self.row_prefix], key.as_ref()), encode(entry)).map_err(StoreError::DbError)?;
         let index = SpeculativeIndexKey::new(self.index_prefix, key.root, key.k.get(), entry.id);
         writer.put(index, [].as_slice()).map_err(StoreError::DbError)
     }
 
     /// Delete every side row and every existence key of the zone rooted at
-    /// `root` into `batch`, and return the zone's speculative states as
+    /// `root` into `writer`, and return the zone's speculative states as
     /// `(k, version)`. Nothing becomes durable until the batch commits.
-    pub(crate) fn prune_rooted_into(&self, batch: &mut WriteBatch, root: Hash) -> StoreResult<Vec<(KType, u64)>> {
-        self.delete_rooted(batch, self.row_prefix, root)?;
+    pub(crate) fn prune_rooted_into(&self, writer: &mut impl DbWriter, root: Hash) -> StoreResult<Vec<(KType, u64)>> {
+        self.delete_rooted(writer, self.row_prefix, root)?;
         let mut states = Vec::new();
-        for key_bytes in self.delete_rooted(batch, self.index_prefix, root)? {
+        for key_bytes in self.delete_rooted(writer, self.index_prefix, root)? {
             let key = SpeculativeIndexKey::ref_from_bytes(&key_bytes)
                 .map_err(|e| StoreError::DataInconsistency(format!("speculative state index key: {e}")))?;
             states.push((key.k.get(), key.version.get()));
@@ -145,8 +143,8 @@ impl SpeculativeStore {
     }
 
     /// Delete every key of the namespace `prefix` that sits under `root` into
-    /// `batch`; returns the deleted keys.
-    fn delete_rooted(&self, batch: &mut WriteBatch, prefix: u8, root: Hash) -> StoreResult<Vec<Vec<u8>>> {
+    /// `writer`; returns the deleted keys.
+    fn delete_rooted(&self, writer: &mut impl DbWriter, prefix: u8, root: Hash) -> StoreResult<Vec<Vec<u8>>> {
         let mut seek = Vec::with_capacity(1 + kaspa_hashes::HASH_SIZE);
         seek.push(prefix);
         seek.extend_from_slice(root.as_slice());
@@ -158,7 +156,7 @@ impl SpeculativeStore {
             if !key_bytes.starts_with(&seek) {
                 break;
             }
-            batch.delete(key_bytes);
+            writer.delete(key_bytes).map_err(StoreError::DbError)?;
             keys.push(key_bytes.to_vec());
             iter.next();
         }
