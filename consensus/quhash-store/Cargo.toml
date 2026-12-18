@@ -16,6 +16,7 @@ test-utils = ["dep:parking_lot"]
 kaspa-hashes.workspace = true
 kaspa-quhash.workspace = true
 parking_lot = { workspace = true, optional = true }
+rocksdb.workspace = true
 
 [dev-dependencies]
 parking_lot.workspace = true

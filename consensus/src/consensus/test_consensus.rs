@@ -86,7 +86,7 @@ impl TestConsensus {
         let notification_root = Arc::new(ConsensusNotificationRoot::with_context(notification_sender, context));
         let counters = Default::default();
         let tx_script_cache_counters = Default::default();
-        let consensus = Arc::new(Consensus::new(
+        let consensus = Arc::new(Consensus::new_inner(
             db,
             Arc::new(config.clone()),
             Default::default(),
@@ -108,7 +108,7 @@ impl TestConsensus {
         let notification_root = Arc::new(ConsensusNotificationRoot::new(dummy_notification_sender));
         let counters = Default::default();
         let tx_script_cache_counters = Default::default();
-        let consensus = Arc::new(Consensus::new(
+        let consensus = Arc::new(Consensus::new_inner(
             db,
             Arc::new(config.clone()),
             Default::default(),

@@ -3111,6 +3111,7 @@ dependencies = [
  "kaspa-notify",
  "kaspa-pow",
  "kaspa-quhash",
+ "kaspa-quhash-store",
  "kaspa-seq-commit",
  "kaspa-smt",
  "kaspa-smt-store",
@@ -3770,6 +3771,8 @@ dependencies = [
  "hex-literal",
  "kaspa-hashes",
  "rayon",
+ "serde",
+ "serde_with",
 ]
 
 [[package]]
@@ -3779,6 +3782,7 @@ dependencies = [
  "kaspa-hashes",
  "kaspa-quhash",
  "parking_lot",
+ "rocksdb",
 ]
 
 [[package]]

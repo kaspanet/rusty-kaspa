@@ -227,8 +227,12 @@ impl ConsensusStorage {
 
         // Virtual stores
         let lkg_virtual_state = LkgVirtualState::default();
-        let virtual_stores =
-            Arc::new(RwLock::new(VirtualStores::new(db.clone(), lkg_virtual_state.clone(), utxo_set_builder.build())));
+        let virtual_stores = Arc::new(RwLock::new(VirtualStores::new(
+            db.clone(),
+            lkg_virtual_state.clone(),
+            utxo_set_builder.build(),
+            params.block_version(),
+        )));
 
         // SMT stores (KIP-21).
         //

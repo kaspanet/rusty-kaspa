@@ -1,9 +1,10 @@
-//! In-memory backend for consensus tests.
+//! In-memory backend for consensus tests. Writes take effect immediately and leave the RocksDB batch untouched.
 
 use super::{MissingKey, QuHashStore};
 use kaspa_hashes::Hash;
 use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff, SpendSet, link_frame};
 use parking_lot::RwLock;
+use rocksdb::WriteBatch;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -14,6 +15,13 @@ pub struct MemoryQuHashStore {
     rows: RwLock<Rows>,
 }
 
+impl MemoryQuHashStore {
+    /// Count all stored frame bodies, including inactive forks.
+    pub fn frame_count(&self) -> usize {
+        self.rows.read().frames.len()
+    }
+}
+
 #[derive(Default)]
 struct Rows {
     blocks: HashMap<Hash, Cursor>,
@@ -22,59 +30,16 @@ struct Rows {
     spends: SpendSet,
 }
 
-#[derive(Default)]
-pub struct MemoryBatch(Vec<Edit>);
-
-enum Edit {
-    InsertBlock(Hash, Cursor),
-    DeleteBlock(Hash),
-    InsertFrame(u64, Hash384, Arc<Frame>),
-    SetActiveTail(u64, Hash384),
-    ApplySpends(SpendDiff),
-    TruncateActive(u64),
-    PruneBelow(u64),
-}
-
-impl MemoryQuHashStore {
-    /// Apply edits in order under one lock. Dropping a batch discards all its edits.
-    pub fn write(&self, batch: MemoryBatch) {
-        let mut rows = self.rows.write();
-        for edit in batch.0 {
-            match edit {
-                Edit::InsertBlock(block, cursor) => {
-                    rows.blocks.insert(block, cursor);
-                }
-                Edit::DeleteBlock(block) => {
-                    rows.blocks.remove(&block);
-                }
-                Edit::InsertFrame(seq, tail_hash, frame) => {
-                    // Different blocks can append the same frame.
-                    rows.frames.entry((seq, *tail_hash.as_bytes())).or_insert(frame);
-                }
-                Edit::SetActiveTail(seq, tail_hash) => {
-                    rows.active.insert(seq, tail_hash);
-                }
-                Edit::ApplySpends(spends) => {
-                    for digest in spends.removed {
-                        rows.spends.remove(&digest);
-                    }
-                    rows.spends.extend(spends.added);
-                }
-                Edit::TruncateActive(next_seq) => {
-                    rows.active.split_off(&next_seq);
-                }
-                Edit::PruneBelow(first_seq) => {
-                    rows.frames = rows.frames.split_off(&(first_seq, [0; 48]));
-                    rows.active = rows.active.split_off(&first_seq);
-                }
-            }
-        }
+impl Rows {
+    fn insert_frame(&mut self, seq: u64, tail_hash: Hash384, frame: Frame) {
+        debug_assert_eq!(tail_hash, link_frame(&frame.prev_tail(), frame.events().len(), &frame.frame_root()));
+        // Different blocks can append the same frame.
+        self.frames.entry((seq, *tail_hash.as_bytes())).or_insert_with(|| Arc::new(frame));
     }
 }
 
 impl QuHashStore for MemoryQuHashStore {
     type Error = MissingKey;
-    type Batch = MemoryBatch;
 
     fn block_cursor(&self, block: Hash) -> Result<Cursor, MissingKey> {
         self.rows.read().blocks.get(&block).copied().ok_or(MissingKey::Block(block))
@@ -97,42 +62,43 @@ impl QuHashStore for MemoryQuHashStore {
         Ok(digests.iter().map(|digest| rows.spends.contains(digest)).collect())
     }
 
-    fn insert_block(&self, batch: &mut MemoryBatch, block: Hash, cursor: Cursor, frame: Option<Frame>) -> Result<(), MissingKey> {
+    fn insert_block(&self, _batch: &mut WriteBatch, block: Hash, cursor: Cursor, frame: Option<Frame>) -> Result<(), MissingKey> {
+        let mut rows = self.rows.write();
         if let Some(frame) = frame {
-            self.insert_frame(batch, cursor.next_seq.strict_sub(1), cursor.tail_hash, frame)?;
+            rows.insert_frame(cursor.next_seq.strict_sub(1), cursor.tail_hash, frame);
         }
-        batch.0.push(Edit::InsertBlock(block, cursor));
+        rows.blocks.insert(block, cursor);
         Ok(())
     }
 
-    fn delete_block(&self, batch: &mut MemoryBatch, block: Hash) -> Result<(), MissingKey> {
-        batch.0.push(Edit::DeleteBlock(block));
+    fn delete_block(&self, _batch: &mut WriteBatch, block: Hash) -> Result<(), MissingKey> {
+        self.rows.write().blocks.remove(&block);
         Ok(())
     }
 
-    fn insert_frame(&self, batch: &mut MemoryBatch, seq: u64, tail_hash: Hash384, frame: Frame) -> Result<(), MissingKey> {
-        debug_assert_eq!(tail_hash, link_frame(&frame.prev_tail(), frame.events().len(), &frame.frame_root()));
-        batch.0.push(Edit::InsertFrame(seq, tail_hash, Arc::new(frame)));
+    fn set_active_tail(&self, _batch: &mut WriteBatch, seq: u64, tail_hash: Hash384) -> Result<(), MissingKey> {
+        self.rows.write().active.insert(seq, tail_hash);
         Ok(())
     }
 
-    fn set_active_tail(&self, batch: &mut MemoryBatch, seq: u64, tail_hash: Hash384) -> Result<(), MissingKey> {
-        batch.0.push(Edit::SetActiveTail(seq, tail_hash));
+    fn apply_spends(&self, _batch: &mut WriteBatch, spends: SpendDiff) -> Result<(), MissingKey> {
+        let mut rows = self.rows.write();
+        for digest in spends.removed {
+            rows.spends.remove(&digest);
+        }
+        rows.spends.extend(spends.added);
         Ok(())
     }
 
-    fn apply_spends(&self, batch: &mut MemoryBatch, spends: SpendDiff) -> Result<(), MissingKey> {
-        batch.0.push(Edit::ApplySpends(spends));
+    fn truncate_active(&self, _batch: &mut WriteBatch, next_seq: u64) -> Result<(), MissingKey> {
+        self.rows.write().active.split_off(&next_seq);
         Ok(())
     }
 
-    fn truncate_active(&self, batch: &mut MemoryBatch, next_seq: u64) -> Result<(), MissingKey> {
-        batch.0.push(Edit::TruncateActive(next_seq));
-        Ok(())
-    }
-
-    fn prune_below(&self, batch: &mut MemoryBatch, first_seq: u64) -> Result<(), MissingKey> {
-        batch.0.push(Edit::PruneBelow(first_seq));
+    fn prune_below(&self, _batch: &mut WriteBatch, first_seq: u64) -> Result<(), MissingKey> {
+        let mut rows = self.rows.write();
+        rows.frames = rows.frames.split_off(&(first_seq, [0; 48]));
+        rows.active = rows.active.split_off(&first_seq);
         Ok(())
     }
 }

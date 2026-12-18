@@ -31,6 +31,8 @@ kaspa-merkle.workspace = true
 kaspa-muhash = { workspace = true, features = ["std"] }
 kaspa-notify.workspace = true
 kaspa-pow.workspace = true
+kaspa-quhash = { workspace = true, features = ["parallel", "serde"] }
+kaspa-quhash-store = { workspace = true, features = ["test-utils"] }
 kaspa-seq-commit.workspace = true
 kaspa-smt.workspace = true
 kaspa-smt-store.workspace = true
@@ -58,7 +60,6 @@ criterion.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
 rand_distr.workspace = true
-kaspa-quhash = { workspace = true, features = ["parallel"] }
 kaspa-txscript-errors = { workspace = true, features = ["std"] }
 kaspa-addresses.workspace = true
 

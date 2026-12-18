@@ -8,27 +8,58 @@ use kaspa_consensus_core::api::stats::VirtualStateStats;
 use kaspa_consensus_core::utxo::pre_toccata::PreToccataUtxoDiff;
 use kaspa_consensus_core::{
     BlockHashMap, BlockHashSet, HashMapCustomHasher, block::VirtualStateApproxId, coinbase::BlockRewardData,
-    config::genesis::GenesisBlock, utxo::utxo_diff::UtxoDiff,
+    config::genesis::GenesisBlock, constants::BLOCK_VERSION_PQ, utxo::utxo_diff::UtxoDiff,
 };
-use kaspa_database::prelude::{BatchDbWriter, CachedDbItem, DirectDbWriter, StoreResultExt};
+use kaspa_database::prelude::{BatchDbWriter, CachedDbItem, DbWriter, DirectDbWriter, StoreResultExt};
 use kaspa_database::prelude::{CachePolicy, StoreResult};
 use kaspa_database::prelude::{DB, StoreError};
 use kaspa_database::registry::DatabaseStorePrefixes;
 use kaspa_hashes::Hash;
 use kaspa_muhash::MuHash;
+use kaspa_quhash::Cursor;
 use rocksdb::WriteBatch;
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-/// Version suffix appended to every post-Toccata `VirtualState` row's DB key.
+/// Version suffix for the Toccata layout with a bare MuHash.
 /// Pre-Toccata rows have no suffix and are decoded through
 /// [`PreToccataVirtualState`] by the version-aware path in [`CachedDbItem`].
 pub const POST_TOCCATA_VIRTUAL_STATE_VERSION: u8 = 1;
+const TAGGED_VIRTUAL_STATE_VERSION: u8 = 2;
+
+/// Virtual keeps MuHash unnormalized until template construction. For QuHash
+/// it only needs the root, since the next transition starts at the sink.
+/// Variant order fixes the database tags (MuHash = 0, QuHash = 1).
+#[derive(Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)] // Keep MuHash inline as it was in VirtualState.
+pub enum UtxoCommitment {
+    MuHash(MuHash),
+    QuHash(Hash),
+}
+
+impl UtxoCommitment {
+    pub fn genesis(block_version: u16) -> Self {
+        if block_version == BLOCK_VERSION_PQ { Self::QuHash(Cursor::initial().commitment()) } else { Self::MuHash(MuHash::new()) }
+    }
+
+    pub fn hash(&self) -> Hash {
+        match self {
+            Self::MuHash(multiset) => multiset.clone().finalize(),
+            Self::QuHash(hash) => *hash,
+        }
+    }
+}
+
+impl Default for UtxoCommitment {
+    fn default() -> Self {
+        Self::MuHash(MuHash::new())
+    }
+}
 
 /// The virtual block's KIP-21 sequencing commitment (the next header's `accepted_id_merkle_root`).
-/// Encoded as a one-element sequence; an empty sequence decodes to the zero hash.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
 #[repr(transparent)]
 pub struct SeqCommit(pub Hash);
 
@@ -45,29 +76,34 @@ impl SeqCommit {
     }
 }
 
-impl Serialize for SeqCommit {
+/// Toccata encoded the sequencing commitment as a one-element sequence.
+/// An empty sequence was used for a placeholder during pruning-point import.
+#[derive(Debug, PartialEq, Eq)]
+struct ToccataSeqCommit(Hash);
+
+impl Serialize for ToccataSeqCommit {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(std::iter::once(&self.0))
     }
 }
 
-impl<'de> Deserialize<'de> for SeqCommit {
+impl<'de> Deserialize<'de> for ToccataSeqCommit {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct SeqCommitVisitor;
 
         impl<'de> Visitor<'de> for SeqCommitVisitor {
-            type Value = SeqCommit;
+            type Value = ToccataSeqCommit;
 
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a sequence of at most one seq_commit hash")
             }
 
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SeqCommit, A::Error> {
-                let Some(hash) = seq.next_element::<Hash>()? else { return Ok(SeqCommit::default()) };
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToccataSeqCommit, A::Error> {
+                let Some(hash) = seq.next_element::<Hash>()? else { return Ok(ToccataSeqCommit(Hash::default())) };
                 if seq.next_element::<Hash>()?.is_some() {
                     return Err(A::Error::invalid_length(2, &self));
                 }
-                Ok(SeqCommit(hash))
+                Ok(ToccataSeqCommit(hash))
             }
         }
 
@@ -82,7 +118,7 @@ pub struct VirtualState {
     pub daa_score: u64,
     pub bits: u32,
     pub past_median_time: u64,
-    pub multiset: MuHash,
+    pub utxo_commitment: UtxoCommitment,
     pub utxo_diff: UtxoDiff, // This is the UTXO diff from the selected tip to the virtual. i.e., if this diff is applied on the past UTXO of the selected tip, we'll get the virtual UTXO set.
     pub seq_commit: SeqCommit,
     pub mergeset_rewards: BlockHashMap<BlockRewardData>,
@@ -96,7 +132,7 @@ impl VirtualState {
         daa_score: u64,
         bits: u32,
         past_median_time: u64,
-        multiset: MuHash,
+        utxo_commitment: UtxoCommitment,
         utxo_diff: UtxoDiff,
         seq_commit: SeqCommit,
         mergeset_rewards: BlockHashMap<BlockRewardData>,
@@ -109,7 +145,7 @@ impl VirtualState {
             daa_score,
             bits,
             past_median_time,
-            multiset,
+            utxo_commitment,
             utxo_diff,
             seq_commit,
             mergeset_rewards,
@@ -119,14 +155,19 @@ impl VirtualState {
 
     /// Build the initial virtual state for genesis. `seq_commit` is the genesis block's
     /// sequencing commitment, pre-computed by the caller (the virtual processor).
-    pub fn from_genesis(genesis: &GenesisBlock, ghostdag_data: GhostdagData, seq_commit: SeqCommit) -> Self {
+    pub fn from_genesis(
+        genesis: &GenesisBlock,
+        ghostdag_data: GhostdagData,
+        utxo_commitment: UtxoCommitment,
+        seq_commit: SeqCommit,
+    ) -> Self {
         Self {
             parents: vec![genesis.hash],
             ghostdag_data,
             daa_score: genesis.daa_score,
             bits: genesis.bits,
             past_median_time: genesis.timestamp,
-            multiset: MuHash::new(),
+            utxo_commitment,
             utxo_diff: UtxoDiff::default(), // Virtual diff is initially empty since genesis receives no reward
             seq_commit,
             mergeset_rewards: BlockHashMap::new(),
@@ -150,8 +191,8 @@ impl From<&VirtualState> for VirtualStateStats {
     }
 }
 
-/// Pre-Toccata layout of [`VirtualState`]. Structurally identical to the
-/// live type, except `utxo_diff` decodes through [`PreToccataUtxoDiff`] —
+/// Both legacy layouts store a bare MuHash and a sequence of digests.
+/// Before Toccata, `utxo_diff` decodes through [`PreToccataUtxoDiff`] —
 /// whose inner [`crate::tx::UtxoEntry`]-equivalent has no trailing
 /// `covenant_id: Option<Hash>` field. The EOF-tolerance trick on the live
 /// `UtxoEntry` does not compose inside a `HashMap`, so deserializing a
@@ -164,39 +205,76 @@ impl From<&VirtualState> for VirtualStateStats {
 /// `Vec<Hash>` touch `UtxoEntry` / `UtxoDiff` / `Transaction`).
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
-struct PreToccataVirtualState {
+struct LegacyVirtualState<D, S> {
     parents: Vec<Hash>,
     ghostdag_data: GhostdagData,
     daa_score: u64,
     bits: u32,
     past_median_time: u64,
     multiset: MuHash,
-    utxo_diff: PreToccataUtxoDiff,
-    accepted_id_digests: Vec<Hash>,
+    utxo_diff: D,
+    accepted_id_digests: S,
     mergeset_rewards: BlockHashMap<BlockRewardData>,
     mergeset_non_daa: BlockHashSet,
 }
 
-impl From<PreToccataVirtualState> for VirtualState {
-    fn from(v: PreToccataVirtualState) -> Self {
-        Self {
+type PreToccataVirtualState = LegacyVirtualState<PreToccataUtxoDiff, Vec<Hash>>;
+
+impl From<Vec<Hash>> for SeqCommit {
+    fn from(digests: Vec<Hash>) -> Self {
+        Self::from_legacy_digests(&digests)
+    }
+}
+
+impl From<ToccataSeqCommit> for SeqCommit {
+    fn from(commit: ToccataSeqCommit) -> Self {
+        Self(commit.0)
+    }
+}
+
+/// Keep the shared runtime state in the cache, encoding the Toccata layout
+/// only at the DB boundary. This avoids cloning the virtual UTXO diff.
+#[derive(Clone, Deserialize)]
+#[serde(from = "LegacyVirtualState<UtxoDiff, ToccataSeqCommit>")]
+struct ToccataRow(Arc<VirtualState>);
+
+impl<D: Into<UtxoDiff>, S: Into<SeqCommit>> From<LegacyVirtualState<D, S>> for ToccataRow {
+    fn from(v: LegacyVirtualState<D, S>) -> Self {
+        Self(Arc::new(VirtualState {
             parents: v.parents,
             ghostdag_data: v.ghostdag_data,
             daa_score: v.daa_score,
             bits: v.bits,
             past_median_time: v.past_median_time,
-            multiset: v.multiset,
+            utxo_commitment: UtxoCommitment::MuHash(v.multiset),
             utxo_diff: v.utxo_diff.into(),
-            seq_commit: SeqCommit::from_legacy_digests(&v.accepted_id_digests),
+            seq_commit: v.accepted_id_digests.into(),
             mergeset_rewards: v.mergeset_rewards,
             mergeset_non_daa: v.mergeset_non_daa,
-        }
+        }))
     }
 }
 
-impl From<PreToccataVirtualState> for Arc<VirtualState> {
-    fn from(v: PreToccataVirtualState) -> Self {
-        Arc::new(VirtualState::from(v))
+impl Serialize for ToccataRow {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let v = &self.0;
+        let UtxoCommitment::MuHash(multiset) = &v.utxo_commitment else {
+            return Err(serde::ser::Error::custom("QuHash requires the tagged virtual state layout"));
+        };
+        // Match LegacyVirtualState's field order, including both MuHash factors.
+        (
+            &v.parents,
+            &v.ghostdag_data,
+            v.daa_score,
+            v.bits,
+            v.past_median_time,
+            multiset,
+            &v.utxo_diff,
+            ToccataSeqCommit(v.seq_commit.0),
+            &v.mergeset_rewards,
+            &v.mergeset_non_daa,
+        )
+            .serialize(serializer)
     }
 }
 
@@ -240,14 +318,35 @@ impl LkgVirtualState {
 pub struct VirtualStores {
     pub state: DbVirtualStateStore,
     pub utxo_set: DbUtxoSetStore,
+    pub quhash: kaspa_quhash_store::memory::MemoryQuHashStore,
 }
 
 impl VirtualStores {
-    pub fn new(db: Arc<DB>, lkg_virtual_state: LkgVirtualState, utxoset_cache_policy: CachePolicy) -> Self {
-        Self {
-            state: DbVirtualStateStore::new(db.clone(), lkg_virtual_state),
-            utxo_set: DbUtxoSetStore::new(db, utxoset_cache_policy, DatabaseStorePrefixes::VirtualUtxoset.into()),
+    pub fn new(db: Arc<DB>, lkg_virtual_state: LkgVirtualState, utxoset_cache_policy: CachePolicy, block_version: u16) -> Self {
+        let quhash = block_version == BLOCK_VERSION_PQ;
+        // A new memory backend cannot resume the sink's queue from persisted virtual state.
+        if quhash {
+            assert!(db.get_pinned(tagged_key()).unwrap().is_none(), "cannot reopen QuHash with empty queue stores");
         }
+        Self {
+            state: DbVirtualStateStore::open(db.clone(), lkg_virtual_state, quhash),
+            utxo_set: DbUtxoSetStore::new(db, utxoset_cache_policy, DatabaseStorePrefixes::VirtualUtxoset.into()),
+            quhash: Default::default(),
+        }
+    }
+
+    /// Seed the test backend after the genesis block's DB write. Ordinary
+    /// genesis has no frame. A funded test DAG starts with one creation frame.
+    #[cfg(test)]
+    pub fn init_quhash_genesis(&mut self, genesis: Hash, cursor: Cursor, frame: Option<kaspa_quhash::Frame>) {
+        use kaspa_quhash_store::QuHashStore;
+
+        let mut batch = WriteBatch::default();
+        assert_eq!(cursor.next_seq, u64::from(frame.is_some()));
+        if frame.is_some() {
+            self.quhash.set_active_tail(&mut batch, 0, cursor.tail_hash).unwrap();
+        }
+        self.quhash.insert_block(&mut batch, genesis, cursor, frame).unwrap();
     }
 }
 
@@ -260,42 +359,88 @@ pub trait VirtualStateStore: VirtualStateStoreReader {
     fn set(&mut self, state: Arc<VirtualState>) -> StoreResult<()>;
 }
 
-/// A DB + cache implementation of `VirtualStateStore` trait.
-///
-/// Writes go under the post-Toccata versioned key layout
-/// `[prefix || POST_TOCCATA_VIRTUAL_STATE_VERSION]`. Reads transparently
-/// handle both layouts: when no versioned row is present the unversioned
-/// `[prefix]` row is decoded via [`PreToccataVirtualState`] and converted
-/// to `Arc<VirtualState>` with every nested UTXO entry's `covenant_id`
-/// defaulting to `None`. See `kaspa_database::prelude::CachedDbItem` for
-/// the full semantics.
+fn tagged_key() -> Vec<u8> {
+    let mut key: Vec<u8> = DatabaseStorePrefixes::VirtualState.into();
+    key.push(TAGGED_VIRTUAL_STATE_VERSION);
+    key
+}
+
+/// Fixed-mode networks keep their own row format until the database upgrade.
+#[derive(Clone)]
+enum VirtualStateAccess {
+    Toccata(CachedDbItem<ToccataRow, PreToccataVirtualState>),
+    Tagged(CachedDbItem<Arc<VirtualState>>),
+}
+
+impl VirtualStateAccess {
+    fn read(&self) -> StoreResult<Arc<VirtualState>> {
+        match self {
+            Self::Toccata(access) => Ok(access.read()?.0),
+            Self::Tagged(access) => {
+                let state = access.read()?;
+                if !matches!(state.utxo_commitment, UtxoCommitment::QuHash(_)) {
+                    return Err(StoreError::DataInconsistency("expected a QuHash virtual state".into()));
+                }
+                Ok(state)
+            }
+        }
+    }
+
+    fn write(&mut self, writer: impl DbWriter, state: Arc<VirtualState>) -> StoreResult<()> {
+        match (self, &state.utxo_commitment) {
+            (Self::Toccata(access), UtxoCommitment::MuHash(_)) => access.write(writer, &ToccataRow(state)),
+            (Self::Tagged(access), UtxoCommitment::QuHash(_)) => access.write(writer, &state),
+            _ => Err(StoreError::DataInconsistency("virtual UTXO commitment does not match the configured mode".into())),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DbVirtualStateStore {
     db: Arc<DB>,
-    access: CachedDbItem<Arc<VirtualState>, PreToccataVirtualState>,
+    access: VirtualStateAccess,
     /// The "last known good" virtual state
     lkg_virtual_state: LkgVirtualState,
 }
 
 impl DbVirtualStateStore {
     pub fn new(db: Arc<DB>, lkg_virtual_state: LkgVirtualState) -> Self {
-        let access = CachedDbItem::new_with_version_suffix(
-            db.clone(),
-            DatabaseStorePrefixes::VirtualState.into(),
-            POST_TOCCATA_VIRTUAL_STATE_VERSION,
-            // `None` ⇒ legacy rows live at the unversioned `[prefix]` key.
-            // A future Toccata→post-Toccata-N migration would pass
-            // `Some(POST_TOCCATA_VIRTUAL_STATE_VERSION)` and bump the
-            // current-version constant.
-            None,
-        );
+        Self::open(db, lkg_virtual_state, false)
+    }
+
+    fn open(db: Arc<DB>, lkg_virtual_state: LkgVirtualState, quhash: bool) -> Self {
+        let prefix: Vec<u8> = DatabaseStorePrefixes::VirtualState.into();
+        let access = if quhash {
+            let mut toccata_key = prefix.clone();
+            toccata_key.push(POST_TOCCATA_VIRTUAL_STATE_VERSION);
+            assert!(
+                db.get_pinned(toccata_key).unwrap().is_none() && db.get_pinned(prefix).unwrap().is_none(),
+                "cannot open a MuHash virtual state in QuHash mode"
+            );
+            VirtualStateAccess::Tagged(CachedDbItem::new(db.clone(), tagged_key()))
+        } else {
+            assert!(db.get_pinned(tagged_key()).unwrap().is_none(), "cannot open a tagged virtual state in MuHash mode");
+            // Only MuHash retains the pre-Toccata fallback at the unversioned key.
+            VirtualStateAccess::Toccata(CachedDbItem::new_with_version_suffix(
+                db.clone(),
+                prefix,
+                POST_TOCCATA_VIRTUAL_STATE_VERSION,
+                None,
+            ))
+        };
         // Init the LKG cache from DB store data
-        lkg_virtual_state.store(access.read().optional().unwrap().unwrap_or_default());
+        lkg_virtual_state.store(access.read().optional().unwrap().unwrap_or_else(|| {
+            if quhash {
+                Arc::new(VirtualState { utxo_commitment: UtxoCommitment::genesis(BLOCK_VERSION_PQ), ..Default::default() })
+            } else {
+                Arc::default()
+            }
+        }));
         Self { db, access, lkg_virtual_state }
     }
 
     pub fn clone_with_new_cache(&self) -> Self {
-        Self::new(self.db.clone(), self.lkg_virtual_state.clone())
+        Self::open(self.db.clone(), self.lkg_virtual_state.clone(), matches!(self.access, VirtualStateAccess::Tagged(_)))
     }
 
     pub fn is_initialized(&self) -> StoreResult<bool> {
@@ -307,8 +452,9 @@ impl DbVirtualStateStore {
     }
 
     pub fn set_batch(&mut self, batch: &mut WriteBatch, state: Arc<VirtualState>) -> StoreResult<()> {
-        self.lkg_virtual_state.store(state.clone()); // Keep the LKG cache up-to-date
-        self.access.write(BatchDbWriter::new(batch), &state)
+        self.access.write(BatchDbWriter::new(batch), state.clone())?;
+        self.lkg_virtual_state.store(state);
+        Ok(())
     }
 }
 
@@ -320,14 +466,15 @@ impl VirtualStateStoreReader for DbVirtualStateStore {
 
 impl VirtualStateStore for DbVirtualStateStore {
     fn set(&mut self, state: Arc<VirtualState>) -> StoreResult<()> {
-        self.lkg_virtual_state.store(state.clone()); // Keep the LKG cache up-to-date
-        self.access.write(DirectDbWriter::new(&self.db), &state)
+        self.access.write(DirectDbWriter::new(&self.db), state.clone())?;
+        self.lkg_virtual_state.store(state);
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod seq_commit_tests {
-    //! Encoding compat tests for [`SeqCommit`]: it must be byte-identical to the
+    //! Encoding compat tests for [`ToccataSeqCommit`]: it must be byte-identical to the
     //! one-element `Vec<Hash>` it replaced, and tolerate the empty vector that the
     //! placeholder `VirtualState::default()` used to persist.
     use super::*;
@@ -339,37 +486,37 @@ mod seq_commit_tests {
 
     #[test]
     fn encodes_as_one_element_vec() {
-        let commit = SeqCommit(hash(0x42));
+        let commit = ToccataSeqCommit(hash(0x42));
         let bytes = bincode::serialize(&commit).unwrap();
         assert_eq!(bytes, bincode::serialize(&vec![hash(0x42)]).unwrap());
-        assert_eq!(bincode::deserialize::<SeqCommit>(&bytes).unwrap(), commit);
+        assert_eq!(bincode::deserialize::<ToccataSeqCommit>(&bytes).unwrap(), commit);
     }
 
     #[test]
     fn decodes_one_element_vec() {
         let bytes = bincode::serialize(&vec![hash(0x42)]).unwrap();
-        assert_eq!(bincode::deserialize::<SeqCommit>(&bytes).unwrap(), SeqCommit(hash(0x42)));
+        assert_eq!(bincode::deserialize::<ToccataSeqCommit>(&bytes).unwrap(), ToccataSeqCommit(hash(0x42)));
     }
 
     #[test]
     fn decodes_empty_vec_as_zero_hash() {
         let bytes = bincode::serialize(&Vec::<Hash>::new()).unwrap();
-        assert_eq!(bincode::deserialize::<SeqCommit>(&bytes).unwrap(), SeqCommit::default());
+        assert_eq!(bincode::deserialize::<ToccataSeqCommit>(&bytes).unwrap().0, ZERO_HASH);
         assert_eq!(SeqCommit::default().0, ZERO_HASH);
     }
 
     #[test]
     fn rejects_multi_element_vec() {
         let bytes = bincode::serialize(&vec![hash(1), hash(2)]).unwrap();
-        assert!(bincode::deserialize::<SeqCommit>(&bytes).is_err());
+        assert!(bincode::deserialize::<ToccataSeqCommit>(&bytes).is_err());
     }
 
     #[test]
     fn placeholder_virtual_state_round_trips() {
         // The state written while a pruning point is applied (`..VirtualState::default()`).
-        let state = VirtualState::default();
-        let decoded: VirtualState = bincode::deserialize(&bincode::serialize(&state).unwrap()).unwrap();
-        assert_eq!(decoded.seq_commit, SeqCommit::default());
+        let state = ToccataRow(Arc::default());
+        let decoded: ToccataRow = bincode::deserialize(&bincode::serialize(&state).unwrap()).unwrap();
+        assert_eq!(decoded.0.seq_commit, SeqCommit::default());
     }
 
     #[test]
@@ -404,6 +551,31 @@ mod tests {
         let mut key: Vec<u8> = DatabaseStorePrefixes::VirtualState.into();
         key.push(POST_TOCCATA_VIRTUAL_STATE_VERSION);
         key
+    }
+
+    fn tagged_row_key() -> Vec<u8> {
+        let mut key = legacy_row_key();
+        key.push(2);
+        key
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot reopen QuHash with empty queue stores")]
+    fn fresh_queue_stores_reject_a_persisted_virtual_state() {
+        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let mut stores = VirtualStores::new(db.clone(), LkgVirtualState::default(), CachePolicy::Empty, BLOCK_VERSION_PQ);
+        let state = VirtualState { utxo_commitment: UtxoCommitment::genesis(BLOCK_VERSION_PQ), ..Default::default() };
+        stores.state.set(Arc::new(state)).unwrap();
+        drop(stores);
+        VirtualStores::new(db, LkgVirtualState::default(), CachePolicy::Empty, BLOCK_VERSION_PQ);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot open a MuHash virtual state in QuHash mode")]
+    fn quhash_rejects_a_muhash_database() {
+        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        DbVirtualStateStore::new(db.clone(), LkgVirtualState::default()).set(Arc::default()).unwrap();
+        VirtualStores::new(db, LkgVirtualState::default(), CachePolicy::Empty, BLOCK_VERSION_PQ);
     }
 
     fn pre_toccata_entry(amount: u64, daa: u64, coinbase: bool, spk: &[u8]) -> PreToccataUtxoEntry {
@@ -496,13 +668,16 @@ mod tests {
         );
         let diff = UtxoDiff { add, remove: Default::default() };
 
+        let mut multiset = MuHash::new();
+        multiset.add_element(b"created");
+        multiset.remove_element(b"spent");
         let state = Arc::new(VirtualState {
             parents: vec![Hash::from_bytes([0x99; 32])],
             ghostdag_data: GhostdagData::default(),
             daa_score: 1234,
             bits: 0x1e00ffff,
             past_median_time: 1_710_000_000,
-            multiset: MuHash::new(),
+            utxo_commitment: UtxoCommitment::MuHash(multiset.clone()),
             utxo_diff: diff,
             seq_commit: SeqCommit(Hash::from_bytes([0x10; 32])),
             mergeset_rewards: BlockHashMap::new(),
@@ -511,18 +686,66 @@ mod tests {
 
         store.set(state.clone()).unwrap();
 
-        // The row lives under the versioned key, NOT the legacy one.
-        assert!(db.get_pinned(versioned_row_key()).unwrap().is_some());
+        // Compare against the pre-QuHash field layout, including the unnormalized
+        // numerator and denominator and the one-element sequencing vector.
+        let expected = LegacyVirtualState {
+            parents: state.parents.clone(),
+            ghostdag_data: state.ghostdag_data.clone(),
+            daa_score: state.daa_score,
+            bits: state.bits,
+            past_median_time: state.past_median_time,
+            multiset: multiset.clone(),
+            utxo_diff: state.utxo_diff.clone(),
+            accepted_id_digests: vec![state.seq_commit.0],
+            mergeset_rewards: state.mergeset_rewards.clone(),
+            mergeset_non_daa: state.mergeset_non_daa.clone(),
+        };
+        assert_eq!(&*db.get_pinned(versioned_row_key()).unwrap().unwrap(), bincode::serialize(&expected).unwrap());
         assert!(db.get_pinned(legacy_row_key()).unwrap().is_none());
+        assert!(db.get_pinned(tagged_row_key()).unwrap().is_none());
 
         // Round-trip via a fresh store (forces a DB hit, bypassing any cache).
         let fresh = DbVirtualStateStore::new(db, LkgVirtualState::default());
         let round = fresh.get().unwrap();
+        let UtxoCommitment::MuHash(loaded) = &round.utxo_commitment else { panic!("expected MuHash") };
+        assert_eq!(bincode::serialize(loaded).unwrap(), bincode::serialize(&multiset).unwrap());
+        assert_eq!(round.utxo_commitment.hash(), multiset.finalize());
         assert_eq!(round.daa_score, state.daa_score);
         assert_eq!(round.bits, state.bits);
         assert_eq!(round.seq_commit, state.seq_commit);
         assert_eq!(round.utxo_diff.add.len(), 1);
         let entry = round.utxo_diff.add.values().next().unwrap();
         assert_eq!(entry.covenant_id, Some(Hash::from_bytes([0x5a; 32])));
+    }
+
+    #[test]
+    fn tagged_state_preserves_fixed_size_quhash_and_seq_commit() {
+        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let lkg = LkgVirtualState::default();
+        let mut store = DbVirtualStateStore::open(db.clone(), lkg.clone(), true);
+        let root = Hash::from_bytes([0x11; 32]);
+        let seq_commit = SeqCommit(Hash::from_bytes([0x33; 32]));
+        let state = Arc::new(VirtualState { utxo_commitment: UtxoCommitment::QuHash(root), seq_commit, ..Default::default() });
+        let mut batch = WriteBatch::default();
+        store.set_batch(&mut batch, state.clone()).unwrap();
+        assert!(db.get_pinned(tagged_row_key()).unwrap().is_none());
+        db.write(batch).unwrap();
+        assert!(db.get_pinned(versioned_row_key()).unwrap().is_none());
+        assert!(db.get_pinned(legacy_row_key()).unwrap().is_none());
+
+        let mut expected = 1u32.to_le_bytes().to_vec();
+        expected.extend([0x11; 32]);
+        assert_eq!(bincode::serialize(&state.utxo_commitment).unwrap(), expected);
+        assert_eq!(&bincode::serialize(&UtxoCommitment::default()).unwrap()[..4], &0u32.to_le_bytes());
+        assert_eq!(bincode::serialize(&seq_commit).unwrap(), [0x33; 32]);
+
+        let mut fresh = store.clone_with_new_cache();
+        let round = fresh.get().unwrap();
+        assert!(matches!(round.utxo_commitment, UtxoCommitment::QuHash(hash) if hash == root));
+        assert_eq!(round.seq_commit, seq_commit);
+        assert_eq!(lkg.load().utxo_commitment.hash(), root);
+        assert!(matches!(fresh.set(Arc::default()), Err(StoreError::DataInconsistency(_))));
+        assert!(Arc::ptr_eq(&fresh.get().unwrap(), &round));
+        assert!(Arc::ptr_eq(&lkg.load_full(), &round));
     }
 }

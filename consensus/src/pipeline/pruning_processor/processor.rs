@@ -32,6 +32,7 @@ use kaspa_consensus_core::{
     blockhash::ORIGIN,
     blockstatus::BlockStatus::StatusHeaderOnly,
     config::Config,
+    constants::BLOCK_VERSION,
     pruning::{PruningPointProof, PruningPointTrustedData},
     trusted::ExternalGhostdagData,
     utxo::UtxoAccumulator,
@@ -273,7 +274,8 @@ impl PruningProcessor {
             drop(pruning_meta_write);
         }
 
-        if self.config.enable_sanity_checks {
+        // A QuHash commitment also depends on the retained queue, not just the live UTXO set.
+        if self.config.enable_sanity_checks && self.config.block_version() == BLOCK_VERSION {
             info!("Performing a sanity check that the new UTXO set has the expected UTXO commitment");
             self.assert_utxo_commitment(new_pruning_point);
         }
@@ -484,7 +486,9 @@ impl PruningProcessor {
                 let mut statuses_write = self.statuses_store.write();
 
                 // Prune data related to block bodies and UTXO state
-                self.utxo_multisets_store.delete_batch(&mut batch, current).unwrap();
+                if self.config.block_version() == BLOCK_VERSION {
+                    self.utxo_multisets_store.delete_batch(&mut batch, current).unwrap();
+                }
                 self.utxo_diffs_store.delete_batch(&mut batch, current).unwrap();
                 self.acceptance_data_store.delete_batch(&mut batch, current).unwrap();
                 self.block_transactions_store.delete_batch(&mut batch, current).unwrap();

@@ -1,74 +1,107 @@
 use crate::{MissingKey, QuHashStore};
 use kaspa_quhash::{Cursor, Event, Frame, Hash384, INSPECTIONS_PER_SPEND, QueueReader, SpendDiff, SpendSet};
-use std::{collections::HashMap, sync::Arc};
+use rocksdb::WriteBatch;
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
+};
 
 #[cfg(test)]
 mod tests;
 
-/// Changes from published virtual to a candidate selected parent. Frame bodies
-/// are already stored by block validation. Only the choice of branch changes.
+/// Net changes from the current sink to a candidate selected parent.
+/// Both histories share the frames below `split_seq`. Each suffix stores
+/// only tail hashes, since block validation already stored the frames.
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub struct QueueDiff {
-    virtual_next_seq: u64,
-    // Ordinals below split_seq still follow virtual. The candidate replaces
-    // everything from split_seq onwards with this contiguous suffix.
     split_seq: u64,
-    tails: Vec<Hash384>,
-    // A false entry masks a spend marker still present in virtual.
+    // Sink suffix in detach order. Its last entry is the first frame to restore.
+    detached_tails: Vec<Hash384>,
+    // Candidate suffix in forward order, starting at split_seq.
+    attached_tails: Vec<Hash384>,
+    // Only digests whose membership differs from the sink, with their new value.
     spends: HashMap<Hash384, bool>,
 }
 
 impl QueueDiff {
-    pub fn new(virtual_next_seq: u64) -> Self {
-        Self { virtual_next_seq, split_seq: virtual_next_seq, tails: Vec::new(), spends: HashMap::new() }
+    pub fn new(sink_next_seq: u64) -> Self {
+        Self { split_seq: sink_next_seq, detached_tails: Vec::new(), attached_tails: Vec::new(), spends: HashMap::new() }
     }
 
-    /// Rewind to an earlier cursor, possibly past the current branch point.
-    pub fn truncate_active(&mut self, next_seq: u64) {
-        debug_assert!(next_seq <= self.split_seq.strict_add(self.tails.len() as u64));
-        self.split_seq = self.split_seq.min(next_seq);
-        self.tails.truncate(next_seq.strict_sub(self.split_seq) as usize);
+    fn next_seq(&self) -> u64 {
+        self.split_seq.strict_add(self.attached_tails.len() as u64)
     }
 
-    /// Call once per appended frame. A transition can also append no frame.
-    pub fn append_frame(&mut self, tail_hash: Hash384) {
-        self.tails.push(tail_hash);
+    // Each SpendDiff describes actual changes, so a second edit restores the sink's value.
+    fn set_spent(&mut self, digest: Hash384, spent: bool) {
+        match self.spends.entry(digest) {
+            Entry::Vacant(entry) => {
+                entry.insert(spent);
+            }
+            Entry::Occupied(entry) => {
+                debug_assert_ne!(*entry.get(), spent);
+                entry.remove();
+            }
+        }
     }
 
-    pub fn apply_spends(&mut self, spends: SpendDiff) {
-        self.spends.extend(spends.removed.into_iter().map(|x| (x, false)));
-        self.spends.extend(spends.added.into_iter().map(|x| (x, true)));
+    /// Follow one validated child, extending the shared prefix when we rejoin the sink's history.
+    pub fn attach(&mut self, child: &Cursor, spends: &SpendDiff) {
+        if child.next_seq != self.next_seq() {
+            debug_assert_eq!(child.next_seq, self.next_seq().strict_add(1));
+            if self.attached_tails.is_empty() && self.detached_tails.last() == Some(&child.tail_hash) {
+                self.detached_tails.pop();
+                self.split_seq = child.next_seq;
+            } else {
+                self.attached_tails.push(child.tail_hash);
+            }
+        }
+        for &x in &spends.removed {
+            self.set_spent(x, false);
+        }
+        for &x in &spends.added {
+            self.set_spent(x, true);
+        }
     }
 
-    /// Rewind one block or virtual transition from child to parent. Read the
-    /// retained frames before changing any mappings so a failed read leaves the diff intact.
+    /// Rewind one block from child to parent. Read the retained frames before
+    /// changing any mappings so a failed read leaves the diff intact.
     pub fn detach<S: QuHashStore>(&mut self, store: &S, parent: &Cursor, child: &Cursor) -> Result<(), S::Error> {
-        debug_assert_eq!(child.next_seq, self.split_seq.strict_add(self.tails.len() as u64));
+        debug_assert_eq!(child.next_seq, self.next_seq());
         let spends = QueueView::new(store, self).transition_spends(parent, child)?;
-        self.truncate_active(parent.next_seq);
-        self.spends.extend(spends.added.into_iter().map(|x| (x, false)));
-        self.spends.extend(spends.removed.into_iter().map(|x| (x, true)));
+        if child.next_seq != parent.next_seq {
+            if let Some(tail) = self.attached_tails.pop() {
+                debug_assert_eq!(tail, child.tail_hash);
+            } else {
+                self.detached_tails.push(child.tail_hash);
+                self.split_seq = parent.next_seq;
+            }
+        }
+        for x in spends.added {
+            self.set_spent(x, false);
+        }
+        for x in spends.removed {
+            self.set_spent(x, true);
+        }
         Ok(())
     }
 
     /// Follow a previously validated child of the current candidate.
     pub fn attach_cached<S: QuHashStore>(&mut self, store: &S, parent: &Cursor, child: &Cursor) -> Result<(), S::Error> {
-        debug_assert_eq!(parent.next_seq, self.split_seq.strict_add(self.tails.len() as u64));
+        debug_assert_eq!(parent.next_seq, self.next_seq());
         let spends = QueueView::new(store, self).transition_spends(parent, child)?;
-        if child.next_seq != parent.next_seq {
-            self.append_frame(child.tail_hash);
-        }
-        self.apply_spends(spends);
+        self.attach(child, &spends);
         Ok(())
     }
 
-    /// Stage the winning history in the caller's virtual batch.
-    pub fn write_batch<S: QuHashStore>(self, store: &S, batch: &mut S::Batch) -> Result<(), S::Error> {
+    /// Apply the winning history under the caller's virtual write lock.
+    pub fn write_batch<S: QuHashStore>(self, store: &S, batch: &mut WriteBatch) -> Result<(), S::Error> {
         let mut seq = self.split_seq;
-        for tail in self.tails {
+        for tail in self.attached_tails {
             store.set_active_tail(batch, seq, tail)?;
             seq = seq.strict_add(1);
         }
-        if seq < self.virtual_next_seq {
+        if seq < self.split_seq.strict_add(self.detached_tails.len() as u64) {
             store.truncate_active(batch, seq)?;
         }
         if self.spends.is_empty() {
@@ -164,7 +197,7 @@ impl<'a, S: QuHashStore> QueueView<'a, S> {
         Ok(spends)
     }
 
-    /// Fetch the prefix that [`Queue::apply`](kaspa_quhash::Queue::apply) will inspect for this merge set.
+    /// Fetch the prefix that [`Queue::apply`](kaspa_quhash::Queue::apply) will inspect for this mergeset.
     /// New spends are already marked by the queue before its first inspection.
     pub fn prefetch(mut self, parent: &Cursor, events: &[Event]) -> Result<Self, S::Error> {
         let mut new_spends = SpendSet::new();
@@ -214,7 +247,7 @@ impl<S: QuHashStore> QueueReader for QueueView<'_, S> {
             self.store.active_tail(seq)?
         } else {
             let index = seq.strict_sub(self.diff.split_seq) as usize;
-            *self.diff.tails.get(index).ok_or(MissingKey::ActiveFrame(seq))?
+            *self.diff.attached_tails.get(index).ok_or(MissingKey::ActiveFrame(seq))?
         };
         self.store.frame(seq, tail)
     }

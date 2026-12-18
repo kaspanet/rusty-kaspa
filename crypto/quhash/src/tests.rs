@@ -73,7 +73,7 @@ fn frame_link_and_cursor_commitment_vectors() {
     let full = Cursor { tail_hash: tail, length: 129, frame_count: 1, next_seq: 1, ..initial };
     assert_eq!(full.commitment(), Hash::from_bytes(hex!("dccac8b98888c08cbe9270f976f7ff94761fe768518d135caff21b0628de7711")));
 
-    // The same events split across two merge sets produce two links.
+    // The same events split across two mergesets produce two links.
     let first = link_frame(&initial.tail_hash, 64, &frame_root(&events[..64]).unwrap());
     let second = link_frame(&first, 65, &frame_root(&events[64..]).unwrap());
     let split = Cursor { tail_hash: second, frame_count: 2, next_seq: 2, ..full };

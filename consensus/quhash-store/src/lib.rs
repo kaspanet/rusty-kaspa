@@ -1,8 +1,9 @@
-//! A validated block owns a cursor and may append an immutable frame. Only
-//! virtual selects the active frame at each ordinal and updates the spend set.
+//! A validated block owns a cursor and may append an immutable frame.
+//! Active frame mappings and the spend set follow the selected chain up to the sink.
 
 use kaspa_hashes::Hash;
 use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff};
+use rocksdb::WriteBatch;
 use std::sync::Arc;
 
 mod view;
@@ -21,11 +22,10 @@ pub enum MissingKey {
     ActiveFrame(u64),
 }
 
-/// Reads see committed rows. The caller stages writes in its own batch and
-/// publishes them together with the corresponding block or virtual state.
+/// Persistent writes share the block or virtual state's RocksDB batch.
+/// Callers synchronize access to in-memory state, which may change immediately.
 pub trait QuHashStore {
     type Error: From<MissingKey>;
-    type Batch;
 
     /// A missing cursor, frame or active mapping is an error.
     fn block_cursor(&self, block: Hash) -> Result<Cursor, Self::Error>;
@@ -40,18 +40,16 @@ pub trait QuHashStore {
     /// One answer per digest in input order, including repeats.
     fn is_spent_batch(&self, digests: &[Hash384]) -> Result<Vec<bool>, Self::Error>;
 
-    /// Store the block's cursor even when its merge set appended no frame.
-    fn insert_block(&self, batch: &mut Self::Batch, block: Hash, cursor: Cursor, frame: Option<Frame>) -> Result<(), Self::Error>;
-    fn delete_block(&self, batch: &mut Self::Batch, block: Hash) -> Result<(), Self::Error>;
+    /// Store the block's cursor even when its mergeset appended no frame.
+    fn insert_block(&self, batch: &mut WriteBatch, block: Hash, cursor: Cursor, frame: Option<Frame>) -> Result<(), Self::Error>;
+    fn delete_block(&self, batch: &mut WriteBatch, block: Hash) -> Result<(), Self::Error>;
 
-    /// Virtual can append its own frame without a corresponding block.
-    fn insert_frame(&self, batch: &mut Self::Batch, seq: u64, tail_hash: Hash384, frame: Frame) -> Result<(), Self::Error>;
-    fn set_active_tail(&self, batch: &mut Self::Batch, seq: u64, tail_hash: Hash384) -> Result<(), Self::Error>;
-    fn apply_spends(&self, batch: &mut Self::Batch, spends: SpendDiff) -> Result<(), Self::Error>;
+    fn set_active_tail(&self, batch: &mut WriteBatch, seq: u64, tail_hash: Hash384) -> Result<(), Self::Error>;
+    fn apply_spends(&self, batch: &mut WriteBatch, spends: SpendDiff) -> Result<(), Self::Error>;
 
     /// Drop mappings at and above `next_seq` on a reorg. Retain the frames.
-    fn truncate_active(&self, batch: &mut Self::Batch, next_seq: u64) -> Result<(), Self::Error>;
+    fn truncate_active(&self, batch: &mut WriteBatch, next_seq: u64) -> Result<(), Self::Error>;
 
     /// Reclaim all frame variants and mappings strictly below the safe ordinal.
-    fn prune_below(&self, batch: &mut Self::Batch, first_seq: u64) -> Result<(), Self::Error>;
+    fn prune_below(&self, batch: &mut WriteBatch, first_seq: u64) -> Result<(), Self::Error>;
 }

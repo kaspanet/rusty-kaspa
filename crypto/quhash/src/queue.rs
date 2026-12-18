@@ -24,7 +24,7 @@ pub trait QueueReader {
 /// A digest leaves the set as soon as its creation reaches the head.
 pub type SpendSet = HashSet<Hash384>;
 
-/// Net changes to the parent's spend set over one merge set.
+/// Net changes to the parent's spend set over one mergeset.
 #[derive(Default)]
 pub struct SpendDiff {
     pub added: SpendSet,
@@ -38,7 +38,7 @@ impl SpendDiff {
 
     /// Consume the spend marker, if any, when its creation reaches the head.
     fn consume<R: QueueReader>(&mut self, digest: &Hash384, parent: &R) -> Result<bool, R::Error> {
-        // A marker added and consumed in this merge set needs no persistent edit.
+        // A marker added and consumed in this mergeset needs no persistent edit.
         if self.added.remove(digest) {
             return Ok(true);
         }
@@ -50,14 +50,14 @@ impl SpendDiff {
     }
 }
 
-/// The result of one merge-set transition.
+/// The result of one mergeset transition.
 pub struct QueueUpdate {
     pub cursor: Cursor,
     pub frame: Option<Frame>,
     pub spends: SpendDiff,
 }
 
-/// A single merge set in progress. The cursor initially covers the entire active
+/// A single mergeset in progress. The cursor initially covers the entire active
 /// queue at the selected parent, across all retained frames. As the head advances,
 /// the cursor tracks the unconsumed suffix of this inherited queue. New events
 /// and rotations accumulate in the pending tail.
@@ -74,17 +74,17 @@ impl<'a, R: QueueReader> Queue<'a, R> {
         Self { reader, cursor: parent, head: None, pending_events: Vec::new(), spends: SpendDiff::default() }
     }
 
-    /// Apply the net UTXO events of one merge set in consensus order.
+    /// Apply the net UTXO events of one mergeset in consensus order.
     /// Each UTXO is created once and spent at most once. The caller must omit
-    /// both events for outputs created and spent within this merge set, so
+    /// both events for outputs created and spent within this mergeset, so
     /// each digest occurs at most once in `events`.
     ///
     /// All spends are known before rotation, so a creation spent later in
-    /// this merge set is dropped as soon as it reaches the head.
+    /// this mergeset is dropped as soon as it reaches the head.
     /// A failed read discards the whole update.
     pub fn apply(mut self, events: &[Event]) -> Result<QueueUpdate, R::Error> {
         // Mark all spends up front so processing -a does not rotate an inherited +b
-        // when -b appears later in the merge set.
+        // when -b appears later in the mergeset.
         for &event in events {
             if let Event::Spend(digest) = event {
                 self.spends.mark(digest);

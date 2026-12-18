@@ -15,7 +15,7 @@ pub fn hash_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Hash384 {
     hasher.finalize()
 }
 
-/// Keep the outpoint alongside the event until the merge-set diff is complete.
+/// Keep the outpoint alongside the event until the mergeset diff is complete.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HashedEvent {
     outpoint: TransactionOutpoint,
@@ -47,11 +47,11 @@ pub fn transaction_events(tx: &impl VerifiableTransaction, pov_daa_score: u64) -
 }
 
 /// Return the net events for [`kaspa_quhash::Queue::apply`], preserving consensus order.
-/// `events` and `diff` must cover the same accepted transactions in a single merge set.
-/// Within that merge set each outpoint is created at most once and spent at most once.
+/// `events` and `diff` must cover the same accepted transactions in a single mergeset.
+/// Within that mergeset each outpoint is created at most once and spent at most once.
 pub fn net_events(events: Vec<HashedEvent>, diff: &UtxoDiff) -> Vec<Event> {
     let len = diff.add.len() + diff.remove.len();
-    // Only outputs created and spent in this merge set can reduce the event count.
+    // Only outputs created and spent in this mergeset can reduce the event count.
     if events.len() == len {
         return events.into_iter().map(|e| e.event).collect();
     }

@@ -32,7 +32,7 @@ use crate::{
             tips::{DbTipsStore, TipsStoreReader},
             utxo_diffs::{DbUtxoDiffsStore, UtxoDiffsStoreReader},
             utxo_multisets::{DbUtxoMultisetsStore, UtxoMultisetsStoreReader},
-            virtual_state::{LkgVirtualState, SeqCommit, VirtualState, VirtualStateStoreReader, VirtualStores},
+            virtual_state::{LkgVirtualState, SeqCommit, UtxoCommitment, VirtualState, VirtualStateStoreReader, VirtualStores},
         },
     },
     params::Params,
@@ -55,6 +55,7 @@ use kaspa_consensus_core::{
     blockstatus::BlockStatus::{StatusDisqualifiedFromChain, StatusUTXOValid},
     coinbase::MinerData,
     config::genesis::GenesisBlock,
+    constants::BLOCK_VERSION_PQ,
     header::Header,
     merkle::calc_hash_merkle_root,
     mining_rules::MiningRules,
@@ -78,6 +79,8 @@ use kaspa_database::prelude::{StoreError, StoreResultExt, StoreResultUnitExt};
 use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
 use kaspa_notify::{events::EventType, notifier::Notify};
+use kaspa_quhash::{Cursor, Queue, QueueUpdate};
+use kaspa_quhash_store::{QuHashStore, QueueDiff, QueueView};
 use kaspa_smt_store::processor::SmtReadBounds;
 use once_cell::unsync::Lazy;
 
@@ -176,6 +179,46 @@ pub struct VirtualStateProcessor {
 
     // Mining Rule
     _mining_rules: Arc<MiningRules>,
+}
+
+/// Both diffs follow the same candidate selected parent throughout sink search.
+/// The UTXO diff starts at virtual, while the queue diff starts at its sink.
+#[derive(Default)]
+pub(super) struct VirtualDiff {
+    pub(super) utxos: UtxoDiff,
+    queue: Option<QueueDiff>,
+}
+
+impl VirtualDiff {
+    /// Start sink search at virtual's selected parent without changing the stores.
+    /// Reverse virtual's UTXO diff. The active frames and spend markers already
+    /// represent the sink, so the queue diff starts empty at the sink's next ordinal.
+    pub(super) fn to_sink(stores: &VirtualStores, state: &VirtualState) -> Self {
+        let queue = match &state.utxo_commitment {
+            UtxoCommitment::MuHash(_) => None,
+            UtxoCommitment::QuHash(_) => {
+                let sink = stores.quhash.block_cursor(state.ghostdag_data.selected_parent).unwrap();
+                Some(QueueDiff::new(sink.next_seq))
+            }
+        };
+        Self { utxos: state.utxo_diff.clone().to_reversed(), queue }
+    }
+}
+
+/// A mergeset result. Keep the frame and spend changes private until verification succeeds.
+#[allow(clippy::large_enum_variant)]
+enum CommitmentUpdate {
+    MuHash(MuHash),
+    QuHash(QueueUpdate),
+}
+
+impl CommitmentUpdate {
+    fn finalize(&mut self) -> Hash {
+        match self {
+            Self::MuHash(multiset) => multiset.finalize(),
+            Self::QuHash(update) => update.cursor.commitment(),
+        }
+    }
 }
 
 impl VirtualStateProcessor {
@@ -307,14 +350,13 @@ impl VirtualStateProcessor {
             .collect_vec();
         drop(prune_guard);
         let prev_sink = prev_state.ghostdag_data.selected_parent;
-        let mut accumulated_diff = prev_state.utxo_diff.clone().to_reversed();
+        let mut accumulated_diff = VirtualDiff::to_sink(&virtual_read, &prev_state);
 
         let (new_sink, virtual_parent_candidates) =
             self.sink_search_algorithm(&virtual_read, &mut accumulated_diff, prev_sink, tips, finality_point, pruning_point);
         let (virtual_parents, virtual_ghostdag_data) = self.pick_virtual_parents(new_sink, virtual_parent_candidates, pruning_point);
         assert_eq!(virtual_ghostdag_data.selected_parent, new_sink);
 
-        let sink_multiset = self.utxo_multisets_store.get(new_sink).unwrap();
         let chain_path = self.dag_traversal_manager.calculate_chain_path(prev_sink, new_sink, None);
         let sink_ghostdag_data = Lazy::new(|| self.ghostdag_store.get_data(new_sink).unwrap());
         // Cache the DAA and Median time windows of the sink for future use, as well as prepare for virtual's window calculations
@@ -325,7 +367,6 @@ impl VirtualStateProcessor {
                 virtual_read,
                 virtual_parents,
                 virtual_ghostdag_data,
-                sink_multiset,
                 &mut accumulated_diff,
                 &chain_path,
             )
@@ -346,7 +387,7 @@ impl VirtualStateProcessor {
         self.pruning_sender.send(PruningProcessingMessage::Process { sink_ghostdag_data: compact_sink_ghostdag_data }).unwrap();
 
         // Emit notifications
-        let accumulated_diff = Arc::new(accumulated_diff);
+        let accumulated_diff = Arc::new(accumulated_diff.utxos);
         let virtual_parents = Arc::new(new_virtual_state.parents.clone());
         self.notification_root
             .notify(Notification::NewBlockTemplate(NewBlockTemplateNotification {}))
@@ -386,11 +427,11 @@ impl VirtualStateProcessor {
     }
 
     /// Calculates the UTXO state of `to` starting from the state of `from`.
-    /// The provided `diff` is assumed to initially hold the UTXO diff of `from` from virtual.
+    /// Both parts of `diff` must initially describe the state at `from`.
     /// The function returns the top-most UTXO-valid block on `chain(to)` which is ideally
     /// `to` itself (with the exception of returning `from` if `to` is already known to be UTXO disqualified).
-    /// When returning it is guaranteed that `diff` holds the diff of the returned block from virtual
-    fn calculate_utxo_state_relatively(&self, stores: &VirtualStores, diff: &mut UtxoDiff, from: Hash, to: Hash) -> Hash {
+    /// On return, both parts of `diff` describe the state at the returned block.
+    fn calculate_utxo_state_relatively(&self, stores: &VirtualStores, diff: &mut VirtualDiff, from: Hash, to: Hash) -> Hash {
         // Avoid reorging if disqualified status is already known
         if self.statuses_store.read().get(to).unwrap() == StatusDisqualifiedFromChain {
             return from;
@@ -407,7 +448,13 @@ impl VirtualStateProcessor {
 
             let mergeset_diff = self.utxo_diffs_store.get(current).unwrap();
             // Apply the diff in reverse
-            diff.with_diff_in_place(&mergeset_diff.as_reversed()).unwrap();
+            diff.utxos.with_diff_in_place(&mergeset_diff.as_reversed()).unwrap();
+            if let Some(queue) = &mut diff.queue {
+                let parent = self.reachability_service.get_chain_parent(current);
+                let parent_cursor = stores.quhash.block_cursor(parent).unwrap();
+                let cursor = stores.quhash.block_cursor(current).unwrap();
+                queue.detach(&stores.quhash, &parent_cursor, &cursor).unwrap();
+            }
         }
 
         let split_point = split_point.expect("chain iterator was expected to reach the reorg split point");
@@ -434,7 +481,12 @@ impl VirtualStateProcessor {
 
             match self.utxo_diffs_store.get(current) {
                 Ok(mergeset_diff) => {
-                    diff.with_diff_in_place(mergeset_diff.deref()).unwrap();
+                    diff.utxos.with_diff_in_place(mergeset_diff.deref()).unwrap();
+                    if let Some(queue) = &mut diff.queue {
+                        let parent_cursor = stores.quhash.block_cursor(selected_parent).unwrap();
+                        let cursor = stores.quhash.block_cursor(current).unwrap();
+                        queue.attach_cached(&stores.quhash, &parent_cursor, &cursor).unwrap();
+                    }
                     diff_point = current;
                 }
                 Err(StoreError::KeyNotFound(_)) => {
@@ -447,14 +499,13 @@ impl VirtualStateProcessor {
                     let mergeset_data = self.ghostdag_store.get_data(current).unwrap();
                     let pov_daa_score = header.daa_score;
 
-                    let selected_parent_multiset_hash = self.utxo_multisets_store.get(selected_parent).unwrap();
-                    let selected_parent_utxo_view = (&stores.utxo_set).compose(&*diff);
+                    let selected_parent_utxo_view = (&stores.utxo_set).compose(&diff.utxos);
 
                     let mut ctx = UtxoProcessingContext::new(mergeset_data.into());
 
-                    let mut multiset_hash = selected_parent_multiset_hash;
-                    self.calculate_utxo_state(&mut ctx, &mut multiset_hash, &selected_parent_utxo_view, pov_daa_score);
-                    let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header, multiset_hash.finalize());
+                    let mut update =
+                        self.calculate_commitment(&mut ctx, &selected_parent_utxo_view, stores, diff, header.version, pov_daa_score);
+                    let res = self.verify_expected_utxo_state(&mut ctx, &selected_parent_utxo_view, &header, update.finalize());
 
                     match res {
                         Err(rule_error) => {
@@ -466,7 +517,10 @@ impl VirtualStateProcessor {
                             debug!("VIRTUAL PROCESSOR, UTXO validated for {current}");
 
                             // Accumulate the diff
-                            diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
+                            diff.utxos.with_diff_in_place(&ctx.mergeset_diff).unwrap();
+                            if let CommitmentUpdate::QuHash(update) = &update {
+                                diff.queue.as_mut().expect("QuHash candidate").attach(&update.cursor, &update.spends);
+                            }
                             // Update the diff point
                             diff_point = current;
                             // Count lane updates from verified chain blocks
@@ -475,9 +529,10 @@ impl VirtualStateProcessor {
                             }
                             // Commit UTXO + SMT data for current chain block
                             self.commit_utxo_state(
+                                stores,
                                 current,
                                 ctx.mergeset_diff,
-                                multiset_hash,
+                                update,
                                 ctx.mergeset_acceptance_data,
                                 ctx.pruning_sample_from_pov.expect("verified"),
                                 smt_build,
@@ -501,19 +556,48 @@ impl VirtualStateProcessor {
         diff_point
     }
 
+    fn calculate_commitment(
+        &self,
+        ctx: &mut UtxoProcessingContext,
+        selected_parent_utxo_view: &(impl UtxoView + Sync),
+        stores: &VirtualStores,
+        diff: &VirtualDiff,
+        block_version: u16,
+        pov_daa_score: u64,
+    ) -> CommitmentUpdate {
+        let selected_parent = ctx.selected_parent();
+        if block_version == BLOCK_VERSION_PQ {
+            let cursor = stores.quhash.block_cursor(selected_parent).unwrap();
+            let events = self.calculate_quhash_events(ctx, selected_parent_utxo_view, pov_daa_score);
+            let view = QueueView::new(&stores.quhash, diff.queue.as_ref().expect("QuHash candidate"));
+            let view = view.prefetch(&cursor, &events).unwrap();
+            let update = self.thread_pool.install(|| Queue::new(cursor, &view).apply(&events)).unwrap();
+            CommitmentUpdate::QuHash(update)
+        } else {
+            let mut multiset = self.utxo_multisets_store.get(selected_parent).unwrap();
+            self.calculate_utxo_state(ctx, &mut multiset, selected_parent_utxo_view, pov_daa_score);
+            CommitmentUpdate::MuHash(multiset)
+        }
+    }
+
     fn commit_utxo_state(
         &self,
+        stores: &VirtualStores,
         current: Hash,
         mergeset_diff: UtxoDiff,
-        multiset: MuHash,
+        update: CommitmentUpdate,
         acceptance_data: AcceptanceData,
         pruning_sample_from_pov: Hash,
         smt_build: Option<kaspa_smt_store::processor::SmtBuild>,
         blue_score: u64,
     ) {
         let mut batch = WriteBatch::default();
+        // A reader finding a cached UTXO diff also expects the block's commitment to be available.
+        match update {
+            CommitmentUpdate::MuHash(multiset) => self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap(),
+            CommitmentUpdate::QuHash(update) => stores.quhash.insert_block(&mut batch, current, update.cursor, update.frame).unwrap(),
+        }
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
-        self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap();
         self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
         // Note we call idempotent since this field can be populated during IBD with headers proof
         self.pruning_samples_store.insert_batch(&mut batch, current, pruning_sample_from_pov).idempotent().unwrap();
@@ -537,17 +621,11 @@ impl VirtualStateProcessor {
         virtual_read: RwLockUpgradableReadGuard<'_, VirtualStores>,
         virtual_parents: Vec<Hash>,
         virtual_ghostdag_data: GhostdagData,
-        selected_parent_multiset: MuHash,
-        accumulated_diff: &mut UtxoDiff,
+        accumulated_diff: &mut VirtualDiff,
         chain_path: &ChainPath,
     ) -> Result<Arc<VirtualState>, RuleError> {
-        let new_virtual_state = self.calculate_virtual_state(
-            &virtual_read,
-            virtual_parents,
-            virtual_ghostdag_data,
-            selected_parent_multiset,
-            accumulated_diff,
-        )?;
+        let new_virtual_state =
+            self.calculate_virtual_state(&virtual_read, virtual_parents, virtual_ghostdag_data, accumulated_diff)?;
         self.commit_virtual_state(virtual_read, new_virtual_state.clone(), accumulated_diff, chain_path);
         Ok(new_virtual_state)
     }
@@ -557,10 +635,9 @@ impl VirtualStateProcessor {
         virtual_stores: &VirtualStores,
         virtual_parents: Vec<Hash>,
         virtual_ghostdag_data: GhostdagData,
-        selected_parent_multiset: MuHash,
-        accumulated_diff: &mut UtxoDiff,
+        accumulated_diff: &mut VirtualDiff,
     ) -> Result<Arc<VirtualState>, RuleError> {
-        let selected_parent_utxo_view = (&virtual_stores.utxo_set).compose(&*accumulated_diff);
+        let selected_parent_utxo_view = (&virtual_stores.utxo_set).compose(&accumulated_diff.utxos);
         let mut ctx = UtxoProcessingContext::new((&virtual_ghostdag_data).into());
 
         // Calc virtual DAA score, difficulty bits and past median time
@@ -569,11 +646,22 @@ impl VirtualStateProcessor {
         let virtual_past_median_time = self.window_manager.calc_past_median_time(&virtual_ghostdag_data)?.0;
 
         // Calc virtual UTXO state relative to selected parent
-        let mut multiset_hash = selected_parent_multiset;
-        self.calculate_utxo_state(&mut ctx, &mut multiset_hash, &selected_parent_utxo_view, virtual_daa_window.daa_score);
+        let update = self.calculate_commitment(
+            &mut ctx,
+            &selected_parent_utxo_view,
+            virtual_stores,
+            accumulated_diff,
+            self.block_version,
+            virtual_daa_window.daa_score,
+        );
 
-        // Update the accumulated diff
-        accumulated_diff.with_diff_in_place(&ctx.mergeset_diff).unwrap();
+        // Only the UTXO set advances past the sink. Virtual's mergeset can change
+        // repeatedly at the same sink, and templates only need its commitment.
+        accumulated_diff.utxos.with_diff_in_place(&ctx.mergeset_diff).unwrap();
+        let commitment = match update {
+            CommitmentUpdate::MuHash(multiset) => UtxoCommitment::MuHash(multiset),
+            CommitmentUpdate::QuHash(update) => UtxoCommitment::QuHash(update.cursor.commitment()),
+        };
 
         // Compute the virtual's seq_commit. Its SmtBuild is ephemeral - only chain blocks persist SMT state.
         let seq_commit = SeqCommit(self.compute_seq_commit(&ctx, &virtual_ghostdag_data, virtual_daa_window.daa_score));
@@ -584,7 +672,7 @@ impl VirtualStateProcessor {
             virtual_daa_window.daa_score,
             virtual_bits,
             virtual_past_median_time,
-            multiset_hash,
+            commitment,
             ctx.mergeset_diff,
             seq_commit,
             ctx.mergeset_rewards,
@@ -921,7 +1009,7 @@ impl VirtualStateProcessor {
         &self,
         virtual_read: RwLockUpgradableReadGuard<'_, VirtualStores>,
         new_virtual_state: Arc<VirtualState>,
-        accumulated_diff: &UtxoDiff,
+        accumulated_diff: &mut VirtualDiff,
         chain_path: &ChainPath,
     ) {
         let mut batch = WriteBatch::default();
@@ -929,7 +1017,11 @@ impl VirtualStateProcessor {
         let mut selected_chain_write = self.selected_chain_store.write();
 
         // Apply the accumulated diff to the virtual UTXO set
-        virtual_write.utxo_set.write_diff_batch(&mut batch, accumulated_diff).unwrap();
+        virtual_write.utxo_set.write_diff_batch(&mut batch, &accumulated_diff.utxos).unwrap();
+
+        if let Some(diff) = accumulated_diff.queue.take() {
+            diff.write_batch(&virtual_write.quhash, &mut batch).unwrap();
+        }
 
         // Update virtual state
         virtual_write.state.set_batch(&mut batch, new_virtual_state.clone()).unwrap();
@@ -977,14 +1069,13 @@ impl VirtualStateProcessor {
 
     /// Searches for the next valid sink block (SINK = Virtual selected parent). The search is performed
     /// in the inclusive past of `tips`.
-    /// The provided `diff` is assumed to initially hold the UTXO diff of `prev_sink` from virtual.
-    /// The function returns with `diff` being the diff of the new sink from previous virtual.
+    /// The provided `diff` initially describes `prev_sink`. It follows the search and ends at the new sink.
     /// In addition to the found sink the function also returns a queue of additional virtual
     /// parent candidates ordered in descending blue work order.
     pub(super) fn sink_search_algorithm(
         &self,
         stores: &VirtualStores,
-        diff: &mut UtxoDiff,
+        diff: &mut VirtualDiff,
         prev_sink: Hash,
         tips: Vec<Hash>,
         finality_point: Hash,
@@ -1438,7 +1529,7 @@ impl VirtualStateProcessor {
         assert_eq!(virtual_state.ghostdag_data.selected_parent, parents_by_level.get(0).unwrap()[0]);
         let hash_merkle_root = calc_hash_merkle_root(txs.iter());
 
-        let utxo_commitment = virtual_state.multiset.clone().finalize();
+        let utxo_commitment = virtual_state.utxo_commitment.hash();
         // Past median time is the exclusive lower bound for valid block time, so we increase by 1 to get the valid min
         let min_block_time = virtual_state.past_median_time + 1;
 
@@ -1494,8 +1585,24 @@ impl VirtualStateProcessor {
     /// Initializes UTXO state of genesis and points virtual at genesis.
     /// Note that pruning point-related stores are initialized by `init`
     pub fn process_genesis(self: &Arc<Self>) {
-        // Write the UTXO state of genesis
-        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), MuHash::new(), AcceptanceData::default(), ZERO_HASH, None, 0);
+        // Genesis has its own header version. The first ordinary block determines the accumulator.
+        let commitment = UtxoCommitment::genesis(self.block_version);
+        let update = match &commitment {
+            UtxoCommitment::MuHash(multiset) => CommitmentUpdate::MuHash(multiset.clone()),
+            UtxoCommitment::QuHash(_) => {
+                CommitmentUpdate::QuHash(QueueUpdate { cursor: Cursor::initial(), frame: None, spends: Default::default() })
+            }
+        };
+        self.commit_utxo_state(
+            &self.virtual_stores.read(),
+            self.genesis.hash,
+            UtxoDiff::default(),
+            update,
+            AcceptanceData::default(),
+            ZERO_HASH,
+            None,
+            0,
+        );
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();
@@ -1510,8 +1617,8 @@ impl VirtualStateProcessor {
         let seq_commit = self.compute_genesis_seq_commit(&ghostdag_data);
         self.commit_virtual_state(
             self.virtual_stores.upgradable_read(),
-            Arc::new(VirtualState::from_genesis(&self.genesis, ghostdag_data, seq_commit)),
-            &Default::default(),
+            Arc::new(VirtualState::from_genesis(&self.genesis, ghostdag_data, commitment, seq_commit)),
+            &mut VirtualDiff::default(),
             &Default::default(),
         );
     }
@@ -1522,6 +1629,9 @@ impl VirtualStateProcessor {
         new_pruning_point: Hash,
         mut imported_utxo_multiset: MuHash,
     ) -> PruningImportResult<()> {
+        if self.block_version == BLOCK_VERSION_PQ {
+            return Err(PruningImportError::QuHashImportUnsupported);
+        }
         info!("Importing the UTXO set of the pruning point {}", new_pruning_point);
         let consensus_pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
         if new_pruning_point != consensus_pruning_point {
@@ -1586,7 +1696,7 @@ impl VirtualStateProcessor {
             // Submit partial UTXO state for the pruning point.
             // Note we only have and need the multiset; acceptance data and utxo-diff are irrelevant.
             let mut batch = WriteBatch::default();
-            self.utxo_multisets_store.set_batch(&mut batch, new_pruning_point, imported_utxo_multiset.clone()).unwrap();
+            self.utxo_multisets_store.set_batch(&mut batch, new_pruning_point, imported_utxo_multiset).unwrap();
 
             let statuses_write = self.statuses_store.set_batch(&mut batch, new_pruning_point, StatusUTXOValid).unwrap();
             self.db.write(batch).unwrap();
@@ -1601,8 +1711,7 @@ impl VirtualStateProcessor {
             virtual_read,
             virtual_parents,
             virtual_ghostdag_data,
-            imported_utxo_multiset.clone(),
-            &mut UtxoDiff::default(),
+            &mut VirtualDiff::default(),
             &ChainPath::default(),
         )?;
 

@@ -1,4 +1,4 @@
-//! QuHash commits to an ordered sequence of frames, one per nonempty merge-set update.
+//! QuHash commits to an ordered sequence of frames, one per nonempty mergeset update.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
@@ -23,9 +23,10 @@ pub const EMPTY_QUHASH: Hash = Hash::from_bytes([
 ]);
 
 /// Internal QuHash digest. Only the block header commitment uses a 32-byte hash.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
-pub struct Hash384([u8; 48]);
+pub struct Hash384(#[cfg_attr(feature = "serde", serde(with = "serde_with::As::<[serde_with::Same; 48]>"))] [u8; 48]);
 
 impl Hash384 {
     pub const fn from_bytes(bytes: [u8; 48]) -> Self {
@@ -203,6 +204,7 @@ impl Frame {
 /// The following invariant holds over the retained frames.
 ///
 /// `length + skip = sum(frame.events.len())`
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cursor {
     pub head_hash: Hash384,

@@ -175,12 +175,35 @@ impl Consensus {
         creation_timestamp: u64,
         mining_rules: Arc<MiningRules>,
     ) -> Self {
+        // Only TestConsensus with a fresh temporary DB can use the in-memory queue.
+        assert_eq!(config.block_version(), BLOCK_VERSION, "QuHash requires persistent queue stores");
+        Self::new_inner(
+            db,
+            config,
+            pruning_lock,
+            notification_root,
+            counters,
+            tx_script_cache_counters,
+            creation_timestamp,
+            mining_rules,
+        )
+    }
+
+    fn new_inner(
+        db: Arc<DB>,
+        config: Arc<Config>,
+        pruning_lock: SessionLock,
+        notification_root: Arc<ConsensusNotificationRoot>,
+        counters: Arc<ProcessingCounters>,
+        tx_script_cache_counters: Arc<TxScriptCacheCounters>,
+        creation_timestamp: u64,
+        mining_rules: Arc<MiningRules>,
+    ) -> Self {
         let params = &config.params;
         let perf_params = &config.perf;
         let is_consensus_exiting: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
-        // Until virtual processing supports QuHash, never build a version 3 block with MuHash.
-        assert_eq!(params.block_version(), BLOCK_VERSION, "QuHash virtual processing is not yet available");
+        assert!(params.block_version() == BLOCK_VERSION || config.process_genesis, "in-memory QuHash must start from genesis");
 
         //
         // Storage layer
@@ -1139,14 +1162,21 @@ impl ConsensusApi for Consensus {
         trusted_set: &[TrustedBlock],
         header_only_chain_segment: &[Arc<Header>],
     ) -> PruningImportResult<()> {
+        if self.config.block_version() != BLOCK_VERSION {
+            return Err(PruningImportError::QuHashImportUnsupported);
+        }
         self.services.pruning_proof_manager.apply_proof(proof, trusted_set, header_only_chain_segment)
     }
 
     fn import_pruning_points(&self, pruning_points: PruningPointsList) -> PruningImportResult<()> {
+        if self.config.block_version() != BLOCK_VERSION {
+            return Err(PruningImportError::QuHashImportUnsupported);
+        }
         self.services.pruning_proof_manager.import_pruning_points(&pruning_points)
     }
 
     fn append_imported_pruning_point_utxos(&self, utxoset_chunk: &[(TransactionOutpoint, UtxoEntry)], current_multiset: &mut MuHash) {
+        assert_eq!(self.config.block_version(), BLOCK_VERSION, "QuHash pruning-point import requires a queue snapshot");
         let mut pruning_meta_write = self.pruning_meta_stores.write();
         pruning_meta_write.utxo_set.write_many(utxoset_chunk).unwrap();
 
