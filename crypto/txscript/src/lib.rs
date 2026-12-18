@@ -2125,6 +2125,56 @@ mod tests {
     }
 
     #[test]
+    fn test_sphincs_plus_charges_by_parameter_set_before_verification() -> ScriptBuilderResult<()> {
+        use SphincsPlusParameterSet::*;
+
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        for (parameter_set, cost) in [
+            (Sha2_128s, 200_000),
+            (Shake128s, 746_002),
+            (Sha2_128f, 563_535),
+            (Shake128f, 2_265_927),
+            (Sha2_192s, 350_030),
+            (Shake192s, 1_118_731),
+            (Sha2_192f, 920_159),
+            (Shake192f, 3_456_490),
+            (Sha2_256s, 492_072),
+            (Shake256s, 1_641_632),
+            (Sha2_256f, 986_094),
+            (Shake256f, 3_415_591),
+        ] {
+            let script = ScriptBuilder::new()
+                .add_data(&[])?
+                .add_data(&[42; 32])?
+                .add_data(&[])?
+                .add_i64(parameter_set as i64)?
+                .add_op(OpSphincs)?
+                .drain();
+            let make_engine = |limit| {
+                TxScriptEngine::<VerifiableTransactionMock, _>::from_script_with_script_units_limit(
+                    &script,
+                    &reused_values,
+                    &cache,
+                    ScriptUnits(limit),
+                    Default::default(),
+                )
+                .with_pq_opcodes(true)
+            };
+
+            assert_eq!(
+                make_engine(cost - 1).execute(),
+                Err(TxScriptError::ExceededCommittedScriptUnits { used: cost, limit: cost - 1 }),
+                "{parameter_set:?}"
+            );
+            let mut vm = make_engine(cost);
+            assert_eq!(vm.execute(), Err(TxScriptError::InvalidSphincsPlusPublicKey), "{parameter_set:?}");
+            assert_eq!(vm.used_script_units(), ScriptUnits(cost), "{parameter_set:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_wots_c_verification() -> ScriptBuilderResult<()> {
         // Generated independently with Python BLAKE3 using message hash 20..3f.
         let msg_hash: Vec<u8> = (0x20..0x40).collect();
