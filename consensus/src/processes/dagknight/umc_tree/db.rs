@@ -57,11 +57,10 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> DbUmcTreeStore<T, S> {
     /// Put the node records and the metadata of `publish` into `batch`; the
     /// caller commits it. An id that already names a published state of this
     /// `k` is `KeyAlreadyExists` with nothing written.
-    pub(crate) fn write_publish(&self, batch: &mut WriteBatch, k: KType, publish: &PublishedVersion<T, S>) -> StoreResult<()> {
+    pub(crate) fn write_publish(&self, writer: &mut impl DbWriter, k: KType, publish: &PublishedVersion<T, S>) -> StoreResult<()> {
         if self.metadata(k, publish.version)?.is_some() {
             return Err(StoreError::KeyAlreadyExists(format!("umc version {} (k {k})", publish.version)));
         }
-        let mut writer = BatchDbWriter::new(batch);
         for (coord, record) in publish.records.iter() {
             let key = NodeKey::new(self.node_prefix, publish.version, k, coord.h, coord.j);
             writer.put(key, encode_node(record).as_bytes()).map_err(StoreError::DbError)?;
@@ -103,29 +102,24 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTre
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
         // Idempotent at the store level: a key that is already registered
         // answers from the map instead of reserving again.
-        if let Some(version) = self.anchors.get(&key)? {
-            return Ok(version);
-        }
-        let version = self.anchors.reserve()?;
-        let mut batch = WriteBatch::default();
-        self.anchors.register_into(&mut BatchDbWriter::new(&mut batch), &key, version)?;
-        self.db.write(batch)?;
-        self.anchors.write_through(&key, version);
-        Ok(version)
+        Ok(match self.anchors.get(&key)? {
+            Some(version) => version,
+            None => self.anchors.register(&key)?,
+        })
     }
 
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64> {
-        let version = self.anchors.reserve()?;
+        let id = self.anchors.reserve()?;
         let mut batch = WriteBatch::default();
-        self.anchors.mark_into(&mut BatchDbWriter::new(&mut batch), version)?;
+        self.anchors.mark_into(&mut BatchDbWriter::new(&mut batch), id)?;
         self.db.write(batch)?;
-        Ok(version)
+        Ok(id.get())
     }
 
     fn publish(&self, k: KType, publish: PublishedVersion<T, S>) -> StoreResult<u64> {
         let mut batch = WriteBatch::default();
-        self.write_publish(&mut batch, k, &publish)?;
+        self.write_publish(&mut BatchDbWriter::new(&mut batch), k, &publish)?;
         self.db.write(batch)?;
         Ok(publish.version)
     }
