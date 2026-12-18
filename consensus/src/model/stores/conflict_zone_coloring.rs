@@ -74,6 +74,14 @@ pub struct MemoryConflictZoneColoringStore {
     coloring_map: RefCell<HashMap<ConflictZoneColoringKey, Arc<ColoringData>>>,
 }
 
+impl MemoryConflictZoneColoringStore {
+    /// Every record that the store holds.
+    #[cfg(test)]
+    pub fn probe_entries(&self) -> Vec<(ConflictZoneColoringKey, Arc<ColoringData>)> {
+        self.coloring_map.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}
+
 pub trait ConflictZoneColoringStoreReader {
     fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError>;
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError>;
