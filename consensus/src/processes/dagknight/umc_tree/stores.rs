@@ -17,7 +17,7 @@
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{DB, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, StoreResult, VersionMap};
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
@@ -129,7 +129,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeS
         // read that misses the cache before the write-through is answered by
         // the database.
         let mut batch = WriteBatch::default();
-        self.db.write_publish(&mut batch, k, &publish)?;
+        self.db.write_publish(&mut BatchDbWriter::new(&mut batch), k, &publish)?;
         self.db.write(batch)?;
         self.write_through(k, &publish);
         Ok(publish.version)
