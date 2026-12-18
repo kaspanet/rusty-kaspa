@@ -105,7 +105,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         // The working tree builds at a transient id off the shared id image and
         // is dropped after the decision: no state is published, no id becomes durable.
         let publishes_at = tree.reserve_id().expect("transient id reservation failed");
-        let mut builder = tree.begin(ctx.k, OpenTree { extends: Some(extends), publishes_at }, is_ancestor);
+        let mut builder = tree.begin(ctx.k, OpenTree { extends: Some(extends), publishes_at: publishes_at.get() }, is_ancestor);
         let DeltaOutcome { accepted, minimum } = builder.apply_delta(events.iter().copied(), self.deficit);
         (accepted, minimum)
     }

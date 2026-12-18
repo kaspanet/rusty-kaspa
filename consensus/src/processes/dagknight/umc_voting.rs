@@ -478,7 +478,7 @@ mod tree_voter_tests {
         let fixture = Fixture::new();
         let rig = fixture.tree_rig();
         let fresh_map = || VersionMap::<ConflictZoneColoringKey>::new(rig.db.clone(), VersionNamespaces::CONFLICT_ZONES, 0);
-        let reserved = fresh_map().reserve().unwrap();
+        let reserved = fresh_map().reserve().unwrap().get();
         let voter = TreeUmcVoter::new(
             fixture.headers.clone(),
             fixture.reachability.clone(),
@@ -490,7 +490,7 @@ mod tree_voter_tests {
         assert!(result.accepted, "the vote answered");
 
         assert!(rig.tree_store.metadata(fixture.k, reserved).unwrap().is_none(), "no state is published under the reserved id");
-        assert_eq!(fresh_map().reserve().unwrap(), reserved, "nothing made the reserved id durable");
+        assert_eq!(fresh_map().reserve().unwrap().get(), reserved, "nothing made the reserved id durable");
         for &block in rig.chain.iter() {
             let id = rig.state_ids[&block];
             assert!(rig.tree_store.metadata(fixture.k, id).unwrap().is_some(), "state of block {block:?} stands");

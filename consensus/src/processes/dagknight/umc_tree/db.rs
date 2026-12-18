@@ -11,7 +11,7 @@ use rocksdb::WriteBatch;
 use zerocopy::IntoBytes;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreError, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, ReservedId, StoreError, StoreResult, VersionMap};
 use kaspa_database::registry::DatabaseStorePrefixes;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
@@ -54,7 +54,7 @@ impl<T, S> DbUmcTreeStore<T, S> {
 
     /// Reserve the next id off the shared image, in memory only: nothing is durable
     /// until a batch carrying the id commits.
-    pub(crate) fn reserve_id(&self) -> StoreResult<u64> {
+    pub(crate) fn reserve_id(&self) -> StoreResult<ReservedId> {
         self.anchors.reserve()
     }
 
