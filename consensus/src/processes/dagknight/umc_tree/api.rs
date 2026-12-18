@@ -92,11 +92,13 @@ pub trait UmcTreeStore<T: Clone, S: Score>: UmcTreeStoreReader<T, S> {
     #[cfg(test)]
     fn allocate(&self) -> StoreResult<u64>;
 
-    /// Publish `publish` together with the writes already staged in `batch`, and
-    /// return the version id it published at. A store over a database commits
-    /// the whole batch as one unit; a store without one cannot see the batch,
-    /// so the caller's staged writes are its own to make durable first.
-    fn publish_joined(&self, k: KType, publish: PublishedVersion<T, S>, _batch: &mut WriteBatch) -> StoreResult<u64> {
+    /// Publish `publish` together with the writes staged in `batch`, committing
+    /// the whole batch as one unit, and return the version id it published at.
+    /// The batch is consumed: a store over a database commits everything
+    /// staged in it, while a store without one drops it, so writes staged for
+    /// such a store must be made durable before it is called.
+    fn publish_and_commit(&self, k: KType, publish: PublishedVersion<T, S>, batch: WriteBatch) -> StoreResult<u64> {
+        drop(batch);
         self.publish(k, publish)
     }
 
