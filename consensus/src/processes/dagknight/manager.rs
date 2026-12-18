@@ -258,15 +258,17 @@ impl<
     /// `SortableBlock` max-heap per anchor that emits the open-diamond packet in descending
     /// topology order. Two work-based cutoffs prune the search: a global break on the outer heap's
     /// peak, and a per-anchor expansion gate bounding `a`'s proper ancestors by `W_k(a) − w(a)`.
-    /// The bound `u = max H(p)` over the target's maximal parents that carry coloring data
-    /// bounds every packet's work, so no full-past scan is needed up front. The heap starts with
-    /// the maximal parents carrying coloring data and walks every such parent; only agreeing
-    /// blocks are evaluated as anchors (diamond blocks need not agree), so an agreeing anchor
-    /// behind a non-agreeing intermediary is still reached.
-    fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>) {
+    /// The bound `u` from `past_work_bound` (stored H of the recorded parents, plus the
+    /// backfilled pasts of parents without data) bounds every packet's work, so no full-past
+    /// scan is needed up front. The heap starts with the maximal parents carrying coloring data
+    /// and walks every such parent; only agreeing blocks are evaluated as anchors (diamond
+    /// blocks need not agree), so an agreeing anchor behind a non-agreeing intermediary is
+    /// still reached. Returns the winning anchor, its packet, and `u`: the record's stored H
+    /// is `max(w(endpoint), u)`, so the bound is computed once and flows into the record.
+    fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>, BlueWorkType) {
         // A single parent means we can just inherit from that
         if parents.len() == 1 {
-            return (parents[0], vec![]);
+            return (parents[0], vec![], self.past_work_bound(parents));
         }
 
         // Free search: use parents directly
@@ -346,25 +348,30 @@ impl<
                     continue;
                 }
             }
-            // Enqueue the block's agreeing parents. The committed frontier already walked each
-            // branch back to its first agreeing block, so the walk stays inside the agreeing zone
-            // and never re-enters a non-agreeing side branch (which would make the result depend on
-            // the exact tip set). Free search agrees on everything, so this is a no-op there. A
-            // chain descendant of the root keys on its stored W_k: a missing record is a coloring
-            // fault and `get_data_checked` halts. A dataless side branch carries no W_k and is skipped.
+            // Enqueue the block's parents. An agreeing parent is a candidate anchor. A
+            // non-agreeing parent is traversal-only: walk it back to the first agreeing ancestor
+            // of each branch, the same walk `committed_frontier` runs for the seeds, so an
+            // agreeing anchor below a non-agreeing intermediary is still reached. Free search
+            // agrees on everything, so the walk is a no-op there. A chain descendant of the root
+            // keys on its stored W_k: a missing record is a coloring fault and `get_data_checked`
+            // halts. A dataless side branch carries no W_k and is skipped.
             for &p in self.relations_store.get_parents(candidate_anchor).unwrap().iter() {
-                if !self.agrees(p, nca) {
-                    continue;
-                }
-                if let Some(d) = self.get_data_checked(p)
-                    && seen.insert(p)
-                {
-                    heap.push(SortableBlock { hash: p, blue_work: d.blue_work });
+                let collected: Vec<Hash> = match nca {
+                    None => vec![p],
+                    Some(nca) if self.agrees(p, Some(nca)) => vec![p],
+                    Some(nca) => self.committed_frontier(std::slice::from_ref(&p), nca),
+                };
+                for c in collected {
+                    if let Some(d) = self.get_data_checked(c)
+                        && seen.insert(c)
+                    {
+                        heap.push(SortableBlock { hash: c, blue_work: d.blue_work });
+                    }
                 }
             }
         }
 
-        (best_anchor, best_packet)
+        (best_anchor, best_packet, u)
     }
 
     /// Committed-mode frontier: the candidate seed set for the anchor search. Walks backward from
@@ -448,10 +455,12 @@ impl<
         u * q as u64
     }
 
-    /// The diamond coloring's selected-anchor logic: runs the anchor search over the target's
-    /// maximal parents and returns the best anchor together with its packet. In committed mode
-    /// only anchors agreeing with `nca` are evaluated, but every parent is walked.
-    pub fn find_selected_anchor(&self, parents: &[Hash], k: KType, nca: Option<Hash>) -> (Hash, Vec<Hash>) {
+    /// The diamond coloring's selected-anchor logic, fused with the record construction: runs
+    /// the anchor search over the target's maximal parents and colors the target with the
+    /// winning anchor. In committed mode only anchors agreeing with `nca` are evaluated, but
+    /// every parent is walked. `current_hash` is the block being colored; `None` for a virtual
+    /// endpoint.
+    pub fn find_selected_anchor(&self, parents: &[Hash], k: KType, nca: Option<Hash>, current_hash: Option<Hash>) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
         let q = (k + 1) as usize;
@@ -460,21 +469,32 @@ impl<
         // Free search (nca=None) considers every ancestor; committed search evaluates only
         // agreeing anchors while walking every parent. Both run the same full anchor search:
         // the free recurrence maximizes over all ancestor anchors, not just the max-work parent
-        // (the one-parent shortcut is handled inside `run_anchor_search`).
-        self.run_anchor_search(q, parents, nca)
+        // (the one-parent shortcut is handled inside `run_anchor_search`). The search returns
+        // its past-work bound `u` alongside the anchor and packet; the record's stored H is
+        // `max(w(endpoint), u)`.
+        let (anchor, packet, past_historical_max_work) = self.run_anchor_search(q, parents, nca);
+        self.diamond_coloring(parents, anchor, packet, current_hash, past_historical_max_work)
     }
 
     /// Applies the diamond coloring logic, producing a [`ColoringData`] record for the target.
     ///
-    /// The anchor and its packet are fixed by the caller (via [`Self::find_selected_anchor`]); this
-    /// partitions the target's past into blues/reds. `current_hash` is the block being colored —
-    /// `None` for a virtual endpoint, whose `H` is the max over its tips.
-    pub fn diamond_coloring(&self, parents: &[Hash], anchor: Hash, packet: Vec<Hash>, current_hash: Option<Hash>) -> ColoringData {
+    /// The anchor, its packet and the past-work bound `u` are fixed by the caller
+    /// ([`Self::find_selected_anchor`]); this partitions the target's past into blues/reds and
+    /// stores `H = max(w(endpoint), u)`. `current_hash` is the block being colored, `None` for
+    /// a virtual endpoint.
+    fn diamond_coloring(
+        &self,
+        parents: &[Hash],
+        anchor: Hash,
+        packet: Vec<Hash>,
+        current_hash: Option<Hash>,
+        past_historical_max_work: BlueWorkType,
+    ) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
         // No root/agreement filter: a parent that disagrees with the root can still lie in a
-        // packet's past, so every maximal parent stays a tip. The tips drive both the mergeset
-        // and the stored-H bound below.
+        // packet's past, so every maximal parent stays a tip. The tips drive the mergeset and
+        // the fault assertion below.
         let tips = self.maximal_parents(parents);
 
         // The target's past, in ascending topological order (preserves reds order). Bounded at
@@ -509,16 +529,14 @@ impl<
         let blue_score = anchor_cd.blue_score + packet.len() as u64 + own_score;
         let blue_work = anchor_cd.blue_work + packet_work + own_work;
 
-        // H(x) = max(w(x), max H(p) over the maximal parents that carry coloring data). A virtual
-        // endpoint has no own work, so its H is the max over its tips. The bound is taken over
-        // the tips with records (diamond blocks need not agree, so H must cover their pasts); a
-        // dataless side branch is skipped, and a chain descendant of the root missing its record
-        // is a coloring fault: `get_data_checked` halts. A non-maximal parent is an ancestor of
-        // a maximal one, so its H is no larger.
-        let historical_max_work = std::iter::once(current_hash.map(|x| self.block_work(x)).unwrap_or_default())
-            .chain(tips.iter().copied().filter_map(|p| self.get_data_checked(p)).map(|d| d.historical_max_work))
-            .max()
-            .unwrap_or_default();
+        // The stored H is the endpoint's own work over the past-work bound `u`, computed once
+        // by the search's `past_work_bound`. A virtual endpoint has no own work, so its H is
+        // `u` itself. A chain descendant of the root missing its record is a coloring fault:
+        // `get_data_checked` halts.
+        for p in &tips {
+            self.get_data_checked(*p);
+        }
+        let historical_max_work = own_work.max(past_historical_max_work);
 
         ColoringData::new(blue_score, blue_work, anchor, BlockHashes::new(blues.to_vec()), BlockHashes::new(reds), historical_max_work)
     }
@@ -546,6 +564,11 @@ impl<
         }
     }
 
+    /// Walks backward from `tips` and collects the zone boundaries. An in-zone recorded block
+    /// (a chain descendant of the root in committed mode, any recorded block in free mode) is a
+    /// boundary: it is collected and the branch stops there. Every other block, recorded or not,
+    /// in-zone or not, is walked through, so a boundary below an out-of-zone or recordless
+    /// intermediary is still reached. The returned set is every block the walk visited.
     pub fn find_last_known_tips(&self, tips: &[Hash]) -> (Vec<Hash>, BlockHashSet) {
         let mut visited = BlockHashSet::new();
         let mut queue: VecDeque<Hash> = VecDeque::from_iter(tips.iter().copied());
@@ -557,11 +580,8 @@ impl<
                 continue;
             }
 
-            if !self.free_search && !self.reachability_service.is_chain_ancestor_of(self.root, curr) {
-                continue;
-            }
-
-            if self.has(curr) {
+            let in_zone = self.free_search || self.reachability_service.is_chain_ancestor_of(self.root, curr);
+            if self.has(curr) && in_zone {
                 roots.push(curr);
             } else {
                 for parent in self.relations_store.get_parents(curr).unwrap().iter() {
@@ -627,8 +647,7 @@ impl<
 
                 self.sanity_check(current_hash, parents, &candidates, tips, &last_known_tips);
 
-                let (anchor, packet) = self.find_selected_anchor(parents, self.k, nca);
-                let current_gd = self.diamond_coloring(parents, anchor, packet, Some(current_hash));
+                let current_gd = self.find_selected_anchor(parents, self.k, nca, Some(current_hash));
 
                 self.insert(current_hash, Arc::new(current_gd)).idempotent().unwrap();
             });
@@ -822,11 +841,12 @@ mod tests {
     /// F and W are tips (no records)
     ///
     /// TEST with tips = [F, W]:
-    /// - free_search=false: find_last_known_tips returns [D, E]
-    ///   (F→D,E; W→X,E but X is skipped: not a chain descendant of root A,
-    ///   so the walk never descends through it)
+    /// - free_search=false: find_last_known_tips returns [D, E, C]
+    ///   (F→D,E; W→X,E but X is out of zone: its chain goes through Z, not A,
+    ///   so it is walked through and not collected; C is recorded and in zone,
+    ///   collected below X as the boundary of that branch)
     /// - free_search=true: find_last_known_tips returns [D, E, X]
-    ///   (no chain filter: X has data and is a DAG ancestor of W)
+    ///   (no chain scoping: X has data and is a DAG ancestor of W)
     #[test]
     fn test_find_last_known_tips_uses_correct_ancestry_type() {
         let hash_a: Hash = 1_u64.into(); // root
@@ -925,13 +945,15 @@ mod tests {
         // Tips are F and W (no records yet)
         let tips = vec![hash_f, hash_w];
 
-        // CG-scoped committed LKT: walk from all tips, skipping blocks that are
-        // not chain descendants of root A. X is reached from W but skipped (its
-        // chain goes through Z, not A), so the walk never descends through it.
+        // CG-scoped committed LKT: the walk descends through every block except the in-zone
+        // recorded ones. X is reached from W and walked through (its chain goes through Z, not
+        // A, so it is out of zone and not collected); C, recorded and in zone, lies below X and
+        // is collected as the boundary of that branch.
         let (roots_committed, _) = manager_committed.find_last_known_tips(&tips);
-        assert_eq!(roots_committed.len(), 2, "Committed LKT should find D and E only");
+        assert_eq!(roots_committed.len(), 3, "Committed LKT should find D, E and C");
         assert!(roots_committed.contains(&hash_d));
         assert!(roots_committed.contains(&hash_e));
+        assert!(roots_committed.contains(&hash_c));
         assert!(!roots_committed.contains(&hash_x));
 
         // Free search LKT: no chain filter, so X (has data, DAG ancestor of W) is a root too.
@@ -1151,11 +1173,15 @@ mod tests {
         // C has two maximal parents, so the shortcut (gated on parents.len() == 1) does not
         // fire. The search runs and anchors C at the deeper ancestor A — the single agreeing
         // parent B is no longer taken on faith — collecting the open diamond {B, Z}.
-        let (anchor, packet) = manager.find_selected_anchor(&parents, 1, Some(nca));
-        assert_eq!(anchor, a, "the search anchors C at the deeper ancestor A, not the single agreeing parent B");
+        let cd = manager.find_selected_anchor(&parents, 1, Some(nca), Some(c));
+        assert_eq!(cd.selected_anchor, a, "the search anchors C at the deeper ancestor A, not the single agreeing parent B");
         // Equal individual work, so the tie is broken by the reverse-topological (larger-hash-first)
-        // order: Z (5) precedes B (4).
-        assert_eq!(packet, vec![z, b], "the packet is C's open diamond to A: Z and B, ties broken larger-hash-first");
+        // order: Z (5) precedes B (4). The record's blues are the anchor plus the packet reversed.
+        assert_eq!(
+            cd.blues.iter().copied().collect::<Vec<Hash>>(),
+            vec![a, b, z],
+            "C's blues are the anchor A plus the open diamond {{Z, B}}, ties broken larger-hash-first"
+        );
 
         // But anchoring at A — reachable through B — collects the open diamond {B, Z} and scores
         // strictly higher. value(a) = W(a) + packet_work(a), scored exactly as the search does.
@@ -1529,7 +1555,7 @@ mod tests {
                 .collect();
 
         // Two-heap result (free mode: nca = None, so every candidate agrees).
-        let (anchor, packet) = manager.run_anchor_search(q, &parents, None);
+        let (anchor, packet, _u) = manager.run_anchor_search(q, &parents, None);
 
         // Brute force: the best value over every candidate in the past, on the scale
         // W_k(a) + packet work, where W_k(a) is the anchor's stored inclusive blue_work.
@@ -2008,9 +2034,11 @@ mod tests {
 
         // The search itself (free mode, k = 1): the first saturated anchor h (candidate 19)
         // must not stop it — the root wins with packet {x, y} and candidate work 22.
-        let (anchor, packet) = manager.find_selected_anchor(&tips, K, None);
-        assert_eq!(anchor, r, "the later root must win with work 22, not the saturated anchor h");
-        assert_eq!(packet, vec![y, x], "packet {{x, y}}; T ties by larger hash first");
+        let cd = manager.find_selected_anchor(&tips, K, None, None);
+        assert_eq!(cd.selected_anchor, r, "the later root must win with work 22, not the saturated anchor h");
+        // The record's blues are the anchor plus the packet reversed: the packet {{x, y}} with T
+        // ties by larger hash first yields blues [r, x, y].
+        assert_eq!(cd.blues.iter().copied().collect::<Vec<Hash>>(), vec![r, x, y], "the search's blues for the target");
 
         // The packet flows into the coloring: blues = anchor + packet reversed (ascending).
         let cd_b = manager.get_data(b).unwrap();
@@ -2096,9 +2124,13 @@ mod tests {
         assert_eq!(cd.blues.iter().copied().collect::<Vec<Hash>>(), vec![h], "b's blues = [h] (empty packet)");
 
         // Direct search check (free mode, k = 0).
-        let (anchor, packet) = manager.find_selected_anchor(&[h, s], K, None);
-        assert_eq!(anchor, h, "the heavy chain must win");
-        assert!(packet.is_empty(), "h's open diamond to b is empty");
+        let cd_search = manager.find_selected_anchor(&[h, s], K, None, None);
+        assert_eq!(cd_search.selected_anchor, h, "the heavy chain must win");
+        assert_eq!(
+            cd_search.blues.iter().copied().collect::<Vec<Hash>>(),
+            vec![h],
+            "h's open diamond to b is empty, so the blues are [h]"
+        );
     }
 
     /// The single-parent shortcut must gate on `parents`, not on the agreeing count.
@@ -2170,11 +2202,15 @@ mod tests {
 
         // The shortcut (single anchor, empty packet) is only valid for one maximal parent.
         // Here `parents.len() == 2`, so the search must run and anchor X at c.
-        let (anchor, packet) = manager.find_selected_anchor(&parents, 1, Some(nca));
-        assert_eq!(anchor, c, "the search must anchor X at the deeper ancestor c, not the single agreeing parent N");
+        let cd = manager.find_selected_anchor(&parents, 1, Some(nca), Some(x));
+        assert_eq!(cd.selected_anchor, c, "the search must anchor X at the deeper ancestor c, not the single agreeing parent N");
         // Equal individual work: the tie is broken by the reverse-topological (larger-hash-first)
-        // order: y (3) precedes N (2).
-        assert_eq!(packet, vec![y, n], "c's open diamond to X is [y, N], ties broken larger-hash-first");
+        // order: y (3) precedes N (2). The record's blues are the anchor plus the packet reversed.
+        assert_eq!(
+            cd.blues.iter().copied().collect::<Vec<Hash>>(),
+            vec![c, n, y],
+            "X's blues are the anchor c plus the open diamond {{y, N}}, ties broken larger-hash-first"
+        );
     }
 
     /// The packet-work cutoff bound must cover ALL maximal parents, not just the agreeing
@@ -2265,9 +2301,16 @@ mod tests {
 
         // The rule's optimum: anchor N with packet [C]. C lies in N's open diamond even
         // though C does not agree with X's NCA (diamond blocks need not agree).
-        let (anchor, packet) = manager.find_selected_anchor(&parents, 0, Some(nca));
-        assert_eq!(anchor, n, "the search must anchor X at N: value(N) = W_k(N) + w(C) = 12 beats every agreeing-parent anchor");
-        assert_eq!(packet, vec![c], "N's open diamond to X yields C as its top-1 packet");
+        let cd = manager.find_selected_anchor(&parents, 0, Some(nca), Some(x));
+        assert_eq!(
+            cd.selected_anchor, n,
+            "the search must anchor X at N: value(N) = W_k(N) + w(C) = 12 beats every agreeing-parent anchor"
+        );
+        assert_eq!(
+            cd.blues.iter().copied().collect::<Vec<Hash>>(),
+            vec![n, c],
+            "N's open diamond to X yields C as its top-1 packet: blues [n, c]"
+        );
     }
 
     /// The anchor walk must pass through non-agreeing intermediates. An agreeing anchor
@@ -2356,9 +2399,16 @@ mod tests {
 
         // The rule's optimum: anchor H with packet [m]. H agrees with X's NCA, and m is an
         // open-diamond block that need not agree.
-        let (anchor, packet) = manager.find_selected_anchor(&parents, 0, Some(nca));
-        assert_eq!(anchor, h, "the search must anchor X at H: value(H) = W_k(H) + w(m) = 13 beats the agreeing-parent anchors");
-        assert_eq!(packet, vec![m], "H's open diamond to X yields m as its top-1 packet");
+        let cd = manager.find_selected_anchor(&parents, 0, Some(nca), Some(x));
+        assert_eq!(
+            cd.selected_anchor, h,
+            "the search must anchor X at H: value(H) = W_k(H) + w(m) = 13 beats the agreeing-parent anchors"
+        );
+        assert_eq!(
+            cd.blues.iter().copied().collect::<Vec<Hash>>(),
+            vec![h, m],
+            "H's open diamond to X yields m as its top-1 packet: blues [h, m]"
+        );
     }
 }
 
@@ -2547,9 +2597,12 @@ mod anchor_search_probes {
 
     fn search(mgr: &Manager, x: Hash, k: u16, nca: Hash) -> (BlueWorkType, Hash, Vec<u64>) {
         let parents: Vec<Hash> = mgr.relations_store.get_parents(x).unwrap().iter().copied().collect();
-        let (anchor, packet) = mgr.find_selected_anchor(&parents, k, Some(nca));
-        let value = mgr.get_data(anchor).unwrap().blue_work + packet.iter().copied().map(|y| mgr.block_work(y)).sum::<BlueWorkType>();
-        (value, anchor, ids(packet.iter().copied()))
+        // A virtual endpoint keeps the value on the oracle's scale: the anchor's W_k plus the
+        // packet work, without the target's own work.
+        let cd = mgr.find_selected_anchor(&parents, k, Some(nca), None);
+        // The record's blues are the anchor plus the packet reversed; invert to recover it.
+        let packet: Vec<Hash> = cd.blues.iter().copied().skip(1).rev().collect();
+        (cd.blue_work, cd.selected_anchor, ids(packet.iter().copied()))
     }
 
     /// One committed comparison of `target` in a DAG whose conflict genesis is the latest common chain
