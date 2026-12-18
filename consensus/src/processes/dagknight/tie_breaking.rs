@@ -192,7 +192,7 @@ impl<
 {
     /// Tiebreaking through a common reference: prefers the side whose committed path can follow the free reference F furthest back.
     ///
-    /// Sides are scored by the earliest start of their suffix-witness chain along F (see [`suffix_witness_starts`]), all scanned in one pass over F capped at the conjectured horizon. A side whose chain is still live at the cap outranks every measured start; equal scores fall back to the smallest selected-representative hash.
+    /// Sides are scored by the earliest start of their suffix-witness chain along F (see [`suffix_witness_starts`]), all scanned in one pass over F capped at the conjectured horizon. A side whose chain is still live at the cap outranks every measured start; equal scores fall back to the smallest side NCA hash.
     fn tie_break(&self, input: &TieBreakContext<'_>) -> usize {
         let TieBreakContext { conflict_genesis, all_tips, subgroups, k } = input;
         let m = *k;
@@ -229,9 +229,7 @@ impl<
                 (group, score)
             })
             .enumerate()
-            .min_by(|(_, (group, score)), (_, (other, other_score))| {
-                score.cmp(other_score).then_with(|| group.selected_representative.hash.cmp(&other.selected_representative.hash))
-            })
+            .min_by(|(_, (group, score)), (_, (other, other_score))| score.cmp(other_score).then_with(|| group.nca.cmp(&other.nca)))
             .expect("subgroups should be non-empty")
             .0;
         debug!("dk::tiebreak: winner is side {} (index {})", subgroups[winner].nca, winner);
@@ -251,10 +249,7 @@ mod tests {
             conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore,
             reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
         },
-        processes::{
-            ghostdag::ordering::SortableBlock,
-            reachability::tests::{DagBlock, DagBuilder},
-        },
+        processes::reachability::tests::{DagBlock, DagBuilder},
         test_helpers::insert_header,
     };
 
@@ -387,24 +382,8 @@ mod tests {
         let sg_x = Arc::new(vec![dag.hash_x]);
         let sg_d = Arc::new(vec![dag.hash_d]);
         let subgroups_forward = vec![
-            GroupMetadata {
-                nca: dag.hash_z,
-                subgroup: sg_x,
-                k: mutual_k,
-                selected_representative: SortableBlock {
-                    hash: dag.hash_x,
-                    blue_work: dag.tie_breaker.headers_store.get_header(dag.hash_x).unwrap().blue_work,
-                },
-            },
-            GroupMetadata {
-                nca: dag.hash_b,
-                subgroup: sg_d,
-                k: mutual_k,
-                selected_representative: SortableBlock {
-                    hash: dag.hash_d,
-                    blue_work: dag.tie_breaker.headers_store.get_header(dag.hash_d).unwrap().blue_work,
-                },
-            },
+            GroupMetadata { nca: dag.hash_z, subgroup: sg_x, k: mutual_k },
+            GroupMetadata { nca: dag.hash_b, subgroup: sg_d, k: mutual_k },
         ];
         let input_forward =
             TieBreakContext { conflict_genesis: dag.hash_a, all_tips: &all_tips, subgroups: &subgroups_forward, k: mutual_k };
@@ -413,24 +392,8 @@ mod tests {
         let sg_d2 = Arc::new(vec![dag.hash_d]);
         let sg_x2 = Arc::new(vec![dag.hash_x]);
         let subgroups_reversed = vec![
-            GroupMetadata {
-                nca: dag.hash_b,
-                subgroup: sg_d2,
-                k: mutual_k,
-                selected_representative: SortableBlock {
-                    hash: dag.hash_d,
-                    blue_work: dag.tie_breaker.headers_store.get_header(dag.hash_d).unwrap().blue_work,
-                },
-            },
-            GroupMetadata {
-                nca: dag.hash_z,
-                subgroup: sg_x2,
-                k: mutual_k,
-                selected_representative: SortableBlock {
-                    hash: dag.hash_x,
-                    blue_work: dag.tie_breaker.headers_store.get_header(dag.hash_x).unwrap().blue_work,
-                },
-            },
+            GroupMetadata { nca: dag.hash_b, subgroup: sg_d2, k: mutual_k },
+            GroupMetadata { nca: dag.hash_z, subgroup: sg_x2, k: mutual_k },
         ];
         let input_reversed =
             TieBreakContext { conflict_genesis: dag.hash_a, all_tips: &all_tips, subgroups: &subgroups_reversed, k: mutual_k };
@@ -499,13 +462,8 @@ mod tests {
         chains.iter().map(|c| *c.last().unwrap()).collect()
     }
 
-    fn group_metadata(anchor: Hash, tip: Hash, k: KType, blue_work: u64) -> GroupMetadata {
-        GroupMetadata {
-            nca: anchor,
-            subgroup: Arc::new(vec![tip]),
-            k,
-            selected_representative: SortableBlock::new(tip, blue_work.into()),
-        }
+    fn group_metadata(anchor: Hash, tip: Hash, k: KType) -> GroupMetadata {
+        GroupMetadata { nca: anchor, subgroup: Arc::new(vec![tip]), k }
     }
 
     fn short(hash: &Hash) -> u64 {
@@ -553,7 +511,7 @@ mod tests {
             starts.push(start);
         }
 
-        let subgroups = vec![group_metadata(chains[0][0], chains[0][1], m, 1), group_metadata(chains[1][0], chains[1][1], m, 1)];
+        let subgroups = vec![group_metadata(chains[0][0], chains[0][1], m), group_metadata(chains[1][0], chains[1][1], m)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: m };
         let winner = tie_breaker.tie_break(&input);
         println!("winner: side {winner}");
@@ -581,11 +539,11 @@ mod tests {
     fn test_tie_break_earliest_start_wins() {
         let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 1), (3, 3)], &[(2, 2), (4, 4)]]);
         let all_tips = tips(&chains);
-        let subgroups = vec![group_metadata(chains[0][0], chains[0][1], 4, 1), group_metadata(chains[1][0], chains[1][1], 4, 1)];
+        let subgroups = vec![group_metadata(chains[0][0], chains[0][1], 4), group_metadata(chains[1][0], chains[1][1], 4)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 4 };
         assert_eq!(tie_breaker.tie_break(&input), 1, "the max-blue-work tip's side (earliest witness start) wins");
 
-        let subgroups = vec![group_metadata(chains[1][0], chains[1][1], 4, 1), group_metadata(chains[0][0], chains[0][1], 4, 1)];
+        let subgroups = vec![group_metadata(chains[1][0], chains[1][1], 4), group_metadata(chains[0][0], chains[0][1], 4)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 4 };
         assert_eq!(tie_breaker.tie_break(&input), 0, "index flips with input order, same winner");
     }
@@ -920,16 +878,16 @@ mod tests {
     fn test_tie_break_with_binding_horizon() {
         let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(1, 10), (2, 20), (3, 30), (4, 40), (5, 50)], &[(6, 1)]]);
         let all_tips = tips(&chains);
-        let subgroups = vec![group_metadata(chains[0][0], chains[0][4], 0, 50), group_metadata(chains[1][0], chains[1][0], 0, 1)];
+        let subgroups = vec![group_metadata(chains[0][0], chains[0][4], 0), group_metadata(chains[1][0], chains[1][0], 0)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 0 };
         assert_eq!(tie_breaker.tie_break(&input), 0, "the live-at-horizon side wins");
 
-        let subgroups = vec![group_metadata(chains[1][0], chains[1][0], 0, 1), group_metadata(chains[0][0], chains[0][4], 0, 50)];
+        let subgroups = vec![group_metadata(chains[1][0], chains[1][0], 0), group_metadata(chains[0][0], chains[0][4], 0)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 0 };
         assert_eq!(tie_breaker.tie_break(&input), 1, "index flips with input order, same winner");
     }
 
-    /// With both sides witness-less the smallest selected-representative hash decides.
+    /// With both sides witness-less the smallest side NCA hash decides.
     ///
     /// ```text
     ///              genesis (0)
@@ -945,11 +903,11 @@ mod tests {
     fn test_tie_break_fallback_on_equal_starts() {
         let (tie_breaker, genesis, chains) = chain_sides_dag(&[&[(2, 1)], &[(3, 1)], &[(4, 9), (5, 9), (6, 9), (7, 9)]]);
         let all_tips = tips(&chains);
-        let subgroups = vec![group_metadata(chains[0][0], chains[0][0], 0, 1), group_metadata(chains[1][0], chains[1][0], 0, 1)];
+        let subgroups = vec![group_metadata(chains[0][0], chains[0][0], 0), group_metadata(chains[1][0], chains[1][0], 0)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 0 };
         assert_eq!(tie_breaker.tie_break(&input), 0, "the smaller tip hash wins");
 
-        let subgroups = vec![group_metadata(chains[1][0], chains[1][0], 0, 1), group_metadata(chains[0][0], chains[0][0], 0, 1)];
+        let subgroups = vec![group_metadata(chains[1][0], chains[1][0], 0), group_metadata(chains[0][0], chains[0][0], 0)];
         let input = TieBreakContext { conflict_genesis: genesis, all_tips: &all_tips, subgroups: &subgroups, k: 0 };
         assert_eq!(tie_breaker.tie_break(&input), 1, "the smaller tip hash wins regardless of input order");
     }

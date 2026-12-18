@@ -31,7 +31,6 @@ use crate::{
             umc_cascade_persistence::{UmcCascadeStore, UmcCascadeStoreReader},
             umc_voting::CascadeResult,
         },
-        ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
     },
 };
@@ -294,8 +293,9 @@ impl<
 
     /// Follows the Calculate-Rank algorithm in the DK paper
     ///
-    /// Currently returns both the Rank and a selected parent (deviates from the paper) since the tie breaking logic
-    /// in the caller is simply using blue_work + hash to break ties between subgroups.
+    /// Currently returns the Rank plus the comparison domain (deviates from the paper) since
+    /// the tie breaking logic in the caller breaks ties between subgroups by the side's NCA
+    /// hash (unique per side).
     ///
     /// Returns the minimum qualifying rank m and the sides ranked at most m+1 (the tiebreaking comparison domain: a side ranked m+1 can still win). Each side carries its actual rank; the returned m drives the tiebreaking reference width.
     fn rank(
@@ -306,16 +306,11 @@ impl<
     ) -> (KType, Vec<GroupMetadata>) {
         let mut groups: Vec<GroupMetadata> = agreeing_subgroups
             .iter()
-            .map(|(&nca, subgroup)| GroupMetadata {
-                nca,
-                subgroup: subgroup.clone(),
-                k: KType::MAX,
-                selected_representative: SortableBlock::new(nca, 0.into()),
-            })
+            .map(|(&nca, subgroup)| GroupMetadata { nca, subgroup: subgroup.clone(), k: KType::MAX })
             .collect();
 
         // Evaluates every side in `groups` at width k, retaining only qualifying sides
-        // and updating their rank/selected representative in place.
+        // and updating their rank in place.
         let evaluate_at = |groups: &mut Vec<GroupMetadata>, k: KType| -> bool {
             let reachability_service = self.reachability_service.clone();
             let relations_store = self.relations_store.read();
@@ -337,13 +332,10 @@ impl<
 
             let mut any_qualified = false;
             for g in groups.iter_mut() {
-                let Some(selected_representative) =
-                    self.select_parent_from_k_colouring(conflict_genesis, g, all_tips, k, &conflict_zone_manager)
-                else {
+                if !self.select_parent_from_k_colouring(conflict_genesis, g, all_tips, k, &conflict_zone_manager) {
                     continue;
-                };
+                }
                 g.k = k;
-                g.selected_representative = selected_representative;
                 any_qualified = true;
             }
             // If any group qualified at k, keep only those winners; otherwise keep groups unchanged.
@@ -363,12 +355,7 @@ impl<
         let mut wide_groups: Vec<GroupMetadata> = agreeing_subgroups
             .iter()
             .filter(|(nca, _)| best_groups.iter().all(|g| g.nca != **nca))
-            .map(|(&nca, subgroup)| GroupMetadata {
-                nca,
-                subgroup: subgroup.clone(),
-                k: KType::MAX,
-                selected_representative: SortableBlock::new(nca, 0.into()),
-            })
+            .map(|(&nca, subgroup)| GroupMetadata { nca, subgroup: subgroup.clone(), k: KType::MAX })
             .collect();
         // All subgroups made it into the tiebreak when no side is left wide: skip the
         // m+1 pass (and its per-side colouring) entirely in that case
@@ -379,7 +366,8 @@ impl<
     }
 
     /// Applies a coloring to the conflict zone, and determines if the
-    /// coloring represents a majority over "g" only (as opposed to full UMC)
+    /// coloring represents a majority over "g" only (as opposed to full UMC).
+    /// Returns whether the side qualifies at `k_to_check`.
     /// TODO[DK]: Implement full UMC cascade voting after coloring
     fn select_parent_from_k_colouring(
         &self,
@@ -388,7 +376,7 @@ impl<
         all_tips: &[Hash],
         k_to_check: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
-    ) -> Option<SortableBlock> {
+    ) -> bool {
         // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
         // group's NCA, so the anchor is constrained to the agreeing ancestors.
         let (subgroup_virtual_anchor, packet) = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca));
@@ -437,14 +425,7 @@ impl<
             cascade_result.estimated_effort_total,
         );
 
-        if cascade_result.accepted {
-            Some(SortableBlock {
-                hash: subgroup_virtual_anchor,
-                blue_work: self.headers_store.get_header(subgroup_virtual_anchor).unwrap().blue_work,
-            })
-        } else {
-            None
-        }
+        cascade_result.accepted
     }
 }
 
