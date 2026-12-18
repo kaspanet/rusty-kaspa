@@ -42,7 +42,7 @@ impl TestBlockBuilder {
         let virtual_state = virtual_read.state.get().unwrap();
         let finality_point = ORIGIN; // No real finality point since we are not actually building virtual here
         let sink = virtual_state.ghostdag_data.selected_parent;
-        let mut accumulated_diff = VirtualDiff::to_sink(&virtual_read, &virtual_state);
+        let mut accumulated_diff = VirtualDiff::to_sink(&self.block_queue_store, &virtual_state);
         // Search for the sink block from the PoV of this virtual
         let (pov_sink, virtual_parent_candidates) =
             self.sink_search_algorithm(&virtual_read, &mut accumulated_diff, sink, parents, finality_point, pruning_point);

@@ -96,7 +96,7 @@ impl<'a, R: QueueReader> Queue<'a, R> {
         }
 
         // Scanning the entire inherited queue discards the matching creation for every pending spend.
-        // TODO: Consider dropping this pass if L <= max(2N, 2B) suffices, where
+        // TODO(QuHash): Consider dropping this pass if L <= max(2N, 2B) suffices, where
         // B bounds the full frame size in events, including rotations.
         if self.cursor.length == 0 {
             self.pending_events.retain(|event| matches!(event, Event::Create(_)));

@@ -7,6 +7,7 @@ use thiserror::Error;
 
 #[derive(Error, Debug, Clone)]
 pub enum PruningImportError {
+    // TODO(QuHash): Remove this error once pruning-point import verifies the queue snapshot.
     #[error("QuHash pruning-point import requires a queue snapshot")]
     QuHashImportUnsupported,
 

@@ -25,6 +25,7 @@ use crate::{
             pruning::{DbPruningStore, PruningStoreReader},
             pruning_meta::PruningMetaStores,
             pruning_samples::DbPruningSamplesStore,
+            quhash::{ActiveFrameStore, BlockQueueStore, FrameDataStore},
             reachability::DbReachabilityStore,
             relations::{DbRelationsStore, RelationsStoreReader},
             selected_chain::{DbSelectedChainStore, SelectedChainStore},
@@ -80,7 +81,7 @@ use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
 use kaspa_notify::{events::EventType, notifier::Notify};
 use kaspa_quhash::{Cursor, Queue, QueueUpdate};
-use kaspa_quhash_store::{QuHashStore, QueueDiff, QueueView};
+use kaspa_quhash_store::{BlockQueueStore as _, FrameDataStore as _, QueueDiff, QueueView};
 use kaspa_smt_store::processor::SmtReadBounds;
 use once_cell::unsync::Lazy;
 
@@ -135,11 +136,14 @@ pub struct VirtualStateProcessor {
     pub(super) body_tips_store: Arc<RwLock<DbTipsStore>>,
     pub(super) depth_store: Arc<DbDepthStore>,
     pub(super) selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
+    pub(super) active_frame_store: Arc<RwLock<ActiveFrameStore>>,
     pub(super) pruning_samples_store: Arc<DbPruningSamplesStore>,
 
     // Utxo-related stores
     pub(super) utxo_diffs_store: Arc<DbUtxoDiffsStore>,
     pub(super) utxo_multisets_store: Arc<DbUtxoMultisetsStore>,
+    pub(super) block_queue_store: Arc<BlockQueueStore>,
+    pub(super) frame_data_store: Arc<FrameDataStore>,
     pub(super) acceptance_data_store: Arc<DbAcceptanceDataStore>,
     pub(super) virtual_stores: Arc<RwLock<VirtualStores>>,
     pub(super) pruning_meta_stores: Arc<RwLock<PruningMetaStores>>,
@@ -193,11 +197,11 @@ impl VirtualDiff {
     /// Start sink search at virtual's selected parent without changing the stores.
     /// Reverse virtual's UTXO diff. The active frames and spend markers already
     /// represent the sink, so the queue diff starts empty at the sink's next ordinal.
-    pub(super) fn to_sink(stores: &VirtualStores, state: &VirtualState) -> Self {
+    pub(super) fn to_sink(block_queue_store: &BlockQueueStore, state: &VirtualState) -> Self {
         let queue = match &state.utxo_commitment {
             UtxoCommitment::MuHash(_) => None,
             UtxoCommitment::QuHash(_) => {
-                let sink = stores.quhash.block_cursor(state.ghostdag_data.selected_parent).unwrap();
+                let sink = block_queue_store.block_cursor(state.ghostdag_data.selected_parent).unwrap();
                 Some(QueueDiff::new(sink.next_seq))
             }
         };
@@ -260,9 +264,12 @@ impl VirtualStateProcessor {
             body_tips_store: storage.body_tips_store.clone(),
             depth_store: storage.depth_store.clone(),
             selected_chain_store: storage.selected_chain_store.clone(),
+            active_frame_store: storage.active_frame_store.clone(),
             pruning_samples_store: storage.pruning_samples_store.clone(),
             utxo_diffs_store: storage.utxo_diffs_store.clone(),
             utxo_multisets_store: storage.utxo_multisets_store.clone(),
+            block_queue_store: storage.block_queue_store.clone(),
+            frame_data_store: storage.frame_data_store.clone(),
             acceptance_data_store: storage.acceptance_data_store.clone(),
             virtual_stores: storage.virtual_stores.clone(),
             pruning_meta_stores: storage.pruning_meta_stores.clone(),
@@ -350,7 +357,7 @@ impl VirtualStateProcessor {
             .collect_vec();
         drop(prune_guard);
         let prev_sink = prev_state.ghostdag_data.selected_parent;
-        let mut accumulated_diff = VirtualDiff::to_sink(&virtual_read, &prev_state);
+        let mut accumulated_diff = VirtualDiff::to_sink(&self.block_queue_store, &prev_state);
 
         let (new_sink, virtual_parent_candidates) =
             self.sink_search_algorithm(&virtual_read, &mut accumulated_diff, prev_sink, tips, finality_point, pruning_point);
@@ -451,9 +458,9 @@ impl VirtualStateProcessor {
             diff.utxos.with_diff_in_place(&mergeset_diff.as_reversed()).unwrap();
             if let Some(queue) = &mut diff.queue {
                 let parent = self.reachability_service.get_chain_parent(current);
-                let parent_cursor = stores.quhash.block_cursor(parent).unwrap();
-                let cursor = stores.quhash.block_cursor(current).unwrap();
-                queue.detach(&stores.quhash, &parent_cursor, &cursor).unwrap();
+                let parent_cursor = self.block_queue_store.block_cursor(parent).unwrap();
+                let cursor = self.block_queue_store.block_cursor(current).unwrap();
+                queue.detach(self.frame_data_store.as_ref(), &*self.active_frame_store.read(), &parent_cursor, &cursor).unwrap();
             }
         }
 
@@ -483,9 +490,11 @@ impl VirtualStateProcessor {
                 Ok(mergeset_diff) => {
                     diff.utxos.with_diff_in_place(mergeset_diff.deref()).unwrap();
                     if let Some(queue) = &mut diff.queue {
-                        let parent_cursor = stores.quhash.block_cursor(selected_parent).unwrap();
-                        let cursor = stores.quhash.block_cursor(current).unwrap();
-                        queue.attach_cached(&stores.quhash, &parent_cursor, &cursor).unwrap();
+                        let parent_cursor = self.block_queue_store.block_cursor(selected_parent).unwrap();
+                        let cursor = self.block_queue_store.block_cursor(current).unwrap();
+                        queue
+                            .attach_cached(self.frame_data_store.as_ref(), &*self.active_frame_store.read(), &parent_cursor, &cursor)
+                            .unwrap();
                     }
                     diff_point = current;
                 }
@@ -529,7 +538,6 @@ impl VirtualStateProcessor {
                             }
                             // Commit UTXO + SMT data for current chain block
                             self.commit_utxo_state(
-                                stores,
                                 current,
                                 ctx.mergeset_diff,
                                 update,
@@ -567,9 +575,11 @@ impl VirtualStateProcessor {
     ) -> CommitmentUpdate {
         let selected_parent = ctx.selected_parent();
         if block_version == BLOCK_VERSION_PQ {
-            let cursor = stores.quhash.block_cursor(selected_parent).unwrap();
+            let cursor = self.block_queue_store.block_cursor(selected_parent).unwrap();
             let events = self.calculate_quhash_events(ctx, selected_parent_utxo_view, pov_daa_score);
-            let view = QueueView::new(&stores.quhash, diff.queue.as_ref().expect("QuHash candidate"));
+            let active = self.active_frame_store.read();
+            let queue = diff.queue.as_ref().expect("QuHash candidate");
+            let view = QueueView::new(self.frame_data_store.as_ref(), &*active, &stores.spend_set, queue);
             let view = view.prefetch(&cursor, &events).unwrap();
             let update = self.thread_pool.install(|| Queue::new(cursor, &view).apply(&events)).unwrap();
             CommitmentUpdate::QuHash(update)
@@ -582,7 +592,6 @@ impl VirtualStateProcessor {
 
     fn commit_utxo_state(
         &self,
-        stores: &VirtualStores,
         current: Hash,
         mergeset_diff: UtxoDiff,
         update: CommitmentUpdate,
@@ -595,7 +604,13 @@ impl VirtualStateProcessor {
         // A reader finding a cached UTXO diff also expects the block's commitment to be available.
         match update {
             CommitmentUpdate::MuHash(multiset) => self.utxo_multisets_store.insert_batch(&mut batch, current, multiset).unwrap(),
-            CommitmentUpdate::QuHash(update) => stores.quhash.insert_block(&mut batch, current, update.cursor, update.frame).unwrap(),
+            CommitmentUpdate::QuHash(update) => {
+                let cursor = update.cursor;
+                if let Some(frame) = update.frame {
+                    self.frame_data_store.insert_batch(&mut batch, cursor.next_seq.strict_sub(1), cursor.tail_hash, frame).unwrap();
+                }
+                self.block_queue_store.insert_batch(&mut batch, current, cursor).unwrap();
+            }
         }
         self.utxo_diffs_store.insert_batch(&mut batch, current, Arc::new(mergeset_diff)).unwrap();
         self.acceptance_data_store.insert_batch(&mut batch, current, Arc::new(acceptance_data)).unwrap();
@@ -1019,9 +1034,11 @@ impl VirtualStateProcessor {
         // Apply the accumulated diff to the virtual UTXO set
         virtual_write.utxo_set.write_diff_batch(&mut batch, &accumulated_diff.utxos).unwrap();
 
-        if let Some(diff) = accumulated_diff.queue.take() {
-            diff.write_batch(&virtual_write.quhash, &mut batch).unwrap();
-        }
+        let active_frame_write = accumulated_diff.queue.take().map(|diff| {
+            let mut active = self.active_frame_store.write();
+            diff.write_batch(&mut *active, &mut virtual_write.spend_set, &mut batch).unwrap();
+            active
+        });
 
         // Update virtual state
         virtual_write.state.set_batch(&mut batch, new_virtual_state.clone()).unwrap();
@@ -1033,6 +1050,7 @@ impl VirtualStateProcessor {
         self.db.write(batch).unwrap();
 
         // Calling the drops explicitly after the batch is written in order to avoid possible errors.
+        drop(active_frame_write);
         drop(virtual_write);
         drop(selected_chain_write);
     }
@@ -1593,16 +1611,7 @@ impl VirtualStateProcessor {
                 CommitmentUpdate::QuHash(QueueUpdate { cursor: Cursor::initial(), frame: None, spends: Default::default() })
             }
         };
-        self.commit_utxo_state(
-            &self.virtual_stores.read(),
-            self.genesis.hash,
-            UtxoDiff::default(),
-            update,
-            AcceptanceData::default(),
-            ZERO_HASH,
-            None,
-            0,
-        );
+        self.commit_utxo_state(self.genesis.hash, UtxoDiff::default(), update, AcceptanceData::default(), ZERO_HASH, None, 0);
 
         // Init the virtual selected chain store
         let mut batch = WriteBatch::default();
@@ -1629,6 +1638,7 @@ impl VirtualStateProcessor {
         new_pruning_point: Hash,
         mut imported_utxo_multiset: MuHash,
     ) -> PruningImportResult<()> {
+        // TODO(QuHash): Verify and install the imported queue and spend set before initializing virtual.
         if self.block_version == BLOCK_VERSION_PQ {
             return Err(PruningImportError::QuHashImportUnsupported);
         }

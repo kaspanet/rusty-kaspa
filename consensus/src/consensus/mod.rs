@@ -176,6 +176,7 @@ impl Consensus {
         mining_rules: Arc<MiningRules>,
     ) -> Self {
         // Only TestConsensus with a fresh temporary DB can use the in-memory queue.
+        // TODO(QuHash): Remove this guard and merge new_inner back into new once the stores are persistent.
         assert_eq!(config.block_version(), BLOCK_VERSION, "QuHash requires persistent queue stores");
         Self::new_inner(
             db,
@@ -203,6 +204,7 @@ impl Consensus {
         let perf_params = &config.perf;
         let is_consensus_exiting: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
+        // TODO(QuHash): Allow initialization from a verified pruning-point snapshot.
         assert!(params.block_version() == BLOCK_VERSION || config.process_genesis, "in-memory QuHash must start from genesis");
 
         //
@@ -1162,6 +1164,7 @@ impl ConsensusApi for Consensus {
         trusted_set: &[TrustedBlock],
         header_only_chain_segment: &[Arc<Header>],
     ) -> PruningImportResult<()> {
+        // TODO(QuHash): Enable proof application when the sync flow supports queue snapshots.
         if self.config.block_version() != BLOCK_VERSION {
             return Err(PruningImportError::QuHashImportUnsupported);
         }
@@ -1169,6 +1172,7 @@ impl ConsensusApi for Consensus {
     }
 
     fn import_pruning_points(&self, pruning_points: PruningPointsList) -> PruningImportResult<()> {
+        // TODO(QuHash): Enable pruning-point import together with queue snapshot import.
         if self.config.block_version() != BLOCK_VERSION {
             return Err(PruningImportError::QuHashImportUnsupported);
         }
@@ -1176,6 +1180,7 @@ impl ConsensusApi for Consensus {
     }
 
     fn append_imported_pruning_point_utxos(&self, utxoset_chunk: &[(TransactionOutpoint, UtxoEntry)], current_multiset: &mut MuHash) {
+        // TODO(QuHash): Match each imported UTXO against the live digests derived from the queue.
         assert_eq!(self.config.block_version(), BLOCK_VERSION, "QuHash pruning-point import requires a queue snapshot");
         let mut pruning_meta_write = self.pruning_meta_stores.write();
         pruning_meta_write.utxo_set.write_many(utxoset_chunk).unwrap();

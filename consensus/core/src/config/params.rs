@@ -472,6 +472,7 @@ impl Params {
         min(self.blockrate.pruning_depth, anticone_finalization_depth)
     }
 
+    // TODO(QuHash): Select the version by DAA score once scheduled migration is supported.
     pub fn block_version(&self) -> u16 {
         match self.pq_activation.0 {
             ForkActivation::NEVER => BLOCK_VERSION,

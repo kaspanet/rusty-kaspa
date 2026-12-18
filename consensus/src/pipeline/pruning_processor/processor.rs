@@ -32,7 +32,7 @@ use kaspa_consensus_core::{
     blockhash::ORIGIN,
     blockstatus::BlockStatus::StatusHeaderOnly,
     config::Config,
-    constants::BLOCK_VERSION,
+    constants::{BLOCK_VERSION, BLOCK_VERSION_PQ},
     pruning::{PruningPointProof, PruningPointTrustedData},
     trusted::ExternalGhostdagData,
     utxo::UtxoAccumulator,
@@ -42,6 +42,7 @@ use kaspa_core::{debug, info, trace, warn};
 use kaspa_database::prelude::{BatchDbWriter, DB, MemoryWriter, StoreResultExt};
 use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
+use kaspa_quhash_store::{ActiveFrameStore, BlockQueueStore, FrameDataStore};
 use kaspa_utils::iter::IterExtensions;
 use parking_lot::RwLockUpgradableReadGuard;
 use rocksdb::WriteBatch;
@@ -275,6 +276,7 @@ impl PruningProcessor {
         }
 
         // A QuHash commitment also depends on the retained queue, not just the live UTXO set.
+        // TODO(QuHash): Verify the pruning-point UTXO set against its queue using the snapshot verifier.
         if self.config.enable_sanity_checks && self.config.block_version() == BLOCK_VERSION {
             info!("Performing a sanity check that the new UTXO set has the expected UTXO commitment");
             self.assert_utxo_commitment(new_pruning_point);
@@ -434,10 +436,21 @@ impl PruningProcessor {
                 selected_chain_write.prune_below_point(BatchDbWriter::new(&mut batch), retention_period_root).unwrap();
             }
 
+            // Keep the retention root's entire head frame, even if its cursor skips a prefix.
+            // TODO(QuHash): During migration, check whether the retention root has a queue.
+            let active_frame_write = (self.config.block_version() == BLOCK_VERSION_PQ).then(|| {
+                let first_seq = self.block_queue_store.block_cursor(retention_period_root).unwrap().first_seq();
+                let mut active = self.active_frame_store.write();
+                active.prune_below(&mut batch, first_seq).unwrap();
+                self.frame_data_store.prune_below(&mut batch, first_seq).unwrap();
+                active
+            });
+
             // Flush the batch to the DB
             self.db.write(batch).unwrap();
 
             // Calling the drops explicitly after the batch is written in order to avoid possible errors.
+            drop(active_frame_write);
             drop(selected_chain_write);
             drop(tips_write);
         }
@@ -486,7 +499,10 @@ impl PruningProcessor {
                 let mut statuses_write = self.statuses_store.write();
 
                 // Prune data related to block bodies and UTXO state
-                if self.config.block_version() == BLOCK_VERSION {
+                // TODO(QuHash): Prune both stores for blocks in the migration period.
+                if self.config.block_version() == BLOCK_VERSION_PQ {
+                    self.block_queue_store.delete_batch(&mut batch, current).unwrap();
+                } else {
                     self.utxo_multisets_store.delete_batch(&mut batch, current).unwrap();
                 }
                 self.utxo_diffs_store.delete_batch(&mut batch, current).unwrap();

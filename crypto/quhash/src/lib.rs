@@ -45,8 +45,8 @@ const NODE: &[u8] = b"QuHashNode";
 const LINK_FRAME: &[u8] = b"QuHashLinkFrame";
 const INIT: &[u8] = b"QuHashInit";
 
-// TODO: Consider extending blake2b_hasher! to generate a distinct 48-byte hasher type per domain.
-// TODO: Revisit personal vs key before activation. Personalization avoids compressing an extra key block
+// TODO(QuHash): Consider extending blake2b_hasher! to generate a distinct 48-byte hasher type per domain.
+// TODO(QuHash): Revisit personal vs key before activation. Personalization avoids compressing an extra key block
 // per hash. Keyed hashing follows kaspa-hashes conventions and may make these hashes easier to reproduce
 // in other environments, such as ZK guest programs or the script engine if OpBlake2bWithKey gains 48-byte output support.
 fn hasher(domain: &[u8]) -> State {

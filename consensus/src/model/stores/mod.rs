@@ -11,6 +11,7 @@ pub mod past_pruning_points;
 pub mod pruning;
 pub mod pruning_meta;
 pub mod pruning_samples;
+pub mod quhash;
 pub mod reachability;
 pub mod relations;
 pub mod selected_chain;

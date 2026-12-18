@@ -1,10 +1,11 @@
 //! A validated block owns a cursor and may append an immutable frame.
 //! Active frame mappings and the spend set follow the selected chain up to the sink.
+//! Persistent stores add their writes to the caller's batch.
 
 use kaspa_hashes::Hash;
 use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff};
 use rocksdb::WriteBatch;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 mod view;
 pub use view::{QueueDiff, QueueView};
@@ -22,34 +23,50 @@ pub enum MissingKey {
     ActiveFrame(u64),
 }
 
-/// Persistent writes share the block or virtual state's RocksDB batch.
-/// Callers synchronize access to in-memory state, which may change immediately.
-pub trait QuHashStore {
+/// A validated block has a cursor even if its mergeset appended no frame.
+pub trait BlockQueueStore {
     type Error: From<MissingKey>;
 
-    /// A missing cursor, frame or active mapping is an error.
     fn block_cursor(&self, block: Hash) -> Result<Cursor, Self::Error>;
-    fn frame(&self, seq: u64, tail_hash: Hash384) -> Result<Arc<Frame>, Self::Error>;
+    fn insert_batch(&self, batch: &mut WriteBatch, block: Hash, cursor: Cursor) -> Result<(), Self::Error>;
+    fn delete_batch(&self, batch: &mut WriteBatch, block: Hash) -> Result<(), Self::Error>;
+}
 
-    /// Tail hash after frame `seq` on the active history, including retained rollback history.
+/// Immutable frame bodies, shared by blocks with the same ordinal and tail.
+pub trait FrameDataStore {
+    type Error: From<MissingKey>;
+
+    fn frame(&self, seq: u64, tail_hash: Hash384) -> Result<Arc<Frame>, Self::Error>;
+    fn insert_batch(&self, batch: &mut WriteBatch, seq: u64, tail_hash: Hash384, frame: Frame) -> Result<(), Self::Error>;
+
+    /// Reclaim all fork variants strictly below the safe ordinal.
+    fn prune_below(&self, batch: &mut WriteBatch, first_seq: u64) -> Result<(), Self::Error>;
+}
+
+/// The sink's frame history, including retained mappings behind the queue head.
+pub trait ActiveFrameStoreReader {
+    type Error: From<MissingKey>;
+
     fn active_tail(&self, seq: u64) -> Result<Hash384, Self::Error>;
+}
+
+/// Like the selected chain index, edits require a write guard through batch publication.
+pub trait ActiveFrameStore: ActiveFrameStoreReader {
+    /// Replace the old suffix with the new tails in order. An empty range appends.
+    /// This changes only the index. The frames remain available for rollback.
+    fn apply_changes(&mut self, batch: &mut WriteBatch, old_suffix: Range<u64>, tails: &[Hash384]) -> Result<(), Self::Error>;
+
+    fn prune_below(&mut self, batch: &mut WriteBatch, first_seq: u64) -> Result<(), Self::Error>;
+}
+
+/// Spend markers for the sink's queue, protected by the virtual lock.
+pub trait SpendSetStore {
+    type Error: From<MissingKey>;
 
     /// True exactly while both the creation and spend are in the active queue.
     fn is_spent(&self, digest: &Hash384) -> Result<bool, Self::Error>;
 
     /// One answer per digest in input order, including repeats.
     fn is_spent_batch(&self, digests: &[Hash384]) -> Result<Vec<bool>, Self::Error>;
-
-    /// Store the block's cursor even when its mergeset appended no frame.
-    fn insert_block(&self, batch: &mut WriteBatch, block: Hash, cursor: Cursor, frame: Option<Frame>) -> Result<(), Self::Error>;
-    fn delete_block(&self, batch: &mut WriteBatch, block: Hash) -> Result<(), Self::Error>;
-
-    fn set_active_tail(&self, batch: &mut WriteBatch, seq: u64, tail_hash: Hash384) -> Result<(), Self::Error>;
-    fn apply_spends(&self, batch: &mut WriteBatch, spends: SpendDiff) -> Result<(), Self::Error>;
-
-    /// Drop mappings at and above `next_seq` on a reorg. Retain the frames.
-    fn truncate_active(&self, batch: &mut WriteBatch, next_seq: u64) -> Result<(), Self::Error>;
-
-    /// Reclaim all frame variants and mappings strictly below the safe ordinal.
-    fn prune_below(&self, batch: &mut WriteBatch, first_seq: u64) -> Result<(), Self::Error>;
+    fn apply_spends(&mut self, batch: &mut WriteBatch, spends: SpendDiff) -> Result<(), Self::Error>;
 }

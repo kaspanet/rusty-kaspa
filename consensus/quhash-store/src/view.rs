@@ -1,4 +1,4 @@
-use crate::{MissingKey, QuHashStore};
+use crate::{ActiveFrameStore, ActiveFrameStoreReader, FrameDataStore, MissingKey, SpendSetStore};
 use kaspa_quhash::{Cursor, Event, Frame, Hash384, INSPECTIONS_PER_SPEND, QueueReader, SpendDiff, SpendSet};
 use rocksdb::WriteBatch;
 use std::{
@@ -66,9 +66,15 @@ impl QueueDiff {
 
     /// Rewind one block from child to parent. Read the retained frames before
     /// changing any mappings so a failed read leaves the diff intact.
-    pub fn detach<S: QuHashStore>(&mut self, store: &S, parent: &Cursor, child: &Cursor) -> Result<(), S::Error> {
+    pub fn detach<F: FrameDataStore>(
+        &mut self,
+        frames: &F,
+        active: &impl ActiveFrameStoreReader<Error = F::Error>,
+        parent: &Cursor,
+        child: &Cursor,
+    ) -> Result<(), F::Error> {
         debug_assert_eq!(child.next_seq, self.next_seq());
-        let spends = QueueView::new(store, self).transition_spends(parent, child)?;
+        let spends = self.transition_spends(frames, active, parent, child)?;
         if child.next_seq != parent.next_seq {
             if let Some(tail) = self.attached_tails.pop() {
                 debug_assert_eq!(tail, child.tail_hash);
@@ -87,23 +93,28 @@ impl QueueDiff {
     }
 
     /// Follow a previously validated child of the current candidate.
-    pub fn attach_cached<S: QuHashStore>(&mut self, store: &S, parent: &Cursor, child: &Cursor) -> Result<(), S::Error> {
+    pub fn attach_cached<F: FrameDataStore>(
+        &mut self,
+        frames: &F,
+        active: &impl ActiveFrameStoreReader<Error = F::Error>,
+        parent: &Cursor,
+        child: &Cursor,
+    ) -> Result<(), F::Error> {
         debug_assert_eq!(parent.next_seq, self.next_seq());
-        let spends = QueueView::new(store, self).transition_spends(parent, child)?;
+        let spends = self.transition_spends(frames, active, parent, child)?;
         self.attach(child, &spends);
         Ok(())
     }
 
-    /// Apply the winning history under the caller's virtual write lock.
-    pub fn write_batch<S: QuHashStore>(self, store: &S, batch: &mut WriteBatch) -> Result<(), S::Error> {
-        let mut seq = self.split_seq;
-        for tail in self.attached_tails {
-            store.set_active_tail(batch, seq, tail)?;
-            seq = seq.strict_add(1);
-        }
-        if seq < self.split_seq.strict_add(self.detached_tails.len() as u64) {
-            store.truncate_active(batch, seq)?;
-        }
+    /// Apply the winning history under the virtual and active frame write locks.
+    pub fn write_batch<A: ActiveFrameStore>(
+        self,
+        active: &mut A,
+        spend_set: &mut impl SpendSetStore<Error = A::Error>,
+        batch: &mut WriteBatch,
+    ) -> Result<(), A::Error> {
+        let old_suffix = self.split_seq..self.split_seq.strict_add(self.detached_tails.len() as u64);
+        active.apply_changes(batch, old_suffix, &self.attached_tails)?;
         if self.spends.is_empty() {
             return Ok(());
         }
@@ -115,31 +126,37 @@ impl QueueDiff {
                 spends.removed.push(digest);
             }
         }
-        store.apply_spends(batch, spends)
+        spend_set.apply_spends(batch, spends)
     }
-}
 
-/// Reads the candidate's queue while the caller holds the virtual read lock.
-/// Borrowing the diff keeps prefetched answers local to this version of the view.
-pub struct QueueView<'a, S> {
-    store: &'a S,
-    diff: &'a QueueDiff,
-    frames: HashMap<u64, Arc<Frame>>,
-    spends: HashMap<Hash384, bool>,
-}
-
-impl<'a, S: QuHashStore> QueueView<'a, S> {
-    pub fn new(store: &'a S, diff: &'a QueueDiff) -> Self {
-        Self { store, diff, frames: HashMap::new(), spends: HashMap::new() }
+    fn frame<F: FrameDataStore>(
+        &self,
+        frames: &F,
+        active: &impl ActiveFrameStoreReader<Error = F::Error>,
+        seq: u64,
+    ) -> Result<Arc<Frame>, F::Error> {
+        let tail = if seq < self.split_seq {
+            active.active_tail(seq)?
+        } else {
+            let index = seq.strict_sub(self.split_seq) as usize;
+            *self.attached_tails.get(index).ok_or(MissingKey::ActiveFrame(seq))?
+        };
+        frames.frame(seq, tail)
     }
 
     /// Recover the forward spend diff from parent = C S and child = S A.
     /// Only the consumed prefix C and the appended frame A need to be read.
-    fn transition_spends(&self, parent: &Cursor, child: &Cursor) -> Result<SpendDiff, S::Error> {
+    fn transition_spends<F: FrameDataStore>(
+        &self,
+        frames: &F,
+        active: &impl ActiveFrameStoreReader<Error = F::Error>,
+        parent: &Cursor,
+        child: &Cursor,
+    ) -> Result<SpendDiff, F::Error> {
         // A cached child may belong to a different branch at this ordinal.
         let frame = if child.next_seq != parent.next_seq {
             debug_assert_eq!(child.next_seq, parent.next_seq.strict_add(1));
-            Some(self.store.frame(parent.next_seq, child.tail_hash)?)
+            Some(frames.frame(parent.next_seq, child.tail_hash)?)
         } else {
             None
         };
@@ -154,10 +171,10 @@ impl<'a, S: QuHashStore> QueueView<'a, S> {
         let mut creations = SpendSet::new();
         let mut skip = parent.skip as usize;
         for seq in parent.first_seq()..parent.next_seq {
-            let frame = self.frame(seq)?;
-            let active = &frame.events()[skip..];
-            let count = remaining.min(active.len() as u64);
-            for &event in &active[..count as usize] {
+            let frame = self.frame(frames, active, seq)?;
+            let events = &frame.events()[skip..];
+            let count = remaining.min(events.len() as u64);
+            for &event in &events[..count as usize] {
                 match event {
                     Event::Create(x) => {
                         creations.insert(x);
@@ -196,10 +213,32 @@ impl<'a, S: QuHashStore> QueueView<'a, S> {
         spends.removed.extend(creations);
         Ok(spends)
     }
+}
+
+/// Reads the candidate's queue while the caller holds the virtual read lock.
+/// Borrowing the diff keeps prefetched answers local to this version of the view.
+pub struct QueueView<'a, F, A, S> {
+    frame_data: &'a F,
+    active: &'a A,
+    spend_set: &'a S,
+    diff: &'a QueueDiff,
+    frames: HashMap<u64, Arc<Frame>>,
+    spends: HashMap<Hash384, bool>,
+}
+
+impl<'a, F, A, S> QueueView<'a, F, A, S>
+where
+    F: FrameDataStore,
+    A: ActiveFrameStoreReader<Error = F::Error>,
+    S: SpendSetStore<Error = F::Error>,
+{
+    pub fn new(frame_data: &'a F, active: &'a A, spend_set: &'a S, diff: &'a QueueDiff) -> Self {
+        Self { frame_data, active, spend_set, diff, frames: HashMap::new(), spends: HashMap::new() }
+    }
 
     /// Fetch the prefix that [`Queue::apply`](kaspa_quhash::Queue::apply) will inspect for this mergeset.
     /// New spends are already marked by the queue before its first inspection.
-    pub fn prefetch(mut self, parent: &Cursor, events: &[Event]) -> Result<Self, S::Error> {
+    pub fn prefetch(mut self, parent: &Cursor, events: &[Event]) -> Result<Self, F::Error> {
         let mut new_spends = SpendSet::new();
         for &event in events {
             if let Event::Spend(digest) = event {
@@ -229,33 +268,32 @@ impl<'a, S: QuHashStore> QueueView<'a, S> {
             skip = 0;
         }
         if !unresolved.is_empty() {
-            let answers = self.store.is_spent_batch(&unresolved)?;
+            let answers = self.spend_set.is_spent_batch(&unresolved)?;
             self.spends.extend(unresolved.into_iter().zip(answers));
         }
         Ok(self)
     }
 }
 
-impl<S: QuHashStore> QueueReader for QueueView<'_, S> {
-    type Error = S::Error;
+impl<F, A, S> QueueReader for QueueView<'_, F, A, S>
+where
+    F: FrameDataStore,
+    A: ActiveFrameStoreReader<Error = F::Error>,
+    S: SpendSetStore<Error = F::Error>,
+{
+    type Error = F::Error;
 
-    fn frame(&self, seq: u64) -> Result<Arc<Frame>, S::Error> {
+    fn frame(&self, seq: u64) -> Result<Arc<Frame>, Self::Error> {
         if let Some(frame) = self.frames.get(&seq) {
             return Ok(frame.clone());
         }
-        let tail = if seq < self.diff.split_seq {
-            self.store.active_tail(seq)?
-        } else {
-            let index = seq.strict_sub(self.diff.split_seq) as usize;
-            *self.diff.attached_tails.get(index).ok_or(MissingKey::ActiveFrame(seq))?
-        };
-        self.store.frame(seq, tail)
+        self.diff.frame(self.frame_data, self.active, seq)
     }
 
-    fn is_spent(&self, digest: &Hash384) -> Result<bool, S::Error> {
+    fn is_spent(&self, digest: &Hash384) -> Result<bool, Self::Error> {
         if let Some(&spent) = self.diff.spends.get(digest).or_else(|| self.spends.get(digest)) {
             return Ok(spent);
         }
-        self.store.is_spent(digest)
+        self.spend_set.is_spent(digest)
     }
 }

@@ -80,6 +80,7 @@ impl TestConsensus {
         Self { params: config.params.clone(), consensus, block_builder, _db_lifetime: Default::default() }
     }
 
+    // TODO(QuHash): Switch both temporary DB constructors back to Consensus::new when the stores are persistent.
     /// Creates a test consensus instance based on `config` with a temp DB and the provided `notification_sender`
     pub fn with_notifier(config: &Config, notification_sender: Sender<Notification>, context: SubscriptionContext) -> Self {
         let (db_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));

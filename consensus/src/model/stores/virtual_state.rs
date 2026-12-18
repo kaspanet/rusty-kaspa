@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use super::ghostdag::GhostdagData;
+use super::quhash::SpendSetStore;
 use super::utxo_set::DbUtxoSetStore;
 use arc_swap::ArcSwap;
 use kaspa_consensus_core::api::stats::VirtualStateStats;
@@ -318,35 +319,22 @@ impl LkgVirtualState {
 pub struct VirtualStores {
     pub state: DbVirtualStateStore,
     pub utxo_set: DbUtxoSetStore,
-    pub quhash: kaspa_quhash_store::memory::MemoryQuHashStore,
+    pub spend_set: SpendSetStore,
 }
 
 impl VirtualStores {
     pub fn new(db: Arc<DB>, lkg_virtual_state: LkgVirtualState, utxoset_cache_policy: CachePolicy, block_version: u16) -> Self {
         let quhash = block_version == BLOCK_VERSION_PQ;
-        // A new memory backend cannot resume the sink's queue from persisted virtual state.
+        // TODO(QuHash): Validate the persisted sink cursor on reopen once queue stores are durable.
         if quhash {
             assert!(db.get_pinned(tagged_key()).unwrap().is_none(), "cannot reopen QuHash with empty queue stores");
         }
         Self {
             state: DbVirtualStateStore::open(db.clone(), lkg_virtual_state, quhash),
             utxo_set: DbUtxoSetStore::new(db, utxoset_cache_policy, DatabaseStorePrefixes::VirtualUtxoset.into()),
-            quhash: Default::default(),
+            // TODO(QuHash): Open the persistent spend set with whole-key Bloom filtering.
+            spend_set: SpendSetStore::default(),
         }
-    }
-
-    /// Seed the test backend after the genesis block's DB write. Ordinary
-    /// genesis has no frame. A funded test DAG starts with one creation frame.
-    #[cfg(test)]
-    pub fn init_quhash_genesis(&mut self, genesis: Hash, cursor: Cursor, frame: Option<kaspa_quhash::Frame>) {
-        use kaspa_quhash_store::QuHashStore;
-
-        let mut batch = WriteBatch::default();
-        assert_eq!(cursor.next_seq, u64::from(frame.is_some()));
-        if frame.is_some() {
-            self.quhash.set_active_tail(&mut batch, 0, cursor.tail_hash).unwrap();
-        }
-        self.quhash.insert_block(&mut batch, genesis, cursor, frame).unwrap();
     }
 }
 
@@ -366,6 +354,7 @@ fn tagged_key() -> Vec<u8> {
 }
 
 /// Fixed-mode networks keep their own row format until the database upgrade.
+// TODO(QuHash): Upgrade both legacy layouts to the tagged row before loading the last known good state.
 #[derive(Clone)]
 enum VirtualStateAccess {
     Toccata(CachedDbItem<ToccataRow, PreToccataVirtualState>),
