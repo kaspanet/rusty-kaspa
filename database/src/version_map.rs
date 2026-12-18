@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::prelude::{Cache, CachePolicy, DB, DbKey, DbWriter, StoreError, StoreResult};
+use rocksdb::WriteBatch;
+
+use crate::prelude::{BatchDbWriter, Cache, CachePolicy, DB, DbKey, DbWriter, StoreError, StoreResult};
 use crate::registry::DatabaseStorePrefixes;
 
 /// Database namespaces of a version map: the entries and the id markers.
@@ -29,6 +31,25 @@ impl VersionNamespaces {
 /// Value of the counter image before the first reservation reads the database.
 const UNLOADED: u64 = u64::MAX;
 
+/// Id a reservation handed out: the only currency accepted when staging a new
+/// id's entry or marker, so a staged marker always came off a map's image.
+/// The numeric id, for records keyed under it, is [`Self::get`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservedId(u64);
+
+impl ReservedId {
+    /// The reserved id, for records keyed under it.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+
+    /// An id an allocator outside this map handed out of an id space of its
+    /// own; never an id this map should resolve or mark.
+    pub fn new(id: u64) -> Self {
+        Self(id)
+    }
+}
+
 /// Insert-once map from a key to the `u64` version registered under it: one
 /// entry per key, `prefix | key` to the version as eight big-endian bytes.
 ///
@@ -41,10 +62,53 @@ const UNLOADED: u64 = u64::MAX;
 /// database never regress each other's catch-up. An entry never changes
 /// afterwards, so a cached entry always equals the stored one, and a version
 /// read from the database enters the cache as well. A clone is the same storage
-/// as its original: one entries namespace, one cache and one id image.
+/// as its original: one entries namespace, one cache and one id image. Two
+/// independently constructed maps over the same namespaces carry two id images
+/// and can hand out the same id, so share one instance through clones instead.
 ///
 /// Keys that are equal must have equal bytes: the cache identifies a key by
 /// `Hash` and `Eq`, the database by its bytes.
+///
+/// # How to use
+///
+/// A key the map may register on its own needs [`Self::register`] alone. When
+/// other writes must commit with the registration, reserve an id, stage the
+/// registration into the caller's batch, and commit the batch (the entry cache
+/// fills on the first read after the commit):
+///
+/// ```
+/// use kaspa_database::create_temp_db;
+/// use kaspa_database::prelude::{BatchDbWriter, ConnBuilder, VersionMap, VersionNamespaces};
+/// use rocksdb::WriteBatch;
+///
+/// let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+/// let map = VersionMap::<[u8; 8]>::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+///
+/// let id = map.reserve().unwrap();
+/// let mut batch = WriteBatch::default();
+/// map.register_into(&mut BatchDbWriter::new(&mut batch), &id.get().to_be_bytes(), id).unwrap();
+/// // ... stage the records naming the id into the same batch ...
+/// db.write(batch).unwrap(); // the registration and its records commit together
+/// assert_eq!(map.get(&id.get().to_be_bytes()).unwrap(), Some(id.get()));
+/// ```
+///
+/// Marking an id no key holds, so the records published under it own it:
+///
+/// ```
+/// use kaspa_database::create_temp_db;
+/// use kaspa_database::prelude::{BatchDbWriter, ConnBuilder, VersionMap, VersionNamespaces};
+/// use rocksdb::WriteBatch;
+///
+/// let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+/// let map = VersionMap::<[u8; 8]>::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+///
+/// let id = map.reserve().unwrap();
+/// let mut batch = WriteBatch::default();
+/// map.mark_into(&mut BatchDbWriter::new(&mut batch), id).unwrap();
+/// // ... stage the records published under the id into the same batch ...
+/// db.write(batch).unwrap(); // the id becomes durable with them
+/// assert_eq!(map.get(&id.get().to_be_bytes()).unwrap(), None);
+/// ```
 #[derive(Clone)]
 pub struct VersionMap<K>
 where
@@ -104,21 +168,32 @@ where
         self.cache.insert(key.clone(), version);
     }
 
-    /// Put the registration of `key` at the caller-supplied `version` and its
-    /// id marker into `writer`. Nothing is visible until that batch commits,
+    /// Put the registration of `key` at the reserved `id` and its id marker
+    /// into `writer`. Nothing is visible until that batch commits,
     /// and the entry cache is not touched here: a registration enters the cache
     /// through its first read. The marker rides the same batch as the entry, so
     /// a crash cannot strand an entry without its marker, and markers being additive,
     /// no commit order regresses the markers a later map instance catches up from.
-    pub fn register_into(&self, writer: &mut impl DbWriter, key: &K, version: u64) -> StoreResult<()> {
-        self.put(writer, key, version)?;
-        self.mark_into(writer, version)
+    pub fn register_into(&self, writer: &mut impl DbWriter, key: &K, id: ReservedId) -> StoreResult<()> {
+        self.put(writer, key, id.get())?;
+        self.mark_into(writer, id)
     }
 
-    /// Put the marker of `version` (an empty value) into `writer`, for an id no
+    /// Register `key` in a batch of the map's own: reserve an id, stage its
+    /// entry and marker, commit, fill the cache, and return the id.
+    pub fn register(&self, key: &K) -> StoreResult<u64> {
+        let id = self.reserve()?;
+        let mut batch = WriteBatch::default();
+        self.register_into(&mut BatchDbWriter::new(&mut batch), key, id)?;
+        self.db.write(batch).map_err(StoreError::DbError)?;
+        self.cache.insert(key.clone(), id.get());
+        Ok(id.get())
+    }
+
+    /// Put the marker of `id` (an empty value) into `writer`, for an id no
     /// key is registered under: the batch that carries the marker makes the id durable.
-    pub fn mark_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
-        writer.put(self.marker_key(version), [0u8; 0]).map_err(StoreError::DbError)
+    pub fn mark_into(&self, writer: &mut impl DbWriter, id: ReservedId) -> StoreResult<()> {
+        writer.put(self.marker_key(id.get()), [0u8; 0]).map_err(StoreError::DbError)
     }
 
     /// Reserve the next id: install the image from the durable markers on
@@ -127,13 +202,13 @@ where
     /// image. A reserved id whose batch never commits has neither marker nor
     /// entry, so its later re-issue is safe; uniqueness comes from the atomic
     /// increment alone.
-    pub fn reserve(&self) -> StoreResult<u64> {
+    pub fn reserve(&self) -> StoreResult<ReservedId> {
         if self.counter.load(Ordering::Relaxed) == UNLOADED {
             let next = self.last_marked_id()?.map_or(0, |id| id + 1);
             debug_assert!(next != UNLOADED, "the id space is exhausted");
             let _ = self.counter.compare_exchange(UNLOADED, next, Ordering::Acquire, Ordering::Relaxed);
         }
-        Ok(self.counter.fetch_add(1, Ordering::Relaxed))
+        Ok(ReservedId::new(self.counter.fetch_add(1, Ordering::Relaxed)))
     }
 
     /// Key of the id marker `counter | version (u64 BE)`.
@@ -198,15 +273,9 @@ mod tests {
         commit(db, batch);
     }
 
-    /// Register `key` the way a store inserts on its own: reserve an id, commit
-    /// the entry and its marker as one batch, then fill the cache. Returns the id.
-    fn register(db: &DB, map: &VersionMap<Key>, key: &Key) -> u64 {
-        let version = map.reserve().unwrap();
-        let mut batch = WriteBatch::default();
-        map.register_into(&mut BatchDbWriter::new(&mut batch), key, version).unwrap();
-        commit(db, batch);
-        map.write_through(key, version);
-        version
+    /// Register `key` the way a store inserts on its own; returns the id.
+    fn register(_db: &DB, map: &VersionMap<Key>, key: &Key) -> u64 {
+        map.register(key).unwrap()
     }
 
     /// Raw id-marker key `counter | id (u64 BE)`.
@@ -310,16 +379,17 @@ mod tests {
     fn register_into_rides_the_callers_batch() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        let id = map.reserve().unwrap();
         let mut batch = WriteBatch::default();
-        map.register_into(&mut BatchDbWriter::new(&mut batch), &key(1), 0).unwrap();
+        map.register_into(&mut BatchDbWriter::new(&mut batch), &key(1), id).unwrap();
         assert_eq!(map.get(&key(1)).unwrap(), None, "nothing is visible before the batch commits");
-        assert_eq!(db.get(marker(0)).unwrap(), None);
+        assert_eq!(db.get(marker(id.get())).unwrap(), None);
         assert!(!map.is_cached(&key(1)), "the map caches nothing on its own");
 
         commit(&db, batch);
-        assert_eq!(map.get(&key(1)).unwrap(), Some(0), "a read serves the committed entry");
+        assert_eq!(map.get(&key(1)).unwrap(), Some(id.get()), "a read serves the committed entry");
         assert!(map.is_cached(&key(1)), "the answering read refills the cache");
-        assert!(db.get(marker(0)).unwrap().is_some(), "the marker committed with the batch");
+        assert!(db.get(marker(id.get())).unwrap().is_some(), "the marker committed with the batch");
     }
 
     /// Clones are one storage: interleaved registrations through an original
@@ -371,8 +441,9 @@ mod tests {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
         let mut batch = WriteBatch::default();
-        assert_eq!(map.reserve().unwrap(), 0);
-        map.mark_into(&mut BatchDbWriter::new(&mut batch), 0).unwrap();
+        let id = map.reserve().unwrap();
+        assert_eq!(id.get(), 0);
+        map.mark_into(&mut BatchDbWriter::new(&mut batch), id).unwrap();
         assert_eq!(db.get(marker(0)).unwrap(), None, "nothing is durable before the batch commits");
 
         commit(&db, batch);
