@@ -24,8 +24,12 @@ impl MempoolOutpointSpenders {
     }
 
     pub(crate) fn remove_transaction(&mut self, transaction: &MutableTransaction) {
+        let transaction_id = transaction.id();
         for input in transaction.tx.inputs.iter() {
-            self.outpoint_owner_id.remove(&input.previous_outpoint);
+            // Only drop entries this transaction owns, so removing a stale spender cannot unindex the current one
+            if self.outpoint_owner_id.get(&input.previous_outpoint) == Some(&transaction_id) {
+                self.outpoint_owner_id.remove(&input.previous_outpoint);
+            }
         }
     }
 
@@ -67,5 +71,33 @@ impl MempoolOutpointSpenders {
             }
         }
         double_spends
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaspa_consensus_core::{
+        constants::TX_VERSION,
+        subnets::SUBNETWORK_ID_NATIVE,
+        tx::{Transaction, TransactionInput},
+    };
+    use kaspa_hashes::Hash;
+
+    fn spending_tx(outpoint: TransactionOutpoint, lock_time: u64) -> MutableTransaction {
+        let input = TransactionInput::new(outpoint, vec![], 0, 0);
+        MutableTransaction::from_tx(Transaction::new(TX_VERSION, vec![input], vec![], lock_time, SUBNETWORK_ID_NATIVE, 0, vec![]))
+    }
+
+    #[test]
+    fn test_removing_a_spender_keeps_another_spender_of_the_same_outpoint() {
+        let outpoint = TransactionOutpoint::new(Hash::from_bytes([1; 32]), 0);
+        let (first, second) = (spending_tx(outpoint, 0), spending_tx(outpoint, 1));
+        let mut spenders = MempoolOutpointSpenders::new();
+        spenders.add_transaction(&first);
+        spenders.add_transaction(&second);
+
+        spenders.remove_transaction(&first);
+        assert_eq!(spenders.get_outpoint_owner_id(&outpoint), Some(&second.id()));
     }
 }
