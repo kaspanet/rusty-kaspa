@@ -35,6 +35,7 @@ native-tls-vendored = ["workflow-rpc/native-tls-vendored"]
 # process-default provider. Not meant to be enabled directly.
 rustls-ring = ["dep:rustls"]
 wasm32-sdk = ["kaspa-consensus-wasm/wasm32-sdk","kaspa-rpc-core/wasm32-sdk","workflow-rpc/wasm32-sdk"]
+test-util = []
 
 [lib]
 crate-type = ["cdylib", "lib"]
