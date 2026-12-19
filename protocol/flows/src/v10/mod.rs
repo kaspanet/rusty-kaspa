@@ -47,8 +47,6 @@ pub(crate) fn register_flows(ctx: FlowContext, router: Arc<Router>, use_ibd_chun
             router.subscribe(vec![
                 KaspadMessagePayloadType::BlockHeaders,
                 KaspadMessagePayloadType::DoneHeaders,
-                KaspadMessagePayloadType::IbdBlockLocatorHighestHash,
-                KaspadMessagePayloadType::IbdBlockLocatorHighestHashNotFound,
                 KaspadMessagePayloadType::BlockWithTrustedDataV4,
                 KaspadMessagePayloadType::DoneBlocksWithTrustedData,
                 KaspadMessagePayloadType::IbdChainBlockLocator,

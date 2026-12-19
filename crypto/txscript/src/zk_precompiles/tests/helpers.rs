@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 use kaspa_consensus_core::{
     hashing::sighash::SigHashReusedValuesUnsync,
     tx::{PopulatedTransaction, Transaction, TransactionId, TransactionInput, TransactionOutpoint, UtxoEntry},

@@ -1,3 +1,19 @@
+#[test]
+fn malformed_script_public_key_in_transaction_output_returns_error() {
+    use crate::model::RpcTransactionOutput;
+
+    for json in [
+        r#"{"value":0,"scriptPublicKey":{"version":"0","script":"51"}}"#,
+        r#"{"value":0,"scriptPublicKey":{"version":0,"script":51}}"#,
+    ] {
+        let value = serde_json::from_str(json).unwrap();
+        assert!(serde_json::from_value::<RpcTransactionOutput>(value).is_err(), "{json}");
+    }
+
+    let output = serde_json::from_str::<RpcTransactionOutput>(r#"{"value":0,"scriptPublicKey":{"version":0,"script":"51"}}"#).unwrap();
+    assert_eq!(output.script_public_key.script(), &[0x51]);
+}
+
 #[cfg(test)]
 mod mockery {
 
@@ -572,6 +588,23 @@ mod mockery {
         }
     }
 
+    impl Mock for RpcGetUtxosByCovenantIdsCursor {
+        fn mock() -> Self {
+            RpcGetUtxosByCovenantIdsCursor {
+                start_covenant_id: mock(),
+                start_daa_score: mock(),
+                start_script_public_key: mock(),
+                start_outpoint: mock(),
+            }
+        }
+    }
+
+    impl Mock for RpcUtxosByCovenantIdsEntry {
+        fn mock() -> Self {
+            RpcUtxosByCovenantIdsEntry { address: mock(), outpoint: mock(), utxo_entry: mock() }
+        }
+    }
+
     impl Mock for ProcessMetrics {
         fn mock() -> Self {
             ProcessMetrics {
@@ -1071,6 +1104,29 @@ mod mockery {
     }
 
     test!(GetUtxosByAddressesResponse);
+
+    impl Mock for GetUtxosByCovenantIdsRequest {
+        fn mock() -> Self {
+            GetUtxosByCovenantIdsRequest {
+                covenant_ids: mock(),
+                script_public_keys: mock(),
+                from_daa_score: mock(),
+                to_daa_score: mock(),
+                cursor: mock(),
+                budget: Some(7),
+            }
+        }
+    }
+
+    test!(GetUtxosByCovenantIdsRequest);
+
+    impl Mock for GetUtxosByCovenantIdsResponse {
+        fn mock() -> Self {
+            GetUtxosByCovenantIdsResponse { entries: mock(), next_cursor: mock() }
+        }
+    }
+
+    test!(GetUtxosByCovenantIdsResponse);
 
     impl Mock for BanRequest {
         fn mock() -> Self {
@@ -1700,7 +1756,7 @@ mod mockery {
             let tx = RpcTransaction {
                 version: 0,
                 inputs: vec![input.clone()],
-                outputs: vec![mock()],
+                outputs: vec![RpcTransactionOutput { covenant: None, ..mock() }],
                 lock_time: 0,
                 subnetwork_id: mock(),
                 gas: 0,

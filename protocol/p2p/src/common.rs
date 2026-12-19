@@ -15,6 +15,9 @@ pub enum ProtocolError {
     #[error("P2P protocol version mismatch - local: {0}, remote: {1}")]
     VersionMismatch(u32, u32),
 
+    #[error("pruning-proof IBD requires P2P protocol v11 or later because v10 does not support chunked proofs")]
+    PruningProofRequiresV11,
+
     #[error("Network mismatch - local: {0}, remote: {1}")]
     WrongNetwork(String, String),
 

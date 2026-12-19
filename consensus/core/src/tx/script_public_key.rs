@@ -171,7 +171,7 @@ impl<'de> Deserialize<'de> for ScriptPublicKey {
                 E: serde::de::Error,
             {
                 use wasm_bindgen::convert::RefFromWasmAbi;
-                let instance_ref = unsafe { Self::Value::ref_from_abi(v) }; // todo add checks for safecast
+                let instance_ref = unsafe { Self::Value::ref_from_abi(wasm_bindgen::__rt::WasmPtr::from_usize(v as usize)) }; // todo add checks for safecast
                 Ok(instance_ref.clone())
             }
             #[cfg(target_arch = "wasm32")]
@@ -242,47 +242,23 @@ impl<'de> Deserialize<'de> for ScriptPublicKey {
                     Script,
                 }
 
-                #[derive(Debug, Clone, Deserialize)]
-                #[serde(untagged)]
-                pub enum Value<'a> {
-                    U16(u16),
-                    #[serde(borrow)]
-                    String(Cow<'a, str>),
-                }
-                impl From<Value<'_>> for u16 {
-                    fn from(value: Value<'_>) -> Self {
-                        let Value::U16(v) = value else { panic!("unexpected conversion: {value:?}") };
-                        v
-                    }
-                }
-
-                impl TryFrom<Value<'_>> for Vec<u8> {
-                    type Error = faster_hex::Error;
-
-                    fn try_from(value: Value) -> Result<Self, Self::Error> {
-                        match value {
-                            Value::U16(_) => {
-                                panic!("unexpected conversion: {value:?}")
-                            }
-                            Value::String(script) => {
-                                let mut script_bytes = vec![0u8; script.len() / 2];
-                                faster_hex::hex_decode(script.as_bytes(), script_bytes.as_mut_slice())?;
-
-                                Ok(script_bytes)
-                            }
-                        }
-                    }
-                }
+                #[derive(Deserialize)]
+                struct BorrowedScript<'a>(#[serde(borrow)] Cow<'a, str>);
 
                 let mut version: Option<u16> = None;
                 let mut script: Option<Vec<u8>> = None;
 
-                while let Some((key, value)) = access.next_entry::<Field, Value>()? {
+                while let Some(key) = access.next_key::<Field>()? {
                     match key {
                         Field::Version => {
-                            version = Some(value.into());
+                            version = Some(access.next_value()?);
                         }
-                        Field::Script => script = Some(value.try_into().map_err(Error::custom)?),
+                        Field::Script => {
+                            let BorrowedScript(value) = access.next_value()?;
+                            let mut script_bytes = vec![0u8; value.len() / 2];
+                            faster_hex::hex_decode(value.as_bytes(), script_bytes.as_mut_slice()).map_err(Error::custom)?;
+                            script = Some(script_bytes);
+                        }
                     }
                     if version.is_some() && script.is_some() {
                         break;
@@ -454,8 +430,6 @@ mod tests {
     }
 
     #[cfg(target_arch = "wasm32")]
-    use wasm_bindgen::convert::IntoWasmAbi;
-    #[cfg(target_arch = "wasm32")]
     use wasm_bindgen_test::wasm_bindgen_test;
     #[cfg(target_arch = "wasm32")]
     use workflow_wasm::serde::{from_value, to_value};
@@ -509,7 +483,7 @@ mod tests {
         let script_hex_js: JsValue = JsValue::from_str(&script_hex);
 
         let expected = ScriptPublicKey::constructor(version, script_hex_js).map_err(|_| ()).unwrap();
-        let wasm_js_value: JsValue = expected.clone().into_abi().into();
+        let wasm_js_value: JsValue = to_value(&expected).unwrap();
 
         let actual = from_value(wasm_js_value).unwrap();
         assert_eq!(expected, actual);

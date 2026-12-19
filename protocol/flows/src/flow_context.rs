@@ -53,7 +53,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{
-    RwLock as AsyncRwLock,
+    Mutex as AsyncMutex, RwLock as AsyncRwLock,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
@@ -249,6 +249,7 @@ pub struct FlowContextInner {
     transactions_spread: AsyncRwLock<TransactionsSpread>,
     shared_transaction_requests: Arc<Mutex<HashMap<TransactionId, RequestScopeMetadata>>>,
     is_ibd_running: Arc<AtomicBool>,
+    pub(crate) smt_import_lock: Arc<AsyncMutex<()>>,
     ibd_metadata: Arc<RwLock<Option<IbdMetadata>>>,
     pub address_manager: Arc<Mutex<AddressManager>>,
     connection_manager: RwLock<Option<Arc<ConnectionManager>>>,
@@ -360,6 +361,7 @@ impl FlowContext {
                 transactions_spread: AsyncRwLock::new(TransactionsSpread::new(hub.clone())),
                 shared_transaction_requests: Arc::new(Mutex::new(HashMap::new())),
                 is_ibd_running: Default::default(),
+                smt_import_lock: Arc::new(AsyncMutex::new(())),
                 ibd_metadata: Default::default(),
                 hub,
                 address_manager,
