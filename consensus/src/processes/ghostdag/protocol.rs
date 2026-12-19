@@ -19,6 +19,8 @@ use crate::{
     processes::difficulty::{calc_work, level_work},
 };
 
+use super::mergeset::CheckedMergesetError;
+
 use super::ordering::*;
 
 #[derive(Clone)]
@@ -133,11 +135,28 @@ impl<T: GhostdagStoreReader, S: RelationsStoreReader, U: ReachabilityService, V:
             // ORIGIN is always a single parent so both blue score and work should remain zero
             return GhostdagData::new_with_selected_parent(selected_parent, 1); // k is only a capacity hint here
         }
+        // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
+        let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
+        self.ghostdag_from_mergeset(selected_parent, ordered_mergeset)
+    }
+
+    /// Compute GHOSTDAG while checking parent relations in the merge-set walk.
+    pub(crate) fn ghostdag_with_checked_parents(&self, parents: &[Hash]) -> Result<GhostdagData, CheckedMergesetError> {
+        assert!(!parents.is_empty(), "genesis must be added via a call to init");
+        let selected_parent = self.find_selected_parent(parents.iter().copied());
+        let mergeset = self.checked_unordered_mergeset_without_selected_parent(selected_parent, parents)?;
+        if selected_parent.is_origin() {
+            return Ok(GhostdagData::new_with_selected_parent(selected_parent, 1));
+        }
+        // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
+        let ordered_mergeset = self.sort_blocks(mergeset);
+        Ok(self.ghostdag_from_mergeset(selected_parent, ordered_mergeset))
+    }
+
+    fn ghostdag_from_mergeset(&self, selected_parent: Hash, ordered_mergeset: Vec<Hash>) -> GhostdagData {
         let k = self.k;
         // Initialize new GHOSTDAG block data with the selected parent
         let mut new_block_data = GhostdagData::new_with_selected_parent(selected_parent, k);
-        // Get the mergeset in consensus-agreed topological order (topological here means forward in time from blocks to children)
-        let ordered_mergeset = self.ordered_mergeset_without_selected_parent(selected_parent, parents);
 
         for blue_candidate in ordered_mergeset.iter().cloned() {
             let coloring = self.check_blue_candidate(&new_block_data, blue_candidate, k);

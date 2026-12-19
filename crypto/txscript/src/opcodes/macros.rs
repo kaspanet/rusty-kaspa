@@ -98,11 +98,12 @@ macro_rules! opcode_impl {
 }
 
 macro_rules! opcode_list {
-    ( $( opcode $(|$alias:ident|)? $name:ident<$num:literal, $length:tt>($self:ident, $vm:ident) $code: expr ) *)  => {
+    ( $( $(#[$attr:meta])* opcode $(|$alias:ident|)? $name:ident<$num:literal, $length:tt>($self:ident, $vm:ident) $code: expr ) *)  => {
         pub mod codes {
             $(
                 #[allow(non_upper_case_globals)]
                 #[allow(dead_code)]
+                $(#[$attr])*
                 pub const $name: u8 = $num;
 
                 $(
