@@ -145,12 +145,12 @@ impl MassCalculator {
 
     pub(crate) fn blank_transaction_non_contextual_masses(&self) -> NonContextualMasses {
         let size = blank_transaction_serialized_byte_size();
-        NonContextualMasses::new(size * self.compute_mass_per_byte, size * TRANSIENT_BYTE_TO_MASS_FACTOR)
+        NonContextualMasses::new(size * self.compute_mass_per_byte, size)
     }
 
     pub(crate) fn calc_non_contextual_masses_for_payload(&self, payload_byte_size: usize) -> NonContextualMasses {
         let size = payload_byte_size as u64;
-        NonContextualMasses::new(size * self.compute_mass_per_byte, size * TRANSIENT_BYTE_TO_MASS_FACTOR)
+        NonContextualMasses::new(size * self.compute_mass_per_byte, size)
     }
 
     pub(crate) fn calc_non_contextual_masses_for_client_transaction_outputs(
@@ -169,8 +169,7 @@ impl MassCalculator {
         // version (u16) + script
         let spk_size = 2 + output.script_public_key.script().len() as u64;
         let compute_mass = size * self.compute_mass_per_byte + spk_size * self.mass_per_script_pub_key_byte;
-        let transient_mass = size * TRANSIENT_BYTE_TO_MASS_FACTOR;
-        NonContextualMasses::new(compute_mass, transient_mass)
+        NonContextualMasses::new(compute_mass, size)
     }
 
     pub(crate) fn calc_non_contextual_masses_for_client_transaction_input(
@@ -186,7 +185,7 @@ impl MassCalculator {
             ComputeCommit::ComputeBudget(compute_budget) => compute_budget.to_grams().value(),
         };
 
-        NonContextualMasses::new(compute_commit_mass + size * self.compute_mass_per_byte, size * TRANSIENT_BYTE_TO_MASS_FACTOR)
+        NonContextualMasses::new(compute_commit_mass + size * self.compute_mass_per_byte, size)
     }
 
     pub(crate) fn calc_standard_non_contextual_mass(&self, masses: &NonContextualMasses) -> u64 {
