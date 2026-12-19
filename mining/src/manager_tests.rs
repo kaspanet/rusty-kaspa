@@ -1628,6 +1628,23 @@ mod tests {
         assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::All), "a mined transaction should leave the mempool");
     }
 
+    #[test]
+    fn test_replace_by_fee_child_relayed_twice_around_parent_mining() {
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = default_mining_manager();
+        let funding_txs = create_and_add_funding_transactions(&consensus, 1);
+        let child = relay_child_twice_around_parent_mining(&consensus, &mining_manager, &funding_txs[0]);
+
+        let mut replacement = child.clone();
+        replacement.outputs[0].value -= DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE;
+        replacement.finalize();
+        let results = validate_and_insert_relayed_transactions(&mining_manager, consensus.as_ref(), vec![replacement.clone()]);
+        assert!(results.len() == 1 && results[0].is_ok(), "{results:?}");
+        assert!(mining_manager.has_transaction(&replacement.id(), TransactionQuery::TransactionsOnly));
+        assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::All), "the replaced child should leave both pools");
+        assert_transaction_count(&mining_manager, 1, "only the replacement should remain");
+    }
+
     /// Peer A relays `child` before this node knows its parent, so it is orphaned. The parent then gets mined, and the copy of
     /// `child` that peer B was asked for while A's copy was still being processed validates against the UTXO set.
     fn relay_child_twice_around_parent_mining(
