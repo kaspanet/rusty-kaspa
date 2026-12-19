@@ -17,29 +17,12 @@ pub mod zk_precompiles;
 
 pub mod runtime_resource_meter;
 
-/// Consensus-pinned ZK verifier dependencies used by txscript.
-///
-/// Client applications can import these re-exports to use the same verifier
-/// versions and consensus-compatible behavior as the txscript engine.
-pub mod zk_deps {
-    pub use ark_bn254;
-    pub use ark_ec;
-    pub use ark_groth16;
-    pub use ark_relations;
-    pub use ark_serialize;
-    pub use ark_snark;
-    pub use risc0_binfmt;
-    pub use risc0_circuit_recursion;
-    pub use risc0_core;
-    pub use risc0_zkp;
-}
-
 use std::io::Write;
 use std::ops::Deref;
 
 use crate::caches::Cache;
 use crate::covenants::CovenantsContext;
-use crate::data_stack::{Stack, StackEntry};
+use crate::data_stack::Stack;
 use crate::opcodes::{OpCodeImplementation, deserialize_next_opcode};
 use crate::zk_precompiles::compute_zk_cost;
 use crate::zk_precompiles::tags::ZkTag;
@@ -51,7 +34,7 @@ use kaspa_consensus_core::hashing::sighash_type::SigHashType;
 use kaspa_consensus_core::mass::{Gram, ScriptUnits};
 use kaspa_consensus_core::tx::{PopulatedTransaction, ScriptPublicKey, TransactionInput, UtxoEntry, VerifiableTransaction};
 use kaspa_hashes::Hash;
-use kaspa_txscript_errors::TxScriptError;
+use kaspa_txscript_errors::{Secp256k1Error, TxScriptError};
 use kaspa_utils::hex::ToHex;
 use log::trace;
 use opcodes::codes::OpReturn;
@@ -61,7 +44,7 @@ use script_class::ScriptClass;
 pub mod prelude {
     pub use super::standard::*;
 }
-pub use crate::data_stack::{deserialize_i64, serialize_i64};
+pub use crate::data_stack::{StackEntry, deserialize_i64, serialize_i64};
 use crate::runtime_resource_meter::RuntimeResourceMeter;
 pub use crate::seq_commit_accessor::SeqCommitAccessor;
 pub use standard::*;
@@ -364,6 +347,7 @@ pub fn get_zk_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHash
     get_zk_script_units_upper_bound_by_opcodes(&p2sh_ops)
 }
 
+#[allow(deprecated)]
 fn get_zk_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedValues>(
     opcodes: &[Result<DynOpcodeImplementation<T, Reused>, TxScriptError>],
 ) -> ScriptUnits {
@@ -427,6 +411,25 @@ fn get_sig_op_count_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedVa
 /// This allows inputs to be pruned instantly when entering the UTXO set.
 pub fn is_unspendable<T: VerifiableTransaction, Reused: SigHashReusedValues>(script: &[u8]) -> bool {
     parse_script::<T, Reused>(script).enumerate().any(|(index, op)| op.is_err() || (index == 0 && op.unwrap().value() == OpReturn))
+}
+
+/// Translates a `secp256k1::Error` into the self-contained [`Secp256k1Error`].
+fn map_secp_error(err: secp256k1::Error) -> Secp256k1Error {
+    use secp256k1::Error;
+    match err {
+        Error::IncorrectSignature => Secp256k1Error::IncorrectSignature,
+        Error::InvalidMessage => Secp256k1Error::InvalidMessage,
+        Error::InvalidPublicKey => Secp256k1Error::InvalidPublicKey,
+        Error::InvalidSignature => Secp256k1Error::InvalidSignature,
+        Error::InvalidSecretKey => Secp256k1Error::InvalidSecretKey,
+        Error::InvalidSharedSecret => Secp256k1Error::InvalidSharedSecret,
+        Error::InvalidRecoveryId => Secp256k1Error::InvalidRecoveryId,
+        Error::InvalidTweak => Secp256k1Error::InvalidTweak,
+        Error::NotEnoughMemory => Secp256k1Error::NotEnoughMemory,
+        Error::InvalidPublicKeySum => Secp256k1Error::InvalidPublicKeySum,
+        Error::InvalidParityValue(_) => Secp256k1Error::InvalidParityValue,
+        Error::InvalidEllSwift => Secp256k1Error::InvalidEllSwift,
+    }
 }
 
 enum ScriptExecutionOutput {
@@ -603,7 +606,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             return;
         };
 
-        let format_stack = |stack: &Stack| stack.iter().map(|element| format!("0x{}", element.to_hex())).collect::<Vec<_>>();
+        let format_stack =
+            |stack: &Stack| stack.iter().map(|element| format!("0x{}", element.as_slice().to_hex())).collect::<Vec<_>>();
 
         writeln!(
             buffer,
@@ -858,8 +862,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         F: FnOnce(&Reused) -> Hash,
     {
         self.consume_sig_op_cost(1)?;
-        let pk = secp256k1::XOnlyPublicKey::from_slice(key).map_err(TxScriptError::InvalidPubkey)?;
-        let sig = secp256k1::schnorr::Signature::from_slice(sig).map_err(TxScriptError::InvalidSignature)?;
+        let pk = secp256k1::XOnlyPublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
+        let sig = secp256k1::schnorr::Signature::from_slice(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
         let msg_hash = msg_hash(self.reused_values);
         let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
         let sig_cache_key = SigCacheKey { signature: Signature::Secp256k1(sig), pub_key: PublicKey::Schnorr(pk), message: secp_msg };
@@ -888,8 +892,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
     {
         self.consume_sig_op_cost(1)?;
         Self::check_pub_key_encoding_ecdsa(key)?;
-        let pk = secp256k1::PublicKey::from_slice(key).map_err(TxScriptError::InvalidPubkey)?;
-        let sig = secp256k1::ecdsa::Signature::from_compact(sig).map_err(TxScriptError::InvalidSignature)?;
+        let pk = secp256k1::PublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
+        let sig = secp256k1::ecdsa::Signature::from_compact(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
         let msg_hash = msg_hash(self.reused_values);
         let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
         let sig_cache_key = SigCacheKey { signature: Signature::Ecdsa(sig), pub_key: PublicKey::Ecdsa(pk), message: secp_msg };
@@ -905,12 +909,22 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
 }
 
 trait SpkEncoding {
+    fn encoded_parts(&self) -> ([u8; 2], &[u8]);
     fn to_bytes(&self) -> Vec<u8>;
+    fn encoded_len(&self) -> usize;
 }
 
 impl SpkEncoding for ScriptPublicKey {
+    fn encoded_parts(&self) -> ([u8; 2], &[u8]) {
+        (self.version.to_be_bytes(), self.script())
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         self.version.to_be_bytes().into_iter().chain(self.script().iter().copied()).collect()
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.version.to_be_bytes().len() + self.script().len()
     }
 }
 

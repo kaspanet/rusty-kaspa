@@ -3,11 +3,11 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+use crate::errors::{ProofWeakness, PruningImportError, PruningImportResult, RuleError};
 use itertools::Itertools;
 use kaspa_consensus_core::{
     BlockLevel, BlueWorkType,
     blockhash::{BlockHashExtensions, BlockHashes, ORIGIN},
-    errors::pruning::{ProofWeakness, PruningImportError, PruningImportResult},
     header::Header,
     pruning::{PruningPointProof, PruningProofMetadata},
 };
@@ -34,12 +34,14 @@ use crate::{
         },
     },
     processes::{
-        ghostdag::protocol::GhostdagManager, pruning_proof::GhostdagReaderExt, reachability::inquirer as reachability,
+        ghostdag::{mergeset::CheckedMergesetError, protocol::GhostdagManager},
+        pruning_proof::GhostdagReaderExt,
+        reachability::inquirer as reachability,
         relations::RelationsStoreExtensions,
     },
 };
 
-use super::PruningProofManager;
+use super::{PruningProofManager, validate_header_scores};
 
 struct ProofContext {
     _headers_store: Arc<DbHeadersStore>,
@@ -107,6 +109,13 @@ impl ProofContext {
 
         if proof[0].is_empty() {
             return Err(PruningImportError::PruningProofNotEnoughHeaders);
+        }
+
+        // ORIGIN is a virtual hash representing the root of the pruned DAG, it cannot physically appear as a parent in a block header.
+        for header in proof.iter().flatten() {
+            if header.parents_by_level.raw().iter().any(|(_, parents)| parents.contains(&ORIGIN)) {
+                return Err(RuleError::OriginParent.into());
+            }
         }
 
         let ghostdag_k = ppm.ghostdag_k;
@@ -186,9 +195,7 @@ impl ProofContext {
             let mut selected_tip =
                 proof[level_idx].first().map(|header| header.hash).ok_or(PruningImportError::PruningProofNotEnoughHeaders)?;
             for (i, header) in proof[level_idx].iter().enumerate() {
-                if header.parents_by_level.is_empty() && header.hash != ppm.genesis_hash {
-                    return Err(PruningImportError::NonGenesisParentlessHeader(header.hash));
-                }
+                ppm.check_header_direct_parents(header)?;
                 let (header_level, pow_passes) = calc_block_level_check_pow(header, ppm.max_block_level);
                 if header_level < level {
                     return Err(PruningImportError::PruningProofWrongBlockLevel(header.hash, header_level, level));
@@ -225,8 +232,16 @@ impl ProofContext {
                     return Err(PruningImportError::PruningProofDuplicateHeaderAtLevel(header.hash, level));
                 }
 
+                let ghostdag_data =
+                    Arc::new(ghostdag_managers[level_idx].ghostdag_with_checked_parents(&parents).map_err(|err| match err {
+                        CheckedMergesetError::RelatedParents(witness_a, witness_b) => {
+                            PruningImportError::PruningProofInvalidParentsRelation(header.hash, witness_a, witness_b, level)
+                        }
+                        CheckedMergesetError::Reachability(err) => {
+                            PruningImportError::PruningProofReachabilityError(header.hash, level, err.to_string())
+                        }
+                    })?);
                 relations_stores[level_idx].insert(header.hash, parents.clone()).unwrap();
-                let ghostdag_data = Arc::new(ghostdag_managers[level_idx].ghostdag(&parents));
                 ghostdag_stores[level_idx].insert(header.hash, ghostdag_data.clone()).unwrap();
 
                 // Update the selected tip
@@ -245,10 +260,11 @@ impl ProofContext {
                     ghostdag_data.selected_parent,
                     &mut reachability_mergeset,
                 )
-                .unwrap();
+                .map_err(|err| PruningImportError::PruningProofReachabilityError(header.hash, level, err.to_string()))?;
 
                 if selected_tip == header.hash {
-                    reachability::hint_virtual_selected_parent(level_reachability.deref_mut(), header.hash).unwrap();
+                    reachability::hint_virtual_selected_parent(level_reachability.deref_mut(), header.hash)
+                        .map_err(|err| PruningImportError::PruningProofReachabilityError(header.hash, level, err.to_string()))?;
                 }
                 drop(level_reachability);
             }
@@ -327,6 +343,10 @@ impl PruningProofManager {
         proof: &PruningPointProof,
         proof_metadata: &PruningProofMetadata,
     ) -> PruningImportResult<()> {
+        for header in proof.iter().flatten() {
+            validate_header_scores(header)?;
+        }
+
         // Initialize the stores for the incoming pruning proof (the challenger)
         let challenger =
             ProofContext::from_proof(self, proof, true)?.continue_value().ok_or(PruningImportError::PruningValidationInterrupted)?;

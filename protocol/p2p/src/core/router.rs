@@ -9,20 +9,48 @@ use parking_lot::{Mutex, RwLock};
 use seqlock::SeqLock;
 use std::fmt::{Debug, Display};
 use std::net::SocketAddr;
-use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, sync::Arc};
 use tokio::select;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender, channel as mpsc_channel};
 use tokio::sync::oneshot::{Sender as OneshotSender, channel as oneshot_channel};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{Instant as TokioInstant, sleep_until};
 use tonic::Streaming;
 
 use super::peer::{PeerKey, PeerProperties};
 
+/// Maximum estimated Rust storage across one peer's incoming flow queues.
+/// Allocator metadata and buffers held by tonic or flows after dequeue are not included.
+pub(crate) const MAX_INCOMING_QUEUED_BYTES: usize = 120 * 1024 * 1024;
+/// Maximum estimated Rust storage in one peer's outgoing queue.
+/// Allocator metadata and buffers held by tonic after dequeue are not included.
+pub(crate) const MAX_OUTGOING_QUEUED_BYTES: usize = 120 * 1024 * 1024;
+const QUEUE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+const QUEUE_RETRY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Holds a message's reservation until it leaves an incoming or outgoing queue.
+#[derive(Debug)]
+pub struct QueuedMessage {
+    message: KaspadMessage,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl QueuedMessage {
+    /// Hold an acquired memory reservation until the message leaves its queue.
+    pub fn new(message: KaspadMessage, permit: OwnedSemaphorePermit) -> Self {
+        Self { message, _permit: permit }
+    }
+
+    pub(crate) fn into_message(self) -> KaspadMessage {
+        self.message
+    }
+}
+
 pub struct IncomingRoute {
-    rx: MpscReceiver<KaspadMessage>,
+    rx: MpscReceiver<QueuedMessage>,
     id: u32,
 }
 
@@ -33,27 +61,18 @@ pub const BLANK_ROUTE_ID: u32 = 0;
 static ROUTE_ID: AtomicU32 = AtomicU32::new(BLANK_ROUTE_ID + 1);
 
 impl IncomingRoute {
-    pub fn new(rx: MpscReceiver<KaspadMessage>) -> Self {
+    pub fn new(rx: MpscReceiver<QueuedMessage>) -> Self {
         let id = ROUTE_ID.fetch_add(1, Ordering::SeqCst);
         Self { rx, id }
     }
 
+    /// Receive a message and release its queue reservation before handing it to the flow.
+    pub async fn recv(&mut self) -> Option<KaspadMessage> {
+        self.rx.recv().await.map(QueuedMessage::into_message)
+    }
+
     pub fn id(&self) -> u32 {
         self.id
-    }
-}
-
-impl Deref for IncomingRoute {
-    type Target = MpscReceiver<KaspadMessage>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.rx
-    }
-}
-
-impl DerefMut for IncomingRoute {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.rx
     }
 }
 
@@ -71,12 +90,19 @@ impl SharedIncomingRoute {
 }
 
 /// The policy for handling the case where route capacity is reached for a specific route type
+#[derive(Clone, Copy)]
 pub enum IncomingRouteOverflowPolicy {
     /// Drop the incoming message
     Drop,
 
     /// Disconnect from this peer
     Disconnect,
+}
+
+#[derive(Debug)]
+enum QueueSendError {
+    Closed,
+    TimedOut,
 }
 
 impl From<KaspadMessagePayloadType> for IncomingRouteOverflowPolicy {
@@ -127,12 +153,16 @@ pub struct Router {
     connection_started: Instant,
 
     /// Routing map for mapping messages to subscribed flows
-    routing_map_by_type: RwLock<HashMap<KaspadMessagePayloadType, MpscSender<KaspadMessage>>>,
+    routing_map_by_type: RwLock<HashMap<KaspadMessagePayloadType, MpscSender<QueuedMessage>>>,
 
-    routing_map_by_id: RwLock<HashMap<u32, MpscSender<KaspadMessage>>>,
+    routing_map_by_id: RwLock<HashMap<u32, MpscSender<QueuedMessage>>>,
 
     /// The outgoing route for sending messages to this peer
-    outgoing_route: MpscSender<KaspadMessage>,
+    outgoing_route: MpscSender<QueuedMessage>,
+    /// Shared by all incoming flow routes for this peer.
+    incoming_budget: Arc<Semaphore>,
+    /// Shared by all outgoing messages for this peer.
+    outgoing_budget: Arc<Semaphore>,
 
     /// A channel sender for internal event management. Used to send information from each router to a central hub object
     hub_sender: MpscSender<HubEvent>,
@@ -178,7 +208,7 @@ impl Router {
         is_outbound: bool,
         hub_sender: MpscSender<HubEvent>,
         mut incoming_stream: Streaming<KaspadMessage>,
-        outgoing_route: MpscSender<KaspadMessage>,
+        outgoing_route: MpscSender<QueuedMessage>,
     ) -> Arc<Self> {
         let (start_sender, start_receiver) = oneshot_channel();
         let (shutdown_sender, mut shutdown_receiver) = oneshot_channel();
@@ -191,6 +221,8 @@ impl Router {
             routing_map_by_type: RwLock::new(HashMap::new()),
             routing_map_by_id: RwLock::new(HashMap::new()),
             outgoing_route,
+            incoming_budget: Arc::new(Semaphore::new(MAX_INCOMING_QUEUED_BYTES)),
+            outgoing_budget: Arc::new(Semaphore::new(MAX_OUTGOING_QUEUED_BYTES)),
             hub_sender,
             mutable_state: Mutex::new(RouterMutableState::new(Some(start_sender), Some(shutdown_sender))),
         });
@@ -212,13 +244,24 @@ impl Router {
                     res = incoming_stream.message() => match res {
                         Ok(Some(msg)) => {
                             trace!("P2P msg: {:?}, router-id: {}, peer: {}", message_summary(&msg), router.identity(), router);
-                            match router.route_to_flow(msg) {
+                            let routing_result = select! {
+                                biased;
+                                _ = &mut shutdown_receiver => break,
+                                result = router.route_to_flow(msg) => result,
+                            };
+                            match routing_result {
                                 Ok(()) => {},
                                 Err(e) => {
                                     match e {
-                                        ProtocolError::IgnorableReject(reason) => debug!("P2P, got reject message: {} from peer: {}", reason, router),
-                                        ProtocolError::Rejected(reason) => warn!("P2P, got reject message: {} from peer: {}", reason, router),
-                                        e => warn!("P2P, route error: {} for peer: {}", e, router),
+                                        ProtocolError::IgnorableReject(reason) => {
+                                            debug!("P2P, got reject message: {} from peer: {}", reason, router);
+                                        }
+                                        ProtocolError::Rejected(reason) => {
+                                            warn!("P2P, got reject message: {} from peer: {}", reason, router);
+                                        }
+                                        e => {
+                                            warn!("P2P, route error: {} for peer: {}", e, router);
+                                        }
                                     }
                                     break;
                                 },
@@ -309,7 +352,7 @@ impl Router {
         if let Some(signal) = op {
             let _ = signal.send(());
         } else {
-            debug!("P2P, Router start was called more than once, router-id: {}", self.identity())
+            debug!("P2P, Router start was called more than once, router-id: {}", self.identity());
         }
     }
 
@@ -365,8 +408,8 @@ impl Router {
         incoming_route
     }
 
-    /// Routes a message coming from the network to the corresponding registered flow
-    pub fn route_to_flow(&self, msg: KaspadMessage) -> Result<(), ProtocolError> {
+    /// Routes a message coming from the network to the corresponding registered flow.
+    pub async fn route_to_flow(&self, msg: KaspadMessage) -> Result<(), ProtocolError> {
         if msg.payload.is_none() {
             debug!("P2P, Route to flow got empty payload, peer: {}", self);
             return Err(ProtocolError::Other("received kaspad p2p message with empty payload"));
@@ -385,31 +428,104 @@ impl Router {
         };
 
         if let Some(sender) = op {
-            match sender.try_send(msg) {
-                Ok(_) => Ok(()),
-                Err(TrySendError::Closed(_)) => Err(ProtocolError::ConnectionClosed),
-                Err(TrySendError::Full(_)) => {
-                    let overflow_policy: IncomingRouteOverflowPolicy = msg_type.into();
-                    match overflow_policy {
-                        IncomingRouteOverflowPolicy::Drop => Ok(()),
-                        IncomingRouteOverflowPolicy::Disconnect => {
-                            Err(ProtocolError::IncomingRouteCapacityReached(msg_type, self.to_string()))
-                        }
-                    }
+            let policy = IncomingRouteOverflowPolicy::from(msg_type);
+            let bytes = u32::try_from(crate::message_size::message_storage_bytes(&msg))
+                .ok()
+                .filter(|&bytes| bytes > 0 && bytes as usize <= MAX_INCOMING_QUEUED_BYTES);
+            let Some(bytes) = bytes else {
+                if matches!(policy, IncomingRouteOverflowPolicy::Drop) {
+                    return Ok(());
                 }
+                return Err(ProtocolError::IncomingRouteCapacityReached(msg_type, self.to_string()));
+            };
+            match Self::queue_message_with_retry(
+                &sender,
+                &self.incoming_budget,
+                msg,
+                bytes,
+                policy,
+                QUEUE_RETRY_TIMEOUT,
+                QUEUE_RETRY_INTERVAL,
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(QueueSendError::Closed) => Err(ProtocolError::ConnectionClosed),
+                Err(QueueSendError::TimedOut) => Err(ProtocolError::IncomingRouteCapacityReached(msg_type, self.to_string())),
             }
         } else {
             Err(ProtocolError::NoRouteForMessageType(msg_type))
         }
     }
 
+    /// Retry a full message or byte queue once per interval, retaining no permit while waiting.
+    async fn queue_message_with_retry(
+        sender: &MpscSender<QueuedMessage>,
+        budget: &Arc<Semaphore>,
+        msg: KaspadMessage,
+        bytes: u32,
+        policy: IncomingRouteOverflowPolicy,
+        timeout: Duration,
+        retry_interval: Duration,
+    ) -> Result<(), QueueSendError> {
+        let deadline = TokioInstant::now().checked_add(timeout).ok_or(QueueSendError::TimedOut)?;
+        loop {
+            match sender.try_reserve() {
+                Ok(slot) => {
+                    if let Ok(permit) = budget.clone().try_acquire_many_owned(bytes) {
+                        slot.send(QueuedMessage::new(msg, permit));
+                        return Ok(());
+                    }
+                }
+                Err(TrySendError::Closed(_)) => return Err(QueueSendError::Closed),
+                Err(TrySendError::Full(_)) => {}
+            }
+
+            if matches!(policy, IncomingRouteOverflowPolicy::Drop) {
+                return Ok(());
+            }
+            let now = TokioInstant::now();
+            if now >= deadline {
+                return Err(QueueSendError::TimedOut);
+            }
+            sleep_until(now.checked_add(retry_interval).unwrap_or(deadline).min(deadline)).await;
+        }
+    }
+
     /// Enqueues a locally-originated message to be sent to the network peer
     pub async fn enqueue(&self, msg: KaspadMessage) -> Result<(), ProtocolError> {
+        self.enqueue_with_timeout(msg, QUEUE_RETRY_TIMEOUT).await
+    }
+
+    /// Enqueues a locally-originated message, waiting at most `timeout` for queue capacity.
+    /// A zero timeout makes a single attempt without waiting.
+    async fn enqueue_with_timeout(&self, msg: KaspadMessage, timeout: Duration) -> Result<(), ProtocolError> {
         assert!(msg.payload.is_some(), "Kaspad P2P message should always have a value");
-        match self.outgoing_route.try_send(msg) {
-            Ok(_) => Ok(()),
-            Err(TrySendError::Closed(_)) => Err(ProtocolError::ConnectionClosed),
-            Err(TrySendError::Full(_)) => Err(ProtocolError::OutgoingRouteCapacityReached(self.to_string())),
+        let msg_type: KaspadMessagePayloadType = msg.payload.as_ref().unwrap().into();
+        let policy = IncomingRouteOverflowPolicy::from(msg_type);
+        let bytes = u32::try_from(crate::message_size::message_storage_bytes(&msg))
+            .ok()
+            .filter(|&bytes| bytes > 0 && bytes as usize <= MAX_OUTGOING_QUEUED_BYTES);
+        let Some(bytes) = bytes else {
+            if matches!(policy, IncomingRouteOverflowPolicy::Drop) {
+                return Ok(());
+            }
+            return Err(ProtocolError::OutgoingRouteCapacityReached(self.to_string()));
+        };
+        match Self::queue_message_with_retry(
+            &self.outgoing_route,
+            &self.outgoing_budget,
+            msg,
+            bytes,
+            policy,
+            timeout,
+            QUEUE_RETRY_INTERVAL,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(QueueSendError::Closed) => Err(ProtocolError::ConnectionClosed),
+            Err(QueueSendError::TimedOut) => Err(ProtocolError::OutgoingRouteCapacityReached(self.to_string())),
         }
     }
 
@@ -417,8 +533,10 @@ impl Router {
     pub async fn try_sending_reject_message(&self, err: &ProtocolError) {
         if err.can_send_outgoing_message() {
             // Send an explicit reject message for easier tracing of logical bugs causing protocol errors.
-            // No need to handle errors since we are closing anyway
-            let _ = self.enqueue(make_message!(KaspadMessagePayload::Reject, RejectMessage { reason: err.to_reject_message() })).await;
+            // No need to handle errors since we are closing anyway. Make a single attempt without waiting:
+            // if the peer is not draining its queue, closing must not be delayed until the queue timeout.
+            let reject = make_message!(KaspadMessagePayload::Reject, RejectMessage { reason: err.to_reject_message() });
+            let _ = self.enqueue_with_timeout(reject, Duration::ZERO).await;
         }
     }
 
@@ -472,5 +590,292 @@ fn match_for_io_error(err_status: &tonic::Status) -> Option<&std::io::Error> {
         }
 
         err = err.source()?;
+    }
+}
+
+#[cfg(test)]
+mod message_budget_tests {
+    use super::*;
+    use crate::pb::{BlockHeadersMessage, BlockMessage, InvTransactionsMessage, TransactionMessage};
+
+    fn transaction(payload_bytes: usize) -> KaspadMessage {
+        KaspadMessage {
+            payload: Some(KaspadMessagePayload::Transaction(TransactionMessage {
+                payload: vec![0; payload_bytes],
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    fn router_with_budgets(incoming_bytes: usize, outgoing_bytes: usize, messages: usize) -> (Router, MpscReceiver<QueuedMessage>) {
+        let (outgoing_route, receiver) = mpsc_channel(messages);
+        let (hub_sender, _) = mpsc_channel(1);
+        let router = Router {
+            identity: Default::default(),
+            net_address: "127.0.0.1:12345".parse().unwrap(),
+            is_outbound: false,
+            connection_started: Instant::now(),
+            routing_map_by_type: RwLock::default(),
+            routing_map_by_id: RwLock::default(),
+            outgoing_route,
+            incoming_budget: Arc::new(Semaphore::new(incoming_bytes)),
+            outgoing_budget: Arc::new(Semaphore::new(outgoing_bytes)),
+            hub_sender,
+            mutable_state: Mutex::new(RouterMutableState::default()),
+        };
+        (router, receiver)
+    }
+
+    #[tokio::test]
+    async fn queued_memory_is_bounded_and_released_on_consume() {
+        let message = transaction(64);
+        let size = crate::message_size::message_storage_bytes(&message);
+        assert!(size >= 64 + std::mem::size_of::<KaspadMessage>());
+        let (router, mut receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, size * 2 - 1, 4);
+
+        router.enqueue(message.clone()).await.unwrap();
+        assert_eq!(router.outgoing_budget.available_permits(), size - 1);
+
+        receiver.recv().await.unwrap().into_message();
+        assert_eq!(router.outgoing_budget.available_permits(), size * 2 - 1);
+        router.enqueue(message).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reject_message_does_not_wait_for_full_queue() {
+        let message = transaction(64);
+        let size = crate::message_size::message_storage_bytes(&message);
+        let (router, mut receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, size, 4);
+        router.enqueue(message).await.unwrap();
+        assert_eq!(router.outgoing_budget.available_permits(), 0);
+
+        // The outgoing byte budget is exhausted, so the reject cannot be queued. It must be dropped
+        // immediately rather than retried until QUEUE_RETRY_TIMEOUT.
+        // Bound the call well below QUEUE_RETRY_INTERVAL: a single retry would already exceed it.
+        tokio::time::timeout(QUEUE_RETRY_INTERVAL / 2, router.try_sending_reject_message(&ProtocolError::Other("test")))
+            .await
+            .expect("reject must not wait for queue capacity");
+
+        receiver.recv().await.unwrap().into_message();
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_releases_queued_memory() {
+        let message = transaction(64);
+        let (router, receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, MAX_OUTGOING_QUEUED_BYTES, 4);
+        router.enqueue(message).await.unwrap();
+        assert!(router.outgoing_budget.available_permits() < MAX_OUTGOING_QUEUED_BYTES);
+        drop(receiver);
+        assert_eq!(router.outgoing_budget.available_permits(), MAX_OUTGOING_QUEUED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn normal_batch_drains_within_budget() {
+        let (router, mut receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, MAX_OUTGOING_QUEUED_BYTES, 4);
+        for _ in 0..99 {
+            router.enqueue(transaction(100_000)).await.unwrap();
+            receiver.recv().await.unwrap().into_message();
+        }
+        assert_eq!(router.outgoing_budget.available_permits(), MAX_OUTGOING_QUEUED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn incoming_queue_is_bounded_and_released_on_receive() {
+        let message = transaction(64);
+        let size = crate::message_size::message_storage_bytes(&message);
+        let (router, _receiver) = router_with_budgets(size * 2 - 1, MAX_OUTGOING_QUEUED_BYTES, 4);
+        let mut incoming = router.subscribe(vec![KaspadMessagePayloadType::Transaction]);
+
+        router.route_to_flow(message.clone()).await.unwrap();
+        assert_eq!(router.incoming_budget.available_permits(), size - 1);
+
+        incoming.recv().await.unwrap();
+        assert_eq!(router.incoming_budget.available_permits(), size * 2 - 1);
+        router.route_to_flow(message).await.unwrap();
+        drop(incoming);
+        assert_eq!(router.incoming_budget.available_permits(), size * 2 - 1);
+    }
+
+    #[tokio::test]
+    async fn incoming_and_outgoing_queues_have_independent_budgets() {
+        let message = transaction(64);
+        let size = crate::message_size::message_storage_bytes(&message);
+        let (router, mut receiver) = router_with_budgets(size, size, 4);
+        let mut incoming = router.subscribe(vec![KaspadMessagePayloadType::Transaction]);
+
+        router.enqueue(message.clone()).await.unwrap();
+        router.route_to_flow(message).await.unwrap();
+        assert_eq!(router.incoming_budget.available_permits(), 0);
+        assert_eq!(router.outgoing_budget.available_permits(), 0);
+
+        receiver.recv().await.unwrap().into_message();
+        assert_eq!(router.outgoing_budget.available_permits(), size);
+        assert_eq!(router.incoming_budget.available_permits(), 0);
+        incoming.recv().await.unwrap();
+        assert_eq!(router.incoming_budget.available_permits(), size);
+    }
+
+    #[tokio::test]
+    async fn incoming_routes_share_one_budget() {
+        let transaction = transaction(64);
+        let headers =
+            KaspadMessage { payload: Some(KaspadMessagePayload::BlockHeaders(BlockHeadersMessage::default())), ..Default::default() };
+        let transaction_size = crate::message_size::message_storage_bytes(&transaction);
+        let headers_size = crate::message_size::message_storage_bytes(&headers);
+        let total = transaction_size + headers_size - 1;
+        let (router, _receiver) = router_with_budgets(total, MAX_OUTGOING_QUEUED_BYTES, 4);
+        let mut transactions = router.subscribe(vec![KaspadMessagePayloadType::Transaction]);
+        let mut block_headers = router.subscribe(vec![KaspadMessagePayloadType::BlockHeaders]);
+
+        router.route_to_flow(transaction).await.unwrap();
+        assert_eq!(router.incoming_budget.available_permits(), headers_size - 1);
+        transactions.recv().await.unwrap();
+        router.route_to_flow(headers).await.unwrap();
+        block_headers.recv().await.unwrap();
+        assert_eq!(router.incoming_budget.available_permits(), total);
+    }
+
+    #[tokio::test]
+    async fn repeated_block_responses_hit_byte_limit_before_message_limit() {
+        let block = KaspadMessage {
+            payload: Some(KaspadMessagePayload::IbdBlock(BlockMessage {
+                transactions: vec![TransactionMessage { payload: vec![0; 100_059], ..Default::default() }],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let block_bytes = crate::message_size::message_storage_bytes(&block);
+        let (router, receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, MAX_OUTGOING_QUEUED_BYTES, 131_328);
+        let mut accepted = 0;
+        while router.outgoing_budget.available_permits() >= block_bytes {
+            router.enqueue(block.clone()).await.unwrap();
+            accepted += 1;
+        }
+        assert!(accepted > 0 && accepted < 2_000);
+        assert!(router.outgoing_budget.available_permits() < block_bytes);
+        drop(receiver);
+        assert_eq!(router.outgoing_budget.available_permits(), MAX_OUTGOING_QUEUED_BYTES);
+    }
+
+    #[tokio::test]
+    async fn drop_policy_discards_messages_when_count_or_bytes_are_full() {
+        let message = transaction(64);
+        let bytes = crate::message_size::message_storage_bytes(&message) as u32;
+        let (router, mut receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, bytes as usize, 1);
+
+        Router::queue_message_with_retry(
+            &router.outgoing_route,
+            &router.outgoing_budget,
+            message.clone(),
+            bytes,
+            IncomingRouteOverflowPolicy::Drop,
+            Duration::from_millis(80),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(router.outgoing_budget.available_permits(), 0);
+
+        // Both the message slot and byte budget are full; Drop does not wait.
+        Router::queue_message_with_retry(
+            &router.outgoing_route,
+            &router.outgoing_budget,
+            message.clone(),
+            bytes,
+            IncomingRouteOverflowPolicy::Drop,
+            Duration::ZERO,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(router.outgoing_budget.available_permits(), 0);
+
+        let queued = receiver.recv().await.unwrap();
+        // The message slot is free, but the byte budget remains held by the queued message.
+        Router::queue_message_with_retry(
+            &router.outgoing_route,
+            &router.outgoing_budget,
+            message,
+            bytes,
+            IncomingRouteOverflowPolicy::Drop,
+            Duration::ZERO,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert!(receiver.try_recv().is_err());
+        drop(queued);
+    }
+
+    #[tokio::test]
+    async fn inventory_messages_are_dropped_from_full_incoming_and_outgoing_routes() {
+        let message = KaspadMessage {
+            payload: Some(KaspadMessagePayload::InvTransactions(InvTransactionsMessage::default())),
+            ..Default::default()
+        };
+        let bytes = crate::message_size::message_storage_bytes(&message);
+        let (router, mut outgoing) = router_with_budgets(bytes, bytes, 1);
+        let mut incoming = router.subscribe_with_capacity(vec![KaspadMessagePayloadType::InvTransactions], 1);
+
+        router.route_to_flow(message.clone()).await.unwrap();
+        router.route_to_flow(message.clone()).await.unwrap();
+        assert_eq!(router.incoming_budget.available_permits(), 0);
+        incoming.recv().await.unwrap();
+        assert!(incoming.rx.try_recv().is_err());
+
+        router.enqueue(message.clone()).await.unwrap();
+        router.enqueue(message).await.unwrap();
+        assert_eq!(router.outgoing_budget.available_permits(), 0);
+        outgoing.recv().await.unwrap().into_message();
+        assert!(outgoing.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn full_queue_retries_after_message_slot_and_bytes_are_released() {
+        let message = transaction(64);
+        let bytes = crate::message_size::message_storage_bytes(&message) as u32;
+        let (router, mut receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, bytes as usize, 1);
+        router.enqueue(message.clone()).await.unwrap();
+
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            receiver.recv().await.unwrap().into_message();
+        };
+        let retry = Router::queue_message_with_retry(
+            &router.outgoing_route,
+            &router.outgoing_budget,
+            message,
+            bytes,
+            IncomingRouteOverflowPolicy::Disconnect,
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+        );
+        let (result, ()) = tokio::join!(retry, release);
+        result.unwrap();
+        assert!(receiver.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn full_queue_returns_timeout_for_byte_or_message_limit() {
+        let message = transaction(64);
+        let bytes = crate::message_size::message_storage_bytes(&message) as u32;
+        for (budget_bytes, message_slots) in [(bytes as usize, 2), (bytes as usize * 2, 1)] {
+            let (router, _receiver) = router_with_budgets(MAX_INCOMING_QUEUED_BYTES, budget_bytes, message_slots);
+            router.enqueue(message.clone()).await.unwrap();
+
+            let result = Router::queue_message_with_retry(
+                &router.outgoing_route,
+                &router.outgoing_budget,
+                message.clone(),
+                bytes,
+                IncomingRouteOverflowPolicy::Disconnect,
+                Duration::from_millis(80),
+                Duration::from_millis(10),
+            )
+            .await;
+            assert!(matches!(result, Err(QueueSendError::TimedOut)));
+        }
     }
 }

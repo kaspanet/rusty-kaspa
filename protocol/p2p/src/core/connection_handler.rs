@@ -44,7 +44,14 @@ pub enum ConnectionError {
 }
 
 /// Maximum P2P decoded gRPC message size to send and receive
-const P2P_MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024; // 256MB
+const P2P_MAX_MESSAGE_SIZE: usize = 40 * 1024 * 1024; // 40 MiB
+
+fn p2p_server<T: ProtoP2p>(service: T) -> ProtoP2pServer<T> {
+    ProtoP2pServer::new(service)
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .max_decoding_message_size(P2P_MAX_MESSAGE_SIZE)
+}
 
 const MAX_PENDING_INBOUND_HANDSHAKES: usize = 32;
 const MAX_PENDING_INBOUND_HANDSHAKES_PER_IP: usize = 2;
@@ -129,10 +136,7 @@ impl ConnectionHandler {
         let bytes_rx = self.counters.bytes_rx.clone();
 
         tokio::spawn(async move {
-            let proto_server = ProtoP2pServer::new(connection_handler)
-                .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-                .send_compressed(tonic::codec::CompressionEncoding::Gzip)
-                .max_decoding_message_size(P2P_MAX_MESSAGE_SIZE);
+            let proto_server = p2p_server(connection_handler);
 
             // TODO: check whether we should set tcp_keepalive
             let serve_result = TonicServer::builder()
@@ -143,7 +147,9 @@ impl ConnectionHandler {
                 .await;
 
             match serve_result {
-                Ok(_) => info!("P2P Server stopped: {}", serve_address),
+                Ok(_) => {
+                    info!("P2P Server stopped: {}", serve_address);
+                }
                 Err(err) => panic!("P2P, Server {serve_address} stopped with error: {err:?}"),
             }
         });
@@ -178,8 +184,10 @@ impl ConnectionHandler {
             .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
             .max_decoding_message_size(P2P_MAX_MESSAGE_SIZE);
 
-        let (outgoing_route, outgoing_receiver) = mpsc_channel(Self::outgoing_network_channel_size());
-        let incoming_stream = client.message_stream(ReceiverStream::new(outgoing_receiver)).await?.into_inner();
+        let (outgoing_route, outgoing_receiver) = mpsc_channel::<super::router::QueuedMessage>(Self::outgoing_network_channel_size());
+        // Polling the outgoing stream takes a queued message and drops its memory permit.
+        let incoming_stream =
+            client.message_stream(ReceiverStream::new(outgoing_receiver).map(|queued| queued.into_message())).await?.into_inner();
 
         let router = Router::new(socket_address, true, self.hub_sender.clone(), incoming_stream, outgoing_route).await;
 
@@ -273,7 +281,7 @@ impl ProtoP2p for ConnectionHandler {
                 .ok_or_else(|| TonicStatus::resource_exhausted("too many pending inbound handshakes"))?;
 
         // Build the in/out pipes
-        let (outgoing_route, outgoing_receiver) = mpsc_channel(Self::outgoing_network_channel_size());
+        let (outgoing_route, outgoing_receiver) = mpsc_channel::<super::router::QueuedMessage>(Self::outgoing_network_channel_size());
         let incoming_stream = request.into_inner();
 
         // Build the router object
@@ -308,7 +316,10 @@ impl ProtoP2p for ConnectionHandler {
         });
 
         // Give tonic a receiver stream (messages sent to it will be forwarded to the network peer)
-        Ok(Response::new(Box::pin(ReceiverStream::new(outgoing_receiver).map(Ok)) as Self::MessageStreamStream))
+        // Polling this stream takes a queued message and drops its memory permit.
+        Ok(Response::new(
+            Box::pin(ReceiverStream::new(outgoing_receiver).map(|queued| Ok(queued.into_message()))) as Self::MessageStreamStream
+        ))
     }
 }
 
@@ -316,6 +327,66 @@ impl ProtoP2p for ConnectionHandler {
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use tokio::net::TcpListener;
+    use tokio_stream::wrappers::TcpListenerStream;
+
+    struct DecodeOne;
+
+    #[tonic::async_trait]
+    impl ProtoP2p for DecodeOne {
+        type MessageStreamStream = ReceiverStream<Result<KaspadMessage, TonicStatus>>;
+
+        async fn message_stream(
+            &self,
+            request: Request<Streaming<KaspadMessage>>,
+        ) -> Result<Response<Self::MessageStreamStream>, TonicStatus> {
+            let mut incoming = request.into_inner();
+            incoming.message().await?;
+            let (_sender, receiver) = mpsc_channel(1);
+            Ok(Response::new(ReceiverStream::new(receiver)))
+        }
+    }
+
+    async fn send_gzip_message(message: KaspadMessage) -> Result<(), TonicStatus> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_sender, shutdown_receiver) = oneshot_channel();
+        let server = tokio::spawn(async move {
+            TonicServer::builder()
+                .add_service(p2p_server(DecodeOne))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move { shutdown_receiver.await.unwrap() })
+                .await
+                .unwrap();
+        });
+
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}")).unwrap().connect().await.unwrap();
+        let mut client = ProtoP2pClient::new(channel)
+            .send_compressed(tonic::codec::CompressionEncoding::Gzip)
+            .max_encoding_message_size(P2P_MAX_MESSAGE_SIZE + 1024);
+        let result = client.message_stream(tokio_stream::once(message)).await.map(drop);
+        shutdown_sender.send(()).unwrap();
+        server.await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn gzip_repeated_headers_are_rejected_before_decode() {
+        let count = crate::codec::P2P_MAX_ESTIMATED_DECODED_ALLOCATION_BYTES / std::mem::size_of::<crate::pb::BlockHeader>() + 1;
+        let message = KaspadMessage {
+            payload: Some(crate::pb::kaspad_message::Payload::BlockHeaders(crate::pb::BlockHeadersMessage {
+                block_headers: vec![Default::default(); count],
+            })),
+            ..Default::default()
+        };
+        assert_eq!(send_gzip_message(message).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+    }
+
+    #[tokio::test]
+    async fn gzip_small_version_message_is_accepted() {
+        let message =
+            KaspadMessage { payload: Some(crate::pb::kaspad_message::Payload::Version(Default::default())), ..Default::default() };
+        assert!(send_gzip_message(message).await.is_ok());
+    }
 
     #[test]
     fn pending_inbound_handshake_limits_and_reuses_slots() {

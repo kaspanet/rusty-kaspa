@@ -48,15 +48,19 @@ impl RequestPruningPointUtxoSetFlow {
         let mut chunks_sent = 0;
 
         let consensus = self.ctx.consensus();
-        let mut session = consensus.session().await;
 
         loop {
-            // We avoid keeping the consensus session across the limitless dequeue call below
-            let pruning_point_utxos =
-                match session.async_get_pruning_point_utxos(expected_pp, from_outpoint, CHUNK_SIZE, chunks_sent != 0).await {
-                    Err(ConsensusError::UnexpectedPruningPoint) => return self.send_unexpected_pruning_point_message().await,
-                    res => res,
-                }?;
+            // Use a fresh session for each chunk read, which checks the expected pruning point.
+            // Release it before queueing the chunk so a slow peer cannot block pruning.
+            let result = consensus
+                .session()
+                .await
+                .async_get_pruning_point_utxos(expected_pp, from_outpoint, CHUNK_SIZE, chunks_sent != 0)
+                .await;
+            let pruning_point_utxos = match result {
+                Err(ConsensusError::UnexpectedPruningPoint) => return self.send_unexpected_pruning_point_message().await,
+                res => res,
+            }?;
             debug!("Retrieved {} UTXOs for pruning point {}", pruning_point_utxos.len(), expected_pp);
 
             // Send the chunk
@@ -77,9 +81,7 @@ impl RequestPruningPointUtxoSetFlow {
                 chunks_sent += 1;
             }
             if chunks_sent % IBD_BATCH_SIZE == 0 {
-                drop(session); // Avoid holding the session through dequeue calls
                 dequeue!(self.incoming_route, Payload::RequestNextPruningPointUtxoSetChunk)?;
-                session = consensus.session().await;
             }
 
             // This indicates that there are no more entries to query

@@ -53,7 +53,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{
-    RwLock as AsyncRwLock,
+    Mutex as AsyncMutex, RwLock as AsyncRwLock,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use tokio_stream::{StreamExt, wrappers::UnboundedReceiverStream};
@@ -198,27 +198,41 @@ impl BlockEventLogger {
 
                 match (summary.submit_count, summary.relay_count) {
                     (0, 0) => {}
-                    (1, 0) => info!("Accepted block {} via submit block", summary.submit()),
-                    (n, 0) => info!("Accepted {} blocks ...{} via submit block", n, summary.submit()),
-                    (0, 1) => info!("Accepted block {} via relay", summary.relay()),
-                    (0, m) => info!("Accepted {} blocks ...{} via relay", m, summary.relay()),
+                    (1, 0) => {
+                        info!("Accepted block {} via submit block", summary.submit());
+                    }
+                    (n, 0) => {
+                        info!("Accepted {} blocks ...{} via submit block", n, summary.submit());
+                    }
+                    (0, 1) => {
+                        info!("Accepted block {} via relay", summary.relay());
+                    }
+                    (0, m) => {
+                        info!("Accepted {} blocks ...{} via relay", m, summary.relay());
+                    }
                     (n, m) => {
                         #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
                         {
-                            info!("Accepted {} blocks ...{}, {} via relay and {} via submit block", n + m, summary.submit(), m, n)
+                            info!("Accepted {} blocks ...{}, {} via relay and {} via submit block", n + m, summary.submit(), m, n);
                         }
                     }
                 }
 
                 match (summary.orphan_count, summary.orphan_roots_count) {
                     (0, 0) => {}
-                    (n, m) => info!("Orphaned {} block(s) ...{} and queued {} missing roots", n, summary.orphan(), m),
+                    (n, m) => {
+                        info!("Orphaned {} block(s) ...{} and queued {} missing roots", n, summary.orphan(), m);
+                    }
                 }
 
                 match summary.unorphan_count {
                     0 => {}
-                    1 => info!("Unorphaned block {}", summary.unorphan()),
-                    n => info!("Unorphaned {} block(s) ...{}", n, summary.unorphan()),
+                    1 => {
+                        info!("Unorphaned block {}", summary.unorphan());
+                    }
+                    n => {
+                        info!("Unorphaned {} block(s) ...{}", n, summary.unorphan());
+                    }
                 }
             }
         });
@@ -235,6 +249,7 @@ pub struct FlowContextInner {
     transactions_spread: AsyncRwLock<TransactionsSpread>,
     shared_transaction_requests: Arc<Mutex<HashMap<TransactionId, RequestScopeMetadata>>>,
     is_ibd_running: Arc<AtomicBool>,
+    pub(crate) smt_import_lock: Arc<AsyncMutex<()>>,
     ibd_metadata: Arc<RwLock<Option<IbdMetadata>>>,
     pub address_manager: Arc<Mutex<AddressManager>>,
     connection_manager: RwLock<Option<Arc<ConnectionManager>>>,
@@ -346,6 +361,7 @@ impl FlowContext {
                 transactions_spread: AsyncRwLock::new(TransactionsSpread::new(hub.clone())),
                 shared_transaction_requests: Arc::new(Mutex::new(HashMap::new())),
                 is_ibd_running: Default::default(),
+                smt_import_lock: Arc::new(AsyncMutex::new(())),
                 ibd_metadata: Default::default(),
                 hub,
                 address_manager,
@@ -486,7 +502,9 @@ impl FlowContext {
                 Ok(_) => {
                     unorphaned_blocks.push((block, virtual_state_task));
                 }
-                Err(e) => warn!("Validation failed for orphan block {}: {}", block.hash(), e),
+                Err(e) => {
+                    warn!("Validation failed for orphan block {}: {}", block.hash(), e);
+                }
             }
         }
 
@@ -496,8 +514,12 @@ impl FlowContext {
                 logger.log(BlockLogEvent::Unorphaned(unorphaned_blocks[0].0.hash(), unorphaned_blocks.len()));
             } else {
                 match unorphaned_blocks.len() {
-                    1 => info!("Unorphaned block {}", unorphaned_blocks[0].0.hash()),
-                    n => info!("Unorphaned {} blocks: {}", n, unorphaned_blocks.iter().map(|b| b.0.hash()).reusable_format(", ")),
+                    1 => {
+                        info!("Unorphaned block {}", unorphaned_blocks[0].0.hash());
+                    }
+                    n => {
+                        info!("Unorphaned {} blocks: {}", n, unorphaned_blocks.iter().map(|b| b.0.hash()).reusable_format(", "));
+                    }
                 }
             }
         }
@@ -511,13 +533,13 @@ impl FlowContext {
     /// Adds the rpc-submitted block to the DAG and propagates it to peers.
     pub async fn submit_rpc_block(&self, consensus: &ConsensusProxy, block: Block) -> Result<(), ProtocolError> {
         if block.transactions.is_empty() {
-            return Err(RuleError::NoTransactions)?;
+            Err(RuleError::NoTransactions)?;
         }
         let hash = block.hash();
         let BlockValidationFutures { block_task, virtual_state_task } = consensus.validate_and_insert_block(block.clone());
         if let Err(err) = block_task.await {
             warn!("Validation failed for block {}: {}", hash, err);
-            return Err(err)?;
+            Err(err)?;
         }
         // Broadcast as soon as the block has been validated and inserted into the DAG
         self.hub.broadcast(make_message!(Payload::InvRelayBlock, InvRelayBlockMessage { hash: Some(hash.into()) }), None).await;
@@ -533,10 +555,14 @@ impl FlowContext {
             logger.log(event)
         } else {
             match event {
-                BlockLogEvent::Relay(hash) => info!("Accepted block {} via relay", hash),
-                BlockLogEvent::Submit(hash) => info!("Accepted block {} via submit block", hash),
+                BlockLogEvent::Relay(hash) => {
+                    info!("Accepted block {} via relay", hash);
+                }
+                BlockLogEvent::Submit(hash) => {
+                    info!("Accepted block {} via submit block", hash);
+                }
                 BlockLogEvent::Orphaned(orphan, roots_count) => {
-                    info!("Received a block with {} missing ancestors, adding to orphan pool: {}", roots_count, orphan)
+                    info!("Received a block with {} missing ancestors, adding to orphan pool: {}", roots_count, orphan);
                 }
                 _ => {}
             }

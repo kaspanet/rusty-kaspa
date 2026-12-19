@@ -14,8 +14,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use alloc::{collections::VecDeque, vec::Vec};
+use kaspa_r0_recursion_legacy::{CIRCUIT, CircuitImpl, control_id::ALLOWED_CONTROL_ROOT};
 use risc0_binfmt::read_sha_halfs;
-use risc0_circuit_recursion::{CIRCUIT, CircuitImpl, control_id::ALLOWED_CONTROL_ROOT};
 use risc0_core::field::baby_bear::BabyBearElem;
 use risc0_zkp::core::hash::{HashSuite, blake2b::Blake2bCpuHashSuite, poseidon2::Poseidon2HashSuite, sha::Sha256HashSuite};
 use risc0_zkp::{adapter::CircuitInfo, core::digest::Digest, verify::VerificationError};
@@ -25,12 +25,14 @@ use crate::zk_precompiles::risc0::merkle::MerkleProof;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[deprecated(note = "Vulnerable to RISC Zero GHSA-g6qg-9j8p-7j87. Do not use for new deployments.")]
 pub enum HashFnId {
     Blake2b = 0,
     Poseidon2 = 1,
     Sha256 = 2,
 }
 
+#[allow(deprecated)]
 impl TryFrom<u8> for HashFnId {
     type Error = R0Error;
 
@@ -44,6 +46,7 @@ impl TryFrom<u8> for HashFnId {
     }
 }
 
+#[allow(deprecated)]
 impl From<HashFnId> for u8 {
     fn from(value: HashFnId) -> Self {
         value as u8
@@ -61,6 +64,8 @@ impl From<HashFnId> for u8 {
 /// simplify it, as we are certain to only receive digests for the claim and verifier parameters.
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq))]
+#[deprecated(note = "Vulnerable to RISC Zero GHSA-g6qg-9j8p-7j87. Do not use for new deployments.")]
+#[allow(deprecated)]
 pub struct SuccinctReceipt {
     /// The cryptographic seal of this receipt. This seal is a STARK proving an execution of the
     /// recursion circuit.
@@ -82,6 +87,7 @@ pub struct SuccinctReceipt {
     control_inclusion_proof: MerkleProof,
 }
 
+#[allow(deprecated)]
 impl SuccinctReceipt {
     pub fn new(seal: Vec<u32>, control_id: Digest, claim: Digest, hashfn: HashFnId, control_inclusion_proof: MerkleProof) -> Self {
         Self { seal, control_id, claim, hashfn, control_inclusion_proof }
@@ -92,6 +98,7 @@ impl SuccinctReceipt {
     }
 }
 
+#[allow(deprecated)]
 impl SuccinctReceipt {
     /// Verify the integrity of this receipt, ensuring the claim is attested
     /// to by the seal.
@@ -141,7 +148,7 @@ impl SuccinctReceipt {
 
         // Verify that the globals also only contain allowed control roots.
         if control_root != ALLOWED_CONTROL_ROOT {
-            return Err(VerificationError::ControlVerificationError { control_id: control_root })?;
+            Err(VerificationError::ControlVerificationError { control_id: control_root })?;
         }
 
         // Verify the output hash matches that data
@@ -149,7 +156,7 @@ impl SuccinctReceipt {
         // to what has been claimed in the receipt.
         let output_hash = read_sha_halfs(&mut seal_claim).map_err(|_| VerificationError::ReceiptFormatError)?;
         if output_hash != self.claim {
-            return Err(VerificationError::JournalDigestMismatch)?;
+            Err(VerificationError::JournalDigestMismatch)?;
         }
 
         // Everything passed
@@ -159,8 +166,8 @@ impl SuccinctReceipt {
 
 #[cfg(test)]
 mod tests {
+    use kaspa_r0_recursion_legacy::{CircuitImpl, control_id::ALLOWED_CONTROL_ROOT};
     use risc0_binfmt::tagged_struct;
-    use risc0_circuit_recursion::{CircuitImpl, control_id::ALLOWED_CONTROL_ROOT};
     use risc0_zkp::adapter::{CircuitInfo, PROOF_SYSTEM_INFO};
     use risc0_zkp::core::{
         digest::digest,

@@ -1,5 +1,6 @@
 use crate::{MAX_SCRIPT_ELEMENT_SIZE, TxScriptError};
-use core::fmt::Debug;
+use core::cell::Cell;
+use core::fmt::{self, Debug};
 use core::iter;
 use kaspa_hashes::Hash;
 use kaspa_txscript_errors::SerializationError;
@@ -62,7 +63,100 @@ fn total_bytes(items: &[StackEntry]) -> usize {
     items.iter().map(|item| item.len()).sum()
 }
 
-pub type StackEntry = SmallVec<[u8; 8]>;
+/// A script stack item with lazily cached boolean conversion.
+#[derive(Clone, Default)]
+pub struct StackEntry {
+    bytes: SmallVec<[u8; 8]>,
+    is_truthy: Cell<Option<bool>>,
+}
+
+impl StackEntry {
+    /// Return the Script boolean value, calculating it on first use.
+    #[inline]
+    pub fn is_truthy(&self) -> bool {
+        if let Some(value) = self.is_truthy.get() {
+            return value;
+        }
+
+        let value = self.bytes.split_last().is_some_and(|(&last, prefix)| last & 0x7f != 0 || prefix.iter().any(|&byte| byte != 0));
+        self.is_truthy.set(Some(value));
+        value
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Consume this entry to allow its bytes to be modified independently of the cache.
+    pub fn into_smallvec(self) -> SmallVec<[u8; 8]> {
+        self.bytes
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.bytes.into_vec()
+    }
+}
+
+impl Deref for StackEntry {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for StackEntry {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Debug for StackEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.bytes, f)
+    }
+}
+
+impl PartialEq for StackEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for StackEntry {}
+
+impl From<SmallVec<[u8; 8]>> for StackEntry {
+    fn from(bytes: SmallVec<[u8; 8]>) -> Self {
+        Self { bytes, is_truthy: Cell::new(None) }
+    }
+}
+
+impl From<&[u8]> for StackEntry {
+    fn from(bytes: &[u8]) -> Self {
+        SmallVec::from_slice(bytes).into()
+    }
+}
+
+impl From<Vec<u8>> for StackEntry {
+    fn from(bytes: Vec<u8>) -> Self {
+        SmallVec::from_vec(bytes).into()
+    }
+}
+
+impl FromIterator<u8> for StackEntry {
+    fn from_iter<I: IntoIterator<Item = u8>>(iter: I) -> Self {
+        iter.into_iter().collect::<SmallVec<[u8; 8]>>().into()
+    }
+}
+
+impl IntoIterator for StackEntry {
+    type Item = u8;
+    type IntoIter = smallvec::IntoIter<[u8; 8]>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_smallvec().into_iter()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct Stack {
@@ -106,7 +200,7 @@ impl From<Vec<StackEntry>> for Stack {
 #[cfg(test)]
 impl From<Vec<Vec<u8>>> for Stack {
     fn from(inner: Vec<Vec<u8>>) -> Self {
-        Self::from(inner.into_iter().map(SmallVec::from_vec).collect::<Vec<_>>())
+        Self::from(inner.into_iter().map(StackEntry::from).collect::<Vec<_>>())
     }
 }
 
@@ -128,7 +222,7 @@ pub fn serialize_i64(from: i64, size: Option<usize>) -> Result<StackEntry, Seria
     let sign = from.signum();
     let mut positive = from.unsigned_abs();
     let mut last_saturated = false;
-    let mut number_vec = StackEntry::with_capacity(size.unwrap_or(8));
+    let mut number_vec = SmallVec::<[u8; 8]>::with_capacity(size.unwrap_or(8));
     number_vec.extend(iter::from_fn(move || {
         if positive == 0 {
             if last_saturated {
@@ -158,7 +252,7 @@ pub fn serialize_i64(from: i64, size: Option<usize>) -> Result<StackEntry, Seria
             _ => unreachable!(),
         }
     }
-    Ok(number_vec)
+    Ok(number_vec.into())
 }
 
 pub fn deserialize_i64(v: &[u8]) -> Result<i64, TxScriptError> {
@@ -229,19 +323,14 @@ impl<const LEN: usize> OpcodeData<SizedEncodeInt<LEN>> for StackEntry {
 impl OpcodeData<bool> for StackEntry {
     #[inline]
     fn deserialize(&self) -> Result<bool, TxScriptError> {
-        if self.is_empty() {
-            Ok(false)
-        } else {
-            // Negative 0 is also considered false
-            Ok(self[self.len() - 1] & 0x7f != 0x0 || self[..self.len() - 1].iter().any(|&b| b != 0x0))
-        }
+        Ok(self.is_truthy())
     }
 
     #[inline]
     fn serialize(from: &bool) -> Result<Self, SerializationError> {
         Ok(match from {
-            true => SmallVec::from_slice(&[1]),
-            false => SmallVec::new(),
+            true => Self::from(&[1][..]),
+            false => Self::default(),
         })
     }
 }
@@ -253,7 +342,7 @@ where
 {
     #[inline]
     fn deserialize(&self) -> Result<T, TxScriptError> {
-        <StackEntry as OpcodeData<T>>::deserialize(&StackEntry::from_slice(self))
+        <StackEntry as OpcodeData<T>>::deserialize(&StackEntry::from(self.as_slice()))
     }
 
     #[inline]
@@ -328,11 +417,13 @@ impl Stack {
     }
 
     #[inline]
-    pub fn peek_raw<const SIZE: usize>(&self) -> Result<[StackEntry; SIZE], TxScriptError> {
-        if self.len() < SIZE {
-            return Err(TxScriptError::InvalidStackOperation(SIZE, self.len()));
-        }
-        Ok(<[StackEntry; SIZE]>::try_from(self.inner[self.len() - SIZE..].to_vec()).expect("Already exact item"))
+    pub fn pop_raw_bytes<const SIZE: usize>(&mut self) -> Result<[SmallVec<[u8; 8]>; SIZE], TxScriptError> {
+        self.pop_raw().map(|entries| entries.map(StackEntry::into_smallvec))
+    }
+
+    #[inline]
+    pub fn peek_raw<const SIZE: usize>(&self) -> Result<&[StackEntry; SIZE], TxScriptError> {
+        self.inner.last_chunk().ok_or_else(|| TxScriptError::InvalidStackOperation(SIZE, self.len()))
     }
 
     #[inline]
@@ -492,10 +583,25 @@ impl Stack {
 
 #[cfg(test)]
 mod tests {
-    use super::OpcodeData;
+    use super::{OpcodeData, StackEntry};
     use crate::data_stack::{SizedEncodeInt, serialize_i64};
     use kaspa_txscript_errors::{SerializationError, TxScriptError};
     use kaspa_utils::hex::FromHex;
+
+    #[test]
+    fn truthiness_is_cached_lazily() {
+        for (bytes, expected) in [(&[][..], false), (&[0, 0, 0], false), (&[0, 0x80], false), (&[0x80, 0], true), (&[1], true)] {
+            let entry = StackEntry::from(bytes);
+            let uncached = entry.clone();
+            assert_eq!(entry.is_truthy.get(), None);
+            assert_eq!(OpcodeData::<bool>::deserialize(&entry).unwrap(), expected);
+            assert_eq!(entry.is_truthy.get(), Some(expected));
+            assert_eq!(entry.is_truthy(), expected);
+            assert_eq!(entry.clone().is_truthy.get(), Some(expected));
+            assert_eq!(uncached.is_truthy.get(), None);
+            assert_eq!(entry, uncached);
+        }
+    }
 
     // TestScriptNumBytes
     #[test]
