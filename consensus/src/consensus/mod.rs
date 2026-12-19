@@ -433,12 +433,17 @@ impl Consensus {
         }
     }
 
-    /// Validates that a valid block *header* exists for `hash`
-    fn validate_block_exists(&self, hash: Hash) -> Result<(), ConsensusError> {
+    /// Validates that a valid block *header* exists for `hash`.
+    /// When `check_gd` is true, also verifies that GHOSTDAG (and co-pruned level-0 relations) data
+    /// was not pruned (which happens for higher-level pruning proof headers that retain `StatusHeaderOnly`).
+    fn validate_block_exists(&self, hash: Hash, check_gd: bool) -> Result<(), ConsensusError> {
         if match self.statuses_store.read().get(hash).optional().unwrap() {
             Some(status) => status.is_valid(),
             None => false,
         } {
+            if check_gd && !self.ghostdag_store.has(hash).unwrap() {
+                return Err(ConsensusError::MissingData(hash));
+            }
             Ok(())
         } else {
             Err(ConsensusError::HeaderNotFound(hash))
@@ -760,8 +765,9 @@ impl ConsensusApi for Consensus {
     fn get_merged_block_context(&self, hash: Hash) -> ConsensusResult<Option<MergedBlockContext>> {
         let _guard = self.pruning_lock.blocking_read();
 
-        // Verify the block exists and can be assumed to have relations and reachability data
-        self.validate_block_exists(hash)?;
+        // `check_gd = false`: a valid status guarantees reachability data, and the retention root check
+        // right below ensures both level-0 relations and complete GHOSTDAG data before they are accessed.
+        self.validate_block_exists(hash, false)?;
 
         // Verify that the block is in future(retention root), where Ghostdag data is complete
         if !self.services.reachability_service.is_dag_ancestor_of(self.get_retention_period_root(), hash) {
@@ -853,7 +859,7 @@ impl ConsensusApi for Consensus {
         let _guard = self.pruning_lock.blocking_read();
 
         // Verify that the block exists
-        self.validate_block_exists(low)?;
+        self.validate_block_exists(low, false)?;
 
         // Verify that retention root is on chain(block)
         self.services
@@ -1166,6 +1172,11 @@ impl ConsensusApi for Consensus {
         use kaspa_hashes::ZERO_HASH;
         use kaspa_smt_store::streaming_import::streaming_import;
 
+        let consensus_pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
+        if new_pruning_point != consensus_pruning_point {
+            return Err(PruningImportError::UnexpectedPruningPoint { expected: consensus_pruning_point, actual: new_pruning_point });
+        }
+
         let kaspa_consensus_core::api::SmtExportMetadata { lanes_root, payload_and_ctx_digest, active_lanes_count, .. } = metadata;
         let expected_lane_count = active_lanes_count;
 
@@ -1300,8 +1311,8 @@ impl ConsensusApi for Consensus {
 
     fn is_chain_ancestor_of(&self, low: Hash, high: Hash) -> ConsensusResult<bool> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(low)?;
-        self.validate_block_exists(high)?;
+        self.validate_block_exists(low, false)?;
+        self.validate_block_exists(high, false)?;
         Ok(self.services.reachability_service.is_chain_ancestor_of(low, high))
     }
 
@@ -1309,10 +1320,11 @@ impl ConsensusApi for Consensus {
     fn get_hashes_between(&self, low: Hash, high: Hash, max_blocks: usize) -> ConsensusResult<(Vec<Hash>, Hash)> {
         let _guard = self.pruning_lock.blocking_read();
         assert!(max_blocks as u64 > self.config.mergeset_size_limit());
-        self.validate_block_exists(low)?;
-        self.validate_block_exists(high)?;
+        // `antipast_hashes_between` reads `ghostdag_store` on `low` and `high` without a pruning/retention root guard.
+        self.validate_block_exists(low, true)?;
+        self.validate_block_exists(high, true)?;
 
-        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks)))
+        Ok(self.services.sync_manager.antipast_hashes_between(low, high, Some(max_blocks))?)
     }
 
     fn get_header(&self, hash: Hash) -> ConsensusResult<Arc<Header>> {
@@ -1325,14 +1337,17 @@ impl ConsensusApi for Consensus {
 
     fn get_antipast_from_pov(&self, hash: Hash, context: Hash, max_traversal_allowed: Option<u64>) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(hash)?;
-        self.validate_block_exists(context)?;
+        // `antipast` only checks reachability on `hash`, whereas it traverses level-0 `relations_store`
+        // starting from `context` (which is pruned alongside `ghostdag_store` for level > 0 proof headers).
+        self.validate_block_exists(hash, false)?;
+        self.validate_block_exists(context, true)?;
         Ok(self.services.dag_traversal_manager.antipast(hash, std::iter::once(context), max_traversal_allowed)?)
     }
 
     fn get_anticone(&self, hash: Hash) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(hash)?;
+        // Traversal starts from unpruned `virtual_state.parents`; `hash` itself is only checked via reachability.
+        self.validate_block_exists(hash, false)?;
         let virtual_state = self.lkg_virtual_state.load();
         Ok(self.services.dag_traversal_manager.anticone(hash, virtual_state.parents.iter().copied(), None)?)
     }
@@ -1345,12 +1360,14 @@ impl ConsensusApi for Consensus {
 
     fn create_virtual_selected_chain_block_locator(&self, low: Option<Hash>, high: Option<Hash>) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
+        // Only queries `selected_chain_store`; `check_gd = false` preserves `BlockNotInSelectedParentChain`
+        // for pruned blocks so IBD locator zoom-in can reset cleanly.
         if let Some(low) = low {
-            self.validate_block_exists(low)?;
+            self.validate_block_exists(low, false)?;
         }
 
         if let Some(high) = high {
-            self.validate_block_exists(high)?;
+            self.validate_block_exists(high, false)?;
         }
 
         Ok(self.services.sync_manager.create_virtual_selected_chain_block_locator(low, high)?)
@@ -1503,7 +1520,7 @@ impl ConsensusApi for Consensus {
 
     fn get_seq_commit_lane_proof(&self, block_hash: Hash, lane_key: Hash) -> ConsensusResult<SeqCommitLaneProof> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(block_hash)?;
+        self.validate_block_exists(block_hash, false)?;
 
         // Genesis has no selected parent; reject before we try to dereference one.
         if block_hash == self.config.params.genesis.hash {
@@ -1591,7 +1608,9 @@ impl ConsensusApi for Consensus {
 
     fn get_missing_block_body_hashes(&self, high: Hash) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(high)?;
+        // `sync_manager.get_missing_block_body_hashes` first checks `is_chain_ancestor_of(pp, high)` via reachability,
+        // which guarantees GHOSTDAG data exists before `antipast_hashes_between` is called.
+        self.validate_block_exists(high, false)?;
         Ok(self.services.sync_manager.get_missing_block_body_hashes(high)?)
     }
     /// Returns the set of blocks in the anticone of the current pruning point
@@ -1614,7 +1633,9 @@ impl ConsensusApi for Consensus {
 
     fn create_block_locator_from_pruning_point(&self, high: Hash, limit: usize) -> ConsensusResult<Vec<Hash>> {
         let _guard = self.pruning_lock.blocking_read();
-        self.validate_block_exists(high)?;
+        // `sync_manager.create_block_locator_from_pruning_point` first checks `is_chain_ancestor_of(pruning_point, high)`
+        // via reachability, guaranteeing GHOSTDAG data along `[pruning_point, high]`.
+        self.validate_block_exists(high, false)?;
         // Keep the pruning point read guard throughout building the locator
         let pruning_point_read = self.pruning_point_store.read();
         let pruning_point = pruning_point_read.pruning_point().unwrap();
@@ -1625,7 +1646,7 @@ impl ConsensusApi for Consensus {
         let _guard = self.pruning_lock.blocking_read();
         match start_hash {
             Some(hash) => {
-                self.validate_block_exists(hash)?;
+                self.validate_block_exists(hash, true)?;
                 let ghostdag_data = self.ghostdag_store.get_data(hash).unwrap();
                 // The selected parent header is used within to check for sampling activation, so we verify its existence first
                 if !self.headers_store.has(ghostdag_data.selected_parent).unwrap() {
@@ -1724,5 +1745,110 @@ impl ConsensusApi for Consensus {
     fn get_n_last_pruning_points(&self, n: usize) -> Vec<Hash> {
         let (_pruning_point, pruning_index) = self.pruning_point_store.read().pruning_point_and_index().unwrap();
         (0..=pruning_index).rev().take(n).map(|ind| self.past_pruning_points_store.get(ind).unwrap()).collect_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{consensus::test_consensus::TestConsensus, model::stores::relations::StagingRelationsStore, processes::relations};
+    use kaspa_consensus_core::{
+        blockhash::ORIGIN,
+        config::{ConfigBuilder, params::DEVNET_PARAMS},
+        errors::sync::SyncManagerError,
+    };
+    use kaspa_database::prelude::{BatchDbWriter, MemoryWriter};
+
+    #[tokio::test]
+    async fn test_validate_block_exists_check_gd() {
+        let config = ConfigBuilder::new(DEVNET_PARAMS).skip_proof_of_work().build();
+        let consensus = TestConsensus::new(&config);
+        let wait_handles = consensus.init();
+
+        let genesis = config.params.genesis.hash;
+        let b1: Hash = 1.into();
+        let b2: Hash = 2.into();
+        let b3: Hash = 3.into();
+
+        consensus.add_empty_utxo_valid_block_with_parents(b1, vec![genesis]).await.unwrap();
+        consensus.add_empty_utxo_valid_block_with_parents(b2, vec![b1]).await.unwrap();
+        consensus.add_empty_utxo_valid_block_with_parents(b3, vec![b2]).await.unwrap();
+
+        // Simulate the post-pruning state of a higher-level pruning proof header (`b1`):
+        // `b2` becomes the pruning point and retention root, while `b1` retains `StatusHeaderOnly`
+        // and reachability/header entries, with its level-0 relations and GHOSTDAG data pruned.
+        {
+            let mut batch = WriteBatch::default();
+            let mut pruning_point_write = consensus.pruning_point_store.write();
+            pruning_point_write.set_batch(&mut batch, b2, 1).unwrap();
+            pruning_point_write.set_retention_period_root(&mut batch, b2).unwrap();
+            consensus.past_pruning_points_store.insert_batch(&mut batch, 1, b2).unwrap();
+            consensus.selected_chain_store.write().prune_below_point(BatchDbWriter::new(&mut batch), b2).unwrap();
+
+            let mut b2_gd: ExternalGhostdagData = consensus.ghostdag_store.get_data(b2).unwrap().as_ref().into();
+            b2_gd.mergeset_blues.retain(|&h| h == b2);
+            b2_gd.mergeset_reds.clear();
+            b2_gd.blues_anticone_sizes.retain(|&k, _| k == b2);
+            b2_gd.selected_parent = ORIGIN;
+            consensus.ghostdag_store.update_batch(&mut batch, b2, &Arc::new(b2_gd.into())).unwrap();
+
+            let mut relations_write = consensus.relations_store.write();
+            let mut staging_relations = StagingRelationsStore::new(&mut relations_write);
+            relations::delete_level_relations(MemoryWriter, &mut staging_relations, b1).unwrap();
+            staging_relations.commit(&mut batch).unwrap();
+
+            consensus.ghostdag_store.delete_batch(&mut batch, b1).unwrap();
+            let mut statuses_write = consensus.statuses_store.write();
+            statuses_write.set_batch(&mut batch, b1, BlockStatus::StatusHeaderOnly).unwrap();
+
+            consensus.db.write(batch).unwrap();
+        }
+
+        let unknown: Hash = 999.into();
+        assert!(matches!(consensus.validate_block_exists(unknown, false), Err(ConsensusError::HeaderNotFound(h)) if h == unknown));
+        assert!(matches!(consensus.validate_block_exists(unknown, true), Err(ConsensusError::HeaderNotFound(h)) if h == unknown));
+
+        assert!(consensus.validate_block_exists(b1, false).is_ok());
+        assert!(matches!(consensus.validate_block_exists(b1, true), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(consensus.validate_block_exists(b3, true).is_ok());
+
+        let max_blocks = config.mergeset_size_limit() as usize + 1;
+
+        // Callers requiring GHOSTDAG / level-0 relations (`check_gd = true`) reject `b1` without panicking.
+        assert!(matches!(consensus.get_hashes_between(b1, b3, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(consensus.get_hashes_between(b2, b1, max_blocks), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(
+            consensus.get_hashes_between(genesis, b3, max_blocks),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::MissingData(h))) if h == b1
+        ));
+        assert!(matches!(consensus.get_antipast_from_pov(genesis, b1, Some(10)), Err(ConsensusError::MissingData(h)) if h == b1));
+        assert!(matches!(consensus.estimate_network_hashes_per_second(Some(b1), 10), Err(ConsensusError::MissingData(h)) if h == b1));
+
+        // Callers not requiring GHOSTDAG on the queried block (`check_gd = false`) succeed or return domain errors.
+        assert!(consensus.is_chain_ancestor_of(b1, b3).unwrap());
+        assert!(!consensus.is_chain_ancestor_of(b3, b1).unwrap());
+        assert!(matches!(consensus.get_merged_block_context(b1), Err(ConsensusError::General(_))));
+        assert!(matches!(consensus.get_virtual_chain_from_block(b1, None), Err(ConsensusError::General(_))));
+        assert!(consensus.get_antipast_from_pov(b1, b3, Some(10)).is_ok());
+        assert!(consensus.get_anticone(b1).is_ok());
+        assert!(matches!(
+            consensus.create_virtual_selected_chain_block_locator(Some(b1), Some(b3)),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::BlockNotInSelectedParentChain(h))) if h == b1
+        ));
+        assert!(matches!(
+            consensus.create_virtual_selected_chain_block_locator(Some(b2), Some(b1)),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::BlockNotInSelectedParentChain(h))) if h == b1
+        ));
+        assert!(matches!(consensus.get_seq_commit_lane_proof(b1, 0.into()), Err(ConsensusError::BlockTooDeep(h)) if h == b1));
+        assert!(matches!(
+            consensus.get_missing_block_body_hashes(b1),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::PruningPointNotInChain(pp, h))) if pp == b2 && h == b1
+        ));
+        assert!(matches!(
+            consensus.create_block_locator_from_pruning_point(b1, 10),
+            Err(ConsensusError::SyncManagerError(SyncManagerError::LocatorLowHashNotInHighHashChain(pp, h))) if pp == b2 && h == b1
+        ));
+
+        consensus.shutdown(wait_handles);
     }
 }

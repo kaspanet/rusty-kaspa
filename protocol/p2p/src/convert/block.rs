@@ -109,6 +109,32 @@ mod tests {
     }
 
     #[test]
+    fn test_block_body_message_ignores_v0_covenant() {
+        use kaspa_consensus_core::{
+            subnets::SubnetworkId,
+            tx::{CovenantBinding, ScriptPublicKey, TransactionOutput},
+        };
+        use kaspa_hashes::Hash;
+
+        let binding = CovenantBinding::new(0, Hash::from_bytes([7; 32]));
+        let tx = Transaction::new(
+            0,
+            vec![],
+            vec![TransactionOutput::with_covenant(1000, ScriptPublicKey::default(), Some(binding))],
+            0,
+            SubnetworkId::default(),
+            0,
+            vec![],
+        );
+        let mut wire: protowire::BlockBodyMessage = (&vec![tx]).into();
+        assert!(wire.transactions[0].outputs[0].covenant.is_some());
+
+        wire.transactions[0].outputs[0].covenant = Some((&binding).into());
+        let decoded = BlockBody::try_from(wire).unwrap();
+        assert!(decoded[0].outputs[0].covenant.is_none());
+    }
+
+    #[test]
     fn test_block_message_missing_header_returns_none_value() {
         let block = protowire::BlockMessage { header: None, transactions: vec![] };
         assert!(block.encoded_len() <= MAX_BLOCK_BODY_SIZE);
