@@ -283,12 +283,11 @@ impl<
             }
         }
 
-        while let Some(&SortableBlock { blue_work: peak_work, .. }) = heap.peek() {
+        while let Some(SortableBlock { hash: candidate_anchor, blue_work: peak_work }) = heap.pop() {
             // Global cutoff: even the best remaining candidate cannot beat the incumbent.
             if peak_work + gap_bound <= best_value {
                 break;
             }
-            let SortableBlock { hash: candidate_anchor, .. } = heap.pop().unwrap();
             // Only agreeing blocks are anchor candidates; non-agreeing blocks are
             // traversal-only (free mode / nca=None: everything agrees).
             if self.agrees(candidate_anchor, nca) {
