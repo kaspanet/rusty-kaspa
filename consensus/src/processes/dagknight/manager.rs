@@ -146,11 +146,12 @@ impl<
         self.coloring_store.get_data(self.key(block, kind))
     }
 
-    pub fn get_blue_score(&self, block: Hash, kind: ColoringKind) -> Result<u64, StoreError> {
+    pub fn get_zone_blue_score(&self, block: Hash, kind: ColoringKind) -> Result<u64, StoreError> {
         Ok(self.get_data(block, kind)?.blue_score)
     }
 
-    pub fn get_blue_work(&self, block: Hash, kind: ColoringKind) -> Result<BlueWorkType, StoreError> {
+    /// The block's zone blue work is independent of the block's header "global" blue work.
+    pub fn get_zone_blue_work(&self, block: Hash, kind: ColoringKind) -> Result<BlueWorkType, StoreError> {
         Ok(self.get_data(block, kind)?.blue_work)
     }
 
@@ -272,7 +273,7 @@ impl<
             // Only agreeing blocks are anchor candidates; non-agreeing blocks are
             // traversal-only (free mode / nca=None: everything agrees).
             if self.agrees(candidate_anchor, nca) {
-                let candidate_blue_work = self.get_blue_work(candidate_anchor, kind).unwrap();
+                let candidate_blue_work = self.get_zone_blue_work(candidate_anchor, kind).unwrap();
                 // Evaluate the candidate anchor: form the packet from its open diamond,
                 // score W_k(candidate) + packet_work.
                 // TODO[DK]: Revisit to optimize for later
