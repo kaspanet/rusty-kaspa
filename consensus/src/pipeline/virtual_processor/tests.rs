@@ -307,7 +307,7 @@ async fn run_muhash_quhash_dag(rounds: u64, width: usize, workers: usize, quhash
         let mut b1_txs = vec![advance(&mut inputs[1])];
         // B2 spends B1's first output within this mergeset.
         let consume = advance(&mut inputs[1]);
-        for pair in inputs[2..].chunks_exact_mut(2) {
+        for pair in inputs[2..].as_chunks_mut::<2>().0 {
             b1_txs.push(advance(&mut pair[0]));
             a2_txs.push(advance(&mut pair[1]));
         }
