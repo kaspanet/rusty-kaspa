@@ -6,7 +6,7 @@ use kaspa_database::{
     registry::DatabaseStorePrefixes,
 };
 use kaspa_hashes::Hash;
-use parking_lot::RwLock;
+use parking_lot::Mutex;
 use rocksdb::{IterateBounds, WriteBatch};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -46,7 +46,7 @@ pub trait RankStore: RankStoreReader {
 
 #[derive(Clone, Default)]
 pub struct MemoryRankStore {
-    ranks: Arc<RwLock<HashMap<RankKey, KType>>>,
+    ranks: Arc<Mutex<HashMap<RankKey, KType>>>,
 }
 
 impl MemoryRankStore {
@@ -58,18 +58,18 @@ impl MemoryRankStore {
 impl RankStoreReader for MemoryRankStore {
     fn get_rank(&self, block: Hash, conflict_genesis: Hash) -> Result<Option<KType>, StoreError> {
         let key = RankKey::new(conflict_genesis, block);
-        Ok(self.ranks.read().get(&key).copied())
+        Ok(self.ranks.lock().get(&key).copied())
     }
 }
 
 impl RankStore for MemoryRankStore {
     fn insert_rank(&self, block: Hash, conflict_genesis: Hash, rank: KType) -> Result<(), StoreError> {
-        self.ranks.write().insert(RankKey::new(conflict_genesis, block), rank);
+        self.ranks.lock().insert(RankKey::new(conflict_genesis, block), rank);
         Ok(())
     }
 
     fn prune_by_conflict_genesis(&self, _batch: &mut WriteBatch, conflict_genesis: Hash) -> Result<u32, StoreError> {
-        let mut ranks = self.ranks.write();
+        let mut ranks = self.ranks.lock();
         let before = ranks.len();
         ranks.retain(|key, _| !key.bytes.starts_with(&conflict_genesis.as_bytes()));
         Ok((before - ranks.len()) as u32)
