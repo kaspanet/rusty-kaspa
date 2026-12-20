@@ -206,7 +206,11 @@ impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService> 
             skip_traversal: self.skip_traversal,
         }
     }
+}
 
+impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService, D: DirectionSealed<'a>>
+    TopologyIterator<'a, H, L, R, D>
+{
     /// Adds a skip function applied at expansion time in both directions. A neighbor for
     /// which the function returns `true` is not pushed onto the heap, so it is never yielded and
     /// its branch is never visited. The default (`None`) skips nothing. Consumes `self`.

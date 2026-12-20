@@ -77,9 +77,9 @@ fn cleanup_k_colouring_locks() {
 /// relative to `target` (or the whole zone below `tips` for a virtual endpoint). Emits in
 /// descending topology order per the `SortableBlock` rule (ties by larger hash first).
 ///
-/// The open diamond is `Future(anchor) ∩ Past(endpoint)`. The endpoint's parents — the maximal
-/// parents of a real block, or the tips for a virtual endpoint — lie inside `Past(endpoint)`, so
-/// they belong to the open diamond in both cases. Only the anchor itself is excluded.
+/// The open diamond is `Future(anchor) ∩ Past(endpoint)`. The endpoint's parents — or the tips
+/// for a virtual endpoint — lie inside `Past(endpoint)`, so they belong to the open diamond in
+/// both cases. Only the anchor itself is excluded.
 fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService>(
     conflict_genesis: Hash,
     anchor: Hash,
@@ -200,27 +200,16 @@ impl<
     //
     // Work-weighted anchor search ported from `diamond_manager.rs` (the isolated
     // reference clone). Unlike the GHOSTDAG-copy `k_colouring` above, this engine
-    // seeds the incumbent from the highest-W maximal parent, runs a heap search
-    // over the maximal parents expanding via parents, forms the open diamond + a
+    // seeds the incumbent from the highest-W frontier parent, runs a heap search
+    // over the frontier expanding via parents, forms the open diamond + a
     // bounded packet (top `q` by topology key), and scores `W(a) + Σ w(P)`.
     // Two work-based cutoffs prune the search with the guaranteed historical bound
-    // `Δ = (k+1)·u(b)`.
+    // `Δ = (k+1)·max_past_work`.
     // ========================================================================
 
     /// w(x) = individual PoW from the header bits.
     fn block_work(&self, x: Hash) -> BlueWorkType {
         calc_work(self.headers_store.get_bits(x).unwrap())
-    }
-
-    /// Maximal parents of the target: parents that are not a DAG ancestor of another parent.
-    /// Removing redundant parents preserves the target's past; each retained parent has an
-    /// empty open diamond to the target.
-    fn maximal_parents(&self, parents: &[Hash]) -> Vec<Hash> {
-        parents
-            .iter()
-            .copied()
-            .filter(|&p| !parents.iter().any(|&x| x != p && self.reachability_service.is_dag_ancestor_of(p, x)))
-            .collect()
     }
 
     /// Agreement predicate (committed mode): `a` agrees with the NCA iff one is a chain
@@ -258,13 +247,13 @@ impl<
     /// `SortableBlock` max-heap per anchor that emits the open-diamond packet in descending
     /// topology order. Two work-based cutoffs prune the search: a global break on the outer heap's
     /// peak, and a per-anchor expansion gate bounding `a`'s proper ancestors by `W_k(a) − w(a)`.
-    /// The bound `u` from `past_work_bound` (stored H of the recorded parents, plus the
-    /// backfilled pasts of parents without data) bounds every packet's work, so no full-past
-    /// scan is needed up front. The heap starts with the maximal parents carrying coloring data
-    /// and walks every such parent; only agreeing blocks are evaluated as anchors (diamond
-    /// blocks need not agree), so an agreeing anchor behind a non-agreeing intermediary is
-    /// still reached. Returns the winning anchor, its packet, and `u`: the record's stored H
-    /// is `max(w(endpoint), u)`, so the bound is computed once and flows into the record.
+    /// The past-work bound from `past_work_bound` (the recorded parents' stored historical max
+    /// work, plus the backfilled pasts of parents without data) caps every packet's work, so no
+    /// full-past scan is needed up front. The heap starts with the frontier blocks carrying
+    /// coloring data and expands each of them; only agreeing blocks are evaluated as anchors
+    /// (diamond blocks need not agree), so an agreeing anchor behind a non-agreeing intermediary
+    /// is still reached. Returns the winning anchor, its packet, and the bound, which the caller
+    /// folds with the endpoint's own work into the record's historical max work.
     fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>, BlueWorkType) {
         // A single parent means we can just inherit from that
         if parents.len() == 1 {
@@ -279,23 +268,16 @@ impl<
             None => parents.to_vec(),
             Some(nca) => self.committed_frontier(parents, nca),
         };
-        // Committed frontier above can have non-maximal parents. Run it over either case anyway
-        let frontier = self.maximal_parents(&frontier);
 
-        // Max historical work
-        let u = self.past_work_bound(parents);
+        // The past-work bound: the max individual work over the target's past.
+        let max_past_work = self.past_work_bound(parents);
         // How far in terms of work value we're allowed to look back for an anchor
-        let gap_bound = Self::gap_bound(q, u);
+        let gap_bound = Self::gap_bound(q, max_past_work);
 
-        // Seed the incumbent with the highest-weight maximal parent (ties by larger hash first).
-        // The candidate weight is W_k(a): the stored inclusive `blue_work` (own work
-        // included), read directly. The search maximizes W_k(a) + packet work — the candidate
-        // work at the target minus the constant w(b).
-        let SortableBlock { hash: init_best_anchor, blue_work: init_best_value } =
-            frontier.iter().map(|x| SortableBlock { blue_work: self.get_data(*x).unwrap().blue_work, hash: *x }).max().unwrap();
-        let mut best_anchor = init_best_anchor;
+        // This will immediately be replaced by the first candidate anchor
+        let mut best_anchor = blockhash::ORIGIN;
         let mut best_packet = Vec::new();
-        let mut best_value = init_best_value;
+        let mut best_value = BlueWorkType::ZERO;
 
         // Outer heap over the frontier blocks that carry coloring data, in SortableBlock order.
         // It's important that the reverse traversal here is based on the blue_work from the ColoringData
@@ -340,10 +322,10 @@ impl<
                     best_value = value;
                 }
 
-                // Expansion gate (free search only, `W_k(a) − w(a) + Δ > best`): bound a's
-                // proper ancestors by a's strict past, the inclusive `blue_work` minus the
-                // anchor's own work. Skipped in committed search for the same non-monotonicity
-                // reason as the global cutoff; the frontier seeds make it unnecessary.
+                // Expansion gate: expanding `a` can only surface a's ancestors, whose best
+                // possible score is bounded by `W_k(a) − w(a) + Δ` (a's strict past work plus
+                // the packet bound). When that cannot beat the incumbent, skip `a`'s parent
+                // walk; a full q-block packet does not end the search by itself.
                 if candidate_blue_work - self.block_work(candidate_anchor) + gap_bound <= best_value {
                     continue;
                 }
@@ -371,7 +353,9 @@ impl<
             }
         }
 
-        (best_anchor, best_packet, u)
+        assert_ne!(best_anchor, blockhash::ORIGIN, "run_anchor_search must find a valid anchor");
+
+        (best_anchor, best_packet, max_past_work)
     }
 
     /// Committed-mode frontier: the candidate seed set for the anchor search. Walks backward from
@@ -400,35 +384,35 @@ impl<
         frontier
     }
 
-    /// The packet-work bound's `u`: the max individual work over the target's entire past. A
+    /// The past-work bound: the max individual work over the target's entire past. A
     /// parent that carries coloring data contributes its stored `historical_max_work` directly
     /// ("known"); a parent whose coloring was never calculated ("unknown") is backfilled instead of
-    /// dropped, so `u` reflects the whole past, not just the recorded parents.
+    /// dropped, so the bound reflects the whole past, not just the recorded parents.
     fn past_work_bound(&self, parents: &[Hash]) -> BlueWorkType {
-        let mut u = BlueWorkType::ZERO;
+        let mut max_past_work = BlueWorkType::ZERO;
         let mut known: Vec<Hash> = Vec::new();
         let mut unknown: Vec<Hash> = Vec::new();
         for &p in parents {
             match self.get_data(p) {
                 Ok(d) => {
                     known.push(p);
-                    u = u.max(d.historical_max_work);
+                    max_past_work = max_past_work.max(d.historical_max_work);
                 }
                 Err(_) => unknown.push(p),
             }
         }
         if unknown.is_empty() {
-            return u;
+            return max_past_work;
         }
-        u.max(self.unknown_past_work(&unknown, &known))
+        max_past_work.max(self.unknown_past_work(&unknown, &known))
     }
 
     /// The max individual work over the part of the unknown set's past that lies outside the known
     /// parents' past. Walks backward from the unknown set towards the root and skips any block that
     /// is a DAG ancestor of a recorded parent: such a block's work is already bounded by that
-    /// parent's stored `H`, and every ancestor of it is too, so the branch is not expanded. The
-    /// remaining blocks are unknown territory; their work is captured on demand. A seen set keeps a
-    /// branch shared by two unknown parents from being walked twice.
+    /// parent's stored historical max work, and every ancestor of it is too, so the branch is not
+    /// expanded. The remaining blocks are unknown territory; their work is captured on demand. A
+    /// seen set keeps a branch shared by two unknown parents from being walked twice.
     fn unknown_past_work(&self, unknown: &[Hash], known: &[Hash]) -> BlueWorkType {
         let mut max_work = BlueWorkType::ZERO;
         let mut seen: BlockHashSet = BlockHashSet::new();
@@ -448,16 +432,17 @@ impl<
         max_work
     }
 
-    /// The guaranteed search-cutoff bound `Δ = q · u`, where `u` is the max individual work
-    /// in the target's past (`max H(p)`). Every packet block lies in that past, so `q·u`
-    /// bounds every packet's work exactly — no ρ slack or envelope check required.
-    fn gap_bound(q: usize, u: BlueWorkType) -> BlueWorkType {
-        u * q as u64
+    /// The guaranteed search-cutoff bound `Δ = q · max_past_work`, where `max_past_work` is the
+    /// max individual work in the target's past. Every packet block lies in that past, so
+    /// `q · max_past_work` bounds every packet's work exactly; no ρ slack or envelope check is
+    /// required.
+    fn gap_bound(q: usize, max_past_work: BlueWorkType) -> BlueWorkType {
+        max_past_work * q as u64
     }
 
     /// The diamond coloring's selected-anchor logic, fused with the record construction: runs
-    /// the anchor search over the target's maximal parents and colors the target with the
-    /// winning anchor. In committed mode only anchors agreeing with `nca` are evaluated, but
+    /// the anchor search over the target's parents and colors the target with the winning
+    /// anchor. In committed mode only anchors agreeing with `nca` are evaluated, but
     /// every parent is walked. `current_hash` is the block being colored; `None` for a virtual
     /// endpoint.
     pub fn find_selected_anchor(&self, parents: &[Hash], k: KType, nca: Option<Hash>, current_hash: Option<Hash>) -> ColoringData {
@@ -470,18 +455,18 @@ impl<
         // agreeing anchors while walking every parent. Both run the same full anchor search:
         // the free recurrence maximizes over all ancestor anchors, not just the max-work parent
         // (the one-parent shortcut is handled inside `run_anchor_search`). The search returns
-        // its past-work bound `u` alongside the anchor and packet; the record's stored H is
-        // `max(w(endpoint), u)`.
+        // its past-work bound alongside the anchor and packet; the record folds the endpoint's
+        // own work into it for the stored historical max work.
         let (anchor, packet, past_historical_max_work) = self.run_anchor_search(q, parents, nca);
         self.diamond_coloring(parents, anchor, packet, current_hash, past_historical_max_work)
     }
 
     /// Applies the diamond coloring logic, producing a [`ColoringData`] record for the target.
     ///
-    /// The anchor, its packet and the past-work bound `u` are fixed by the caller
+    /// The anchor, its packet and the past-work bound are fixed by the caller
     /// ([`Self::find_selected_anchor`]); this partitions the target's past into blues/reds and
-    /// stores `H = max(w(endpoint), u)`. `current_hash` is the block being colored, `None` for
-    /// a virtual endpoint.
+    /// stores the endpoint's historical max work. `current_hash` is the block being colored,
+    /// `None` for a virtual endpoint.
     fn diamond_coloring(
         &self,
         parents: &[Hash],
@@ -492,22 +477,17 @@ impl<
     ) -> ColoringData {
         assert!(!parents.is_empty(), "genesis must be added via a call to init");
 
-        // No root/agreement filter: a parent that disagrees with the root can still lie in a
-        // packet's past, so every maximal parent stays a tip. The tips drive the mergeset and
-        // the fault assertion below.
-        let tips = self.maximal_parents(parents);
-
         // The target's past, in ascending topological order (preserves reds order). Bounded at
         // `self.root`: the pre-zone part cancels in the reds subtraction below.
         let from = [self.root];
-        let to: Vec<Hash> = tips.clone();
+        let to = parents;
 
-        // Past(B) \ Past(anchor) \ {anchor}. Traversed in reverse (tips-seeded) so that
+        // Past(B) \ Past(anchor) \ {anchor}. Traversed in reverse (parent-seeded) so that
         // the anticone of anchor is included in the traversal
         let mergeset: Vec<Hash> =
-            TopologyIterator::new(&from, &to, &*self.headers_store, &self.relations_store, &self.reachability_service)
-                .skip_traversal(|&hash| self.reachability_service.is_dag_ancestor_of(hash, anchor))
+            TopologyIterator::new(&from, to, &*self.headers_store, &self.relations_store, &self.reachability_service)
                 .reverse()
+                .skip_traversal(|&hash| self.reachability_service.is_dag_ancestor_of(hash, anchor))
                 .collect();
         // Preserve consensus order of blues and reds. Packet and mergeset are assumed to beconstructed using reverse topological iteration.
         let blues = BlockHashes::new(std::iter::once(anchor).chain(packet.iter().rev().copied()).collect());
@@ -529,13 +509,6 @@ impl<
         let blue_score = anchor_cd.blue_score + packet.len() as u64 + own_score;
         let blue_work = anchor_cd.blue_work + packet_work + own_work;
 
-        // The stored H is the endpoint's own work over the past-work bound `u`, computed once
-        // by the search's `past_work_bound`. A virtual endpoint has no own work, so its H is
-        // `u` itself. A chain descendant of the root missing its record is a coloring fault:
-        // `get_data_checked` halts.
-        for p in &tips {
-            self.get_data_checked(*p);
-        }
         let historical_max_work = own_work.max(past_historical_max_work);
 
         ColoringData::new(blue_score, blue_work, anchor, BlockHashes::new(blues.to_vec()), BlockHashes::new(reds), historical_max_work)
@@ -556,7 +529,7 @@ impl<
                     blockhash::ORIGIN,
                     BlockHashes::new(vec![self.root]),
                     BlockHashes::new(Vec::new()),
-                    cg_work, // H(root) = w(root): the conflict genesis initializes the running max
+                    cg_work, // Historical max work: the max work of any single block in the inclusive past of the current block. Set using max(own_work, max_past_work)
                 )),
             )
             .idempotent()
@@ -568,12 +541,12 @@ impl<
     /// (a chain descendant of the root in committed mode, any recorded block in free mode) is a
     /// boundary: it is collected and the branch stops there. Every other block, recorded or not,
     /// in-zone or not, is walked through, so a boundary below an out-of-zone or recordless
-    /// intermediary is still reached. The returned set is every block the walk visited.
+    /// intermediary is still reached. The walk also returns every block it visited.
     pub fn find_last_known_tips(&self, tips: &[Hash]) -> (Vec<Hash>, BlockHashSet) {
         let mut visited = BlockHashSet::new();
         let mut queue: VecDeque<Hash> = VecDeque::from_iter(tips.iter().copied());
 
-        let mut roots = vec![];
+        let mut frontier = vec![];
 
         while let Some(curr) = queue.pop_front() {
             if !visited.insert(curr) {
@@ -591,7 +564,7 @@ impl<
             let in_scope = self.free_search || self.reachability_service.is_chain_ancestor_of(self.root, curr);
 
             if self.has(curr) && in_scope {
-                roots.push(curr);
+                frontier.push(curr);
             } else {
                 for parent in self.relations_store.get_parents(curr).unwrap().iter() {
                     queue.push_back(*parent);
@@ -599,7 +572,7 @@ impl<
             }
         }
 
-        (roots, visited)
+        (frontier, visited)
     }
 
     // Calculates the rank of the subgroup over the region: <root, tips>
@@ -651,8 +624,7 @@ impl<
                     Some(next_chain_ancestor_of_current)
                 };
 
-                // The diamond's candidate set: maximal parents filtered by agreement.
-                let candidates = self.maximal_parents(parents).into_iter().filter(|&a| self.agrees(a, nca)).collect::<Vec<_>>();
+                let candidates = parents.iter().copied().filter(|&a| self.agrees(a, nca)).collect::<Vec<_>>();
 
                 self.sanity_check(current_hash, parents, &candidates, tips, &last_known_tips);
 
@@ -1574,7 +1546,7 @@ mod tests {
                 .collect();
 
         // Two-heap result (free mode: nca = None, so every candidate agrees).
-        let (anchor, packet, _u) = manager.run_anchor_search(q, &parents, None);
+        let (anchor, packet, _) = manager.run_anchor_search(q, &parents, None);
 
         // Brute force: the best value over every candidate in the past, on the scale
         // W_k(a) + packet work, where W_k(a) is the anchor's stored inclusive blue_work.
@@ -2584,8 +2556,7 @@ mod anchor_search_probes {
 
     /// Full scan over agreeing ancestors, with the search's own `take_packet` and a strict first maximum.
     fn best_agreeing(mgr: &Manager, x: Hash, k: u16, nca: Hash) -> (BlueWorkType, Hash) {
-        let parents: Vec<Hash> = mgr.relations_store.get_parents(x).unwrap().iter().copied().collect();
-        let tips = mgr.maximal_parents(&parents);
+        let tips: Vec<Hash> = mgr.relations_store.get_parents(x).unwrap().iter().copied().collect();
         let score = |a: Hash, packet: &[Hash]| -> BlueWorkType {
             mgr.get_data(a).unwrap().blue_work + packet.iter().copied().map(|b| mgr.block_work(b)).sum::<BlueWorkType>()
         };
@@ -2761,10 +2732,10 @@ mod anchor_search_probes {
         let mgr = manager(&b, 1, false, root);
         fill(&mgr, &b.tips).unwrap();
         let parents: Vec<Hash> = mgr.relations_store.get_parents(h(8)).unwrap().iter().copied().collect();
-        let u = mgr.past_work_bound(&parents);
+        let max_past_work = mgr.past_work_bound(&parents);
         // q = 5 is the heaviest block in X's past; it sits below recordless p = 7, outside the
         // recorded parent N = 4's past, so the backfill must account for it.
-        assert_eq!(u, mgr.block_work(h(5)), "u must backfill the heavy ancestor below a recordless parent");
+        assert_eq!(max_past_work, mgr.block_work(h(5)), "the bound must backfill the heavy ancestor below a recordless parent");
     }
 
     // The anchor walk passes through a non-agreeing parent that carries a record and reaches
