@@ -14,15 +14,14 @@ use kaspa_utils::mem_size::MemSizeEstimator;
 use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColoringKind {
-    #[default]
     Committed,
     Free,
 }
 
 /// The per-block POV coloring
-#[derive(Clone, Serialize, Deserialize, Default, Debug)]
+#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct ColoringData {
     /// The size of this block's blue set `|Blues_k(x)|`, including x itself; the conflict
     /// genesis records 1.
