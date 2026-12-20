@@ -567,11 +567,13 @@ impl<
             return Vec::new();
         }
 
+        // Walk backward from the tips so each branch stops at the first fully colored block.
         let mut missing: Vec<_> =
             TopologyIterator::new(&[self.root], &tips, &*self.headers_store, &self.relations_store, &self.reachability_service)
                 .skip_traversal(|&block| self.has_both_colorings(block))
                 .reverse()
                 .collect();
+        // Restore parent-first order so each child's coloring can use its parents' records.
         missing.reverse();
         missing
     }
