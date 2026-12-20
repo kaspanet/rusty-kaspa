@@ -2,7 +2,7 @@ use std::{collections::HashMap, fmt, sync::Arc};
 
 use kaspa_consensus_core::KType;
 use kaspa_database::{
-    prelude::{BatchDbWriter, CachePolicy, CachedDbAccess, DB, DbKey, StoreError},
+    prelude::{CachePolicy, CachedDbAccess, DB, DbKey, DirectDbWriter, StoreError},
     registry::DatabaseStorePrefixes,
 };
 use kaspa_hashes::Hash;
@@ -100,10 +100,8 @@ impl RankStoreReader for DbRankStore {
 
 impl RankStore for DbRankStore {
     fn insert_rank(&self, block: Hash, conflict_genesis: Hash, rank: KType) -> Result<(), StoreError> {
-        let mut batch = WriteBatch::default();
-        self.access.write(BatchDbWriter::new(&mut batch), RankKey::new(conflict_genesis, block), rank)?;
-        self.db.write(batch)?;
-        Ok(())
+        // TODO[DK]: Consider deferring rank writes to the shared batch in commit_header.
+        self.access.write(DirectDbWriter::new(&self.db), RankKey::new(conflict_genesis, block), rank)
     }
 
     fn prune_by_conflict_genesis(&self, batch: &mut WriteBatch, conflict_genesis: Hash) -> Result<u32, StoreError> {
