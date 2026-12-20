@@ -190,19 +190,19 @@ impl<
     /// `SortableBlock` max-heap per anchor that emits the open-diamond packet in descending
     /// topology order. Two work-based cutoffs prune the search: a global break on the outer heap's
     /// peak, and a per-anchor expansion gate bounding `a`'s proper ancestors by `W_k(a) − w(a)`.
-    /// The past-work bound from `past_work_bound` (the recorded parents' stored historical max
-    /// work, plus the backfilled pasts of parents without data) caps every packet's work, so no
-    /// full-past scan is needed up front. The heap starts with the frontier blocks carrying
-    /// coloring data and expands each of them; only agreeing blocks are evaluated as anchors
+    /// The maximal `historical_max_work` of all branches, multiplied by the packet
+    /// size limit, bounds every packet's work. The heap starts with frontier blocks that have
+    /// coloring data and expands them. Only agreeing blocks are evaluated as anchors
     /// (diamond blocks need not agree), so an agreeing anchor behind a non-agreeing intermediary
     /// is still reached. Returns the winning anchor, its packet, and the bound, which the caller
     /// folds with the endpoint's own work into the record's historical max work.
     fn run_anchor_search(&self, kind: ColoringKind, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>, BlueWorkType) {
         debug_assert!(kind != ColoringKind::Free || nca.is_none(), "free anchor search must not be constrained by an NCA");
 
+        let max_past_work = self.past_work_bound(kind, parents);
         // A single parent means we can just inherit from that
         if parents.len() == 1 {
-            return (parents[0], vec![], self.past_work_bound(kind, parents));
+            return (parents[0], vec![], max_past_work);
         }
 
         // Free search: use parents directly
@@ -214,8 +214,6 @@ impl<
             Some(nca) => self.committed_frontier(parents, nca),
         };
 
-        // The past-work bound: the max individual work over the target's past.
-        let max_past_work = self.past_work_bound(kind, parents);
         // How far in terms of work value we're allowed to look back for an anchor
         let gap_bound = Self::gap_bound(q, max_past_work);
 
@@ -320,52 +318,16 @@ impl<
         frontier
     }
 
-    /// The past-work bound: the max individual work over the target's entire past. A
-    /// parent that carries coloring data contributes its stored `historical_max_work` directly
-    /// ("known"); a parent whose coloring was never calculated ("unknown") is backfilled instead of
-    /// dropped, so the bound reflects the whole past, not just the recorded parents.
     fn past_work_bound(&self, kind: ColoringKind, parents: &[Hash]) -> BlueWorkType {
-        let mut max_past_work = BlueWorkType::ZERO;
-        let mut known: Vec<Hash> = Vec::new();
-        let mut unknown: Vec<Hash> = Vec::new();
-        for &p in parents {
-            match self.get_data(p, kind) {
-                Ok(d) => {
-                    known.push(p);
-                    max_past_work = max_past_work.max(d.historical_max_work);
-                }
-                Err(_) => unknown.push(p),
-            }
-        }
-        if unknown.is_empty() {
-            return max_past_work;
-        }
-        max_past_work.max(self.unknown_past_work(&unknown, &known))
-    }
-
-    /// The max individual work over the part of the unknown set's past that lies outside the known
-    /// parents' past. Walks backward from the unknown set towards the root and skips any block that
-    /// is a DAG ancestor of a recorded parent: such a block's work is already bounded by that
-    /// parent's stored historical max work, and every ancestor of it is too, so the branch is not
-    /// expanded. The remaining blocks are unknown territory; their work is captured on demand. A
-    /// seen set keeps a branch shared by two unknown parents from being walked twice.
-    fn unknown_past_work(&self, unknown: &[Hash], known: &[Hash]) -> BlueWorkType {
-        let mut max_work = BlueWorkType::ZERO;
-        let mut seen: BlockHashSet = BlockHashSet::new();
-        let mut stack: Vec<Hash> = unknown.to_vec();
-        while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
-                continue;
-            }
-            if self.reachability_service.is_dag_ancestor_of_any(x, &mut known.iter().copied()) {
-                continue;
-            }
-            max_work = max_work.max(self.block_work(x));
-            for &p in self.relations_store.get_parents(x).unwrap().iter() {
-                stack.push(p);
-            }
-        }
-        max_work
+        parents
+            .iter()
+            .map(|&parent| {
+                self.get_data(parent, kind)
+                    .expect("zone parent must have coloring of the requested kind before its child")
+                    .historical_max_work
+            })
+            .max()
+            .unwrap_or_default()
     }
 
     /// The guaranteed search-cutoff bound `Δ = q · max_past_work`, where `max_past_work` is the
@@ -2389,21 +2351,16 @@ mod anchor_search_probes {
         assert_eq!(got, best, "recorded heavy other-side parent: search value {got}, full scan value {best}");
     }
 
-    // The committed fill colors only chain descendants of the conflict genesis, so a zone
-    // parent without a record contributes nothing to the bound `u`/`H` and the gate can close
-    // far above the conflict genesis.
+    // A zone parent whose chain bypasses the conflict genesis still contributes to the bound.
     //
     // 1 ─ c (2) ─┬─ a1 (3) ── N (4) ────────────────────┐
     //            ├─ q (5, work 4096) ──┐                 │
     //            └─ t (9)  second tip  p (7) ────────────┴─ X (8)   parents [N, p], chain parent N
-    // 1 ─ r (6) ──────────────────────┘   p: parents [r, q], chain parent r: in the zone, no committed record
+    // 1 ─ r (6) ──────────────────────┘   p: parents [r, q], chain parent r: in the zone, with a free record
     //
-    // Asserts search value == full-scan value. FAILS at this head: at k = 1 the gate closes the
-    // parents of a1 one step above c (`4 - 2 + 4 <= 6`) and X scores 6 where the full scan gives
-    // 4100 (anchor c, packet [p, q]). Passes when a zone parent without a record still counts
-    // toward `u` and `H`.
+    // At k = 1, the bound must include q's work for the search to reach the best anchor c.
     #[test]
-    fn test_bound_drops_recordless_parent() {
+    fn test_bound_covers_parent_off_the_conflict_genesis_chain() {
         let spec: Spec = vec![
             (1, vec![], 0, LOW),
             (2, vec![1], 1, LOW),
@@ -2416,20 +2373,15 @@ mod anchor_search_probes {
             (9, vec![2], 2, LOW),
         ];
         for k in [1u16, 0, 2] {
-            rooted(&format!("recordless parent, bound k={k}"), &spec, k, 8, &TKey::new());
+            rooted(&format!("off-chain parent, bound k={k}"), &spec, k, 8, &TKey::new());
         }
-        let (got, best) = rooted("recordless parent, bound assert k=1", &spec, 1, 8, &TKey::new());
-        assert_eq!(got, best, "recordless parent, bound: search value {got}, full scan value {best}");
+        let (got, best) = rooted("off-chain parent, bound assert k=1", &spec, 1, 8, &TKey::new());
+        assert_eq!(got, best, "off-chain parent, bound: search value {got}, full scan value {best}");
     }
 
-    // The packet-work bound `u` reflects the target's entire past, not just the recorded parents.
-    //
-    // Same DAG as `test_bound_drops_recordless_parent`: target X = 8, parents [N = 4, p = 7]. N is
-    // recorded with H = 2; p = 7 is recordless and its ancestry carries the heavy q = 5 (work
-    // 4096), which lies outside N's past. The bound backfills p instead of dropping it, so u must
-    // reach q's work. Dropping recordless p would leave u at H(N) = 2.
+    // The heavy ancestor q = 5 is in the past of p = 7, outside the other parent's past.
     #[test]
-    fn test_past_work_bound_backfills_recordless_parent() {
+    fn test_past_work_bound_uses_parent_records_of_the_requested_kind() {
         let spec: Spec = vec![
             (1, vec![], 0, LOW),
             (2, vec![1], 1, LOW),
@@ -2444,11 +2396,15 @@ mod anchor_search_probes {
         let (b, root) = build(&spec, None, &TKey::new()).unwrap();
         let mgr = manager(&b, 1, root);
         fill(&mgr, &b.tips).unwrap();
-        let parents: Vec<Hash> = mgr.relations_store.get_parents(h(8)).unwrap().iter().copied().collect();
-        let max_past_work = mgr.past_work_bound(ColoringKind::Committed, &parents);
-        // q = 5 is the heaviest block in X's past; it sits below recordless p = 7, outside the
-        // recorded parent N = 4's past, so the backfill must account for it.
-        assert_eq!(max_past_work, mgr.block_work(h(5)), "the bound must backfill the heavy ancestor below a recordless parent");
+        let parents = mgr.relations_store.get_parents(h(8)).unwrap();
+        let expected = mgr.block_work(h(5));
+        for (kind, other_kind) in [(ColoringKind::Free, ColoringKind::Committed), (ColoringKind::Committed, ColoringKind::Free)] {
+            let other_record = mgr.get_data(h(7), other_kind).unwrap();
+            mgr.coloring_store.delete(mgr.key(h(7), other_kind)).unwrap();
+            assert_eq!(mgr.past_work_bound(kind, &parents), expected);
+            assert_eq!(mgr.get_data(h(8), kind).unwrap().historical_max_work, expected);
+            mgr.insert_coloring(h(7), other_kind, other_record).unwrap();
+        }
     }
 
     // The anchor walk passes through a non-agreeing parent that carries a record and reaches
