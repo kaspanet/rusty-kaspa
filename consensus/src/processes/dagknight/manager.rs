@@ -617,6 +617,7 @@ mod tests {
         reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
     };
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
+    use itertools::Itertools;
     use kaspa_consensus_core::blockhash::{BlockHashExtensions, ORIGIN};
     use kaspa_consensus_core::header::Header;
     use kaspa_math::Uint192;
