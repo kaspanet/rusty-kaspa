@@ -18,10 +18,9 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             conflict_zone_coloring::{
-                ColoringData, ConflictZoneColoringKey, ConflictZoneColoringStore, ConflictZoneColoringStoreReader,
+                ColoringData, ColoringKind, ConflictZoneColoringKey, ConflictZoneColoringStore, ConflictZoneColoringStoreReader,
             },
             dagknight_rank::RankStoreReader,
-            ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,

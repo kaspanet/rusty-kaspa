@@ -4,7 +4,7 @@ use kaspa_consensus_core::{BlueWorkType, KType};
 use kaspa_hashes::Hash;
 use kaspa_math::int::SignedInteger;
 
-use crate::model::stores::{conflict_zone_coloring::ColoringData, ghostdag::ColoringKind};
+use crate::model::stores::conflict_zone_coloring::{ColoringData, ColoringKind};
 
 /// Signed blue work — `SignedInteger<BlueWorkType>` with sign, used for cascade score
 /// accumulation (Uint192-safe).

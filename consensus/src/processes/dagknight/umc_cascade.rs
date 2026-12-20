@@ -9,7 +9,7 @@ use kaspa_math::Uint192;
 use num_traits::Zero;
 
 use crate::model::services::reachability::{MTReachabilityService, ReachabilityService};
-use crate::model::stores::ghostdag::ColoringKind;
+use crate::model::stores::conflict_zone_coloring::ColoringKind;
 use crate::model::stores::headers::HeaderStoreReader;
 use crate::model::stores::reachability::ReachabilityStoreReader;
 use crate::processes::dagknight::umc_cascade_persistence::{

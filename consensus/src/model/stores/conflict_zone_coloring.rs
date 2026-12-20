@@ -14,7 +14,12 @@ use kaspa_utils::mem_size::MemSizeEstimator;
 use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 
-use crate::model::stores::ghostdag::ColoringKind;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ColoringKind {
+    #[default]
+    Committed,
+    Free,
+}
 
 /// The per-block POV coloring
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]

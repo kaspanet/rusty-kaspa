@@ -10,9 +10,8 @@ use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
-            conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            conflict_zone_coloring::{ColoringData, ColoringKind, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
             dagknight_rank::RankStoreReader,
-            ghostdag::ColoringKind,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,

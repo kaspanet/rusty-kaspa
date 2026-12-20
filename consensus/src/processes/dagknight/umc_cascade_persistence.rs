@@ -12,7 +12,7 @@ use kaspa_utils::mem_size::MemSizeEstimator;
 use rocksdb::{IterateBounds, WriteBatch};
 use serde::{Deserialize, Serialize};
 
-use crate::model::stores::ghostdag::ColoringKind;
+use crate::model::stores::conflict_zone_coloring::ColoringKind;
 
 // ============================================================================
 // Persistence Key

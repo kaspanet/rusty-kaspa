@@ -3,7 +3,10 @@ use std::collections::BinaryHeap;
 use kaspa_hashes::Hash;
 
 use crate::{
-    model::stores::{conflict_zone_coloring::ColoringData, ghostdag::ColoringKind, headers::HeaderStoreReader},
+    model::stores::{
+        conflict_zone_coloring::{ColoringData, ColoringKind},
+        headers::HeaderStoreReader,
+    },
     processes::{dagknight::umc_voting::ColoringReader, ghostdag::ordering::SortableBlock},
 };
 
