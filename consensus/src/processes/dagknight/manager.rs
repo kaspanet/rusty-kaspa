@@ -57,39 +57,6 @@ fn cleanup_k_colouring_locks() {
     }
 }
 
-/// `take_packet(a, b, q)`: the first `q` yields of the open diamond of `anchor`
-/// relative to `target` (or the whole zone below `tips` for a virtual endpoint). Emits in
-/// descending topology order per the `SortableBlock` rule (ties by larger hash first).
-///
-/// The open diamond is `Future(anchor) ∩ Past(endpoint)`. The endpoint's parents — or the tips
-/// for a virtual endpoint — lie inside `Past(endpoint)`, so they belong to the open diamond in
-/// both cases. Only the anchor itself is excluded.
-fn take_packet<H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService>(
-    conflict_genesis: Hash,
-    anchor: Hash,
-    tips: &[Hash],
-    q: usize,
-    headers_store: &H,
-    relations_store: &L,
-    reachability_service: &R,
-) -> Vec<Hash> {
-    assert!(
-        tips.iter().all(|&t| reachability_service.is_dag_ancestor_of(conflict_genesis, t)),
-        "take_packet requires every tip to have the conflict genesis as a DAG ancestor"
-    );
-
-    let from = [anchor];
-    let to = tips;
-
-    // The diamond is Future(anchor) ∩ Past(B). What we have available is tips, which are parents of B.
-    // The diamond is then Future(anchor) ∩ (Past(tips) u {tips})
-    let base = TopologyIterator::new(&from, to, headers_store, relations_store, reachability_service).reverse();
-
-    let packet: Vec<Hash> = base.filter(|x| *x != anchor).take(q).collect();
-    assert!(packet.len() <= q, "take_packet must not exceed the requested packet size");
-    packet
-}
-
 pub struct ConflictZoneManager<
     C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader,
@@ -193,6 +160,30 @@ impl<
         }
     }
 
+    /// The first `q` yields of the open diamond of `anchor` relative to the zone endpoint (or
+    /// the whole zone below `tips` for a virtual endpoint), in descending topology order per the
+    /// `SortableBlock` rule (ties by larger hash first). The open diamond is
+    /// `Future(anchor) ∩ Past(endpoint)`; the endpoint's parents, or the tips for a virtual
+    /// endpoint, lie inside `Past(endpoint)`, so they belong to the open diamond. Only the anchor
+    /// itself is excluded.
+    fn take_packet(&self, anchor: Hash, tips: &[Hash], q: usize) -> Vec<Hash> {
+        assert!(
+            tips.iter().all(|&t| self.reachability_service.is_dag_ancestor_of(self.root, t)),
+            "take_packet requires every tip to have the conflict genesis as a DAG ancestor"
+        );
+
+        let from = [anchor];
+        let to = tips;
+
+        // The diamond is Future(anchor) ∩ Past(B). What we have available is tips, which are parents of B.
+        // The diamond is then Future(anchor) ∩ (Past(tips) u {tips})
+        let base = TopologyIterator::new(&from, to, &*self.headers_store, &self.relations_store, &self.reachability_service).reverse();
+
+        let packet: Vec<Hash> = base.filter(|x| *x != anchor).take(q).collect();
+        assert!(packet.len() <= q, "take_packet must not exceed the requested packet size");
+        packet
+    }
+
     /// Runs the diamond anchor search as a two-level heap: an outer `max_heap` over
     /// candidate anchors keyed by the weight `W_k(a)` — the anchor's stored inclusive
     /// `ColoringData.blue_work`, ties by larger hash first (`SortableBlock`) — and an inner
@@ -259,15 +250,7 @@ impl<
                 // Evaluate the candidate anchor: form the packet from its open diamond,
                 // score W_k(candidate) + packet_work.
                 // TODO[DK]: Revisit to optimize for later
-                let packet = take_packet(
-                    self.root,
-                    candidate_anchor,
-                    parents,
-                    q,
-                    &*self.headers_store,
-                    &self.relations_store,
-                    &self.reachability_service,
-                );
+                let packet = self.take_packet(candidate_anchor, parents, q);
                 let packet_work: BlueWorkType = packet.iter().copied().map(|x| self.block_work(x)).sum();
                 let value = candidate_blue_work + packet_work;
                 if value > best_value {
@@ -920,15 +903,7 @@ mod tests {
         // But anchoring at A — reachable through B — collects the open diamond {B, Z} and scores
         // strictly higher. value(a) = W(a) + packet_work(a), scored exactly as the search does.
         let value_of = |anchor: Hash| -> BlueWorkType {
-            let packet = take_packet(
-                manager.root,
-                anchor,
-                &parents,
-                2,
-                &*manager.headers_store,
-                &manager.relations_store,
-                &manager.reachability_service,
-            );
+            let packet = manager.take_packet(anchor, &parents, 2);
             let packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
             manager.get_data(anchor, ColoringKind::Committed).unwrap().blue_work + packet_work
         };
@@ -1296,15 +1271,7 @@ mod tests {
         let mut best_value = BlueWorkType::default();
         for &a in &past {
             let wa = manager.get_data(a, ColoringKind::Free).unwrap().blue_work;
-            let packet = take_packet(
-                manager.root,
-                a,
-                &parents,
-                q,
-                &*manager.headers_store,
-                &manager.relations_store,
-                &manager.reachability_service,
-            );
+            let packet = manager.take_packet(a, &parents, q);
             let packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
             best_value = best_value.max(wa + packet_work);
         }
@@ -1314,15 +1281,7 @@ mod tests {
         let anchor_packet_work: BlueWorkType = packet.iter().copied().map(|x| manager.block_work(x)).sum();
         assert_eq!(anchor_wa + anchor_packet_work, best_value, "two-heap anchor is not optimal");
 
-        let expected_packet = take_packet(
-            manager.root,
-            anchor,
-            &parents,
-            q,
-            &*manager.headers_store,
-            &manager.relations_store,
-            &manager.reachability_service,
-        );
+        let expected_packet = manager.take_packet(anchor, &parents, q);
         assert_eq!(packet, expected_packet, "two-heap packet does not match recompute for the chosen anchor");
     }
 
@@ -1601,12 +1560,21 @@ mod tests {
 
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), genesis);
+        let manager = ConflictZoneManager::new(
+            1,
+            genesis,
+            Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
+            Arc::new(MemoryRankStore::new()),
+            headers_store,
+            relations_service,
+            reachability_service,
+        );
 
         // D(2) = {3, 4, 6}; q = 1 keeps only the top by descending T = {6}.
-        // `tips` is the endpoint's maximal parents (b5's parents), matching production — not the
-        // endpoint itself, which would leak into the open diamond.
+        // `tips` is the endpoint's parents (b5's parents), matching production: the endpoint
+        // itself would leak into the open diamond.
         let tips: Vec<Hash> = vec![b4, b6];
-        let packet = take_packet(genesis, b2, &tips, 1, &*headers_store, &relations_service, &reachability_service);
+        let packet = manager.take_packet(b2, &tips, 1);
         assert_eq!(packet, vec![b6]);
     }
 
@@ -1759,8 +1727,7 @@ mod tests {
             (r, vec![y, x], 21, 22), // the later root wins
         ];
         for &(anchor, ref expected_packet, engine_value, candidate_at_b) in &table {
-            let packet =
-                take_packet(r, anchor, &tips, 2, &*manager.headers_store, &manager.relations_store, &manager.reachability_service);
+            let packet = manager.take_packet(anchor, &tips, 2);
             assert_eq!(packet.as_slice(), expected_packet.as_slice(), "packet of anchor {anchor:?}");
             let packet_work: BlueWorkType = packet.iter().copied().map(|p| manager.block_work(p)).sum();
             let value = manager.get_data(anchor, ColoringKind::Free).unwrap().blue_work + packet_work;
@@ -2322,18 +2289,7 @@ mod anchor_search_probes {
         for a in TopologyIterator::new(&[mgr.root], &[x], &*mgr.headers_store, &mgr.relations_store, &mgr.reachability_service)
             .filter(|b| *b != x && mgr.agrees(*b, Some(nca)))
         {
-            let value = score(
-                a,
-                &take_packet(
-                    mgr.root,
-                    a,
-                    &tips,
-                    (k + 1) as usize,
-                    &*mgr.headers_store,
-                    &mgr.relations_store,
-                    &mgr.reachability_service,
-                ),
-            );
+            let value = score(a, &mgr.take_packet(a, &tips, (k + 1) as usize));
             if value > best {
                 best = value;
                 best_anchor = a;
