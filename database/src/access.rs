@@ -1,5 +1,6 @@
 use crate::{
     cache::CachePolicy,
+    codec::{DbDecode, DbEncode},
     db::DB,
     errors::{StoreError, StoreResult},
 };
@@ -7,7 +8,6 @@ use crate::{
 use super::prelude::{Cache, DbKey, DbWriter};
 use kaspa_utils::mem_size::MemSizeEstimator;
 use rocksdb::{Direction, IterateBounds, IteratorMode, ReadOptions};
-use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::hash_map::RandomState, error::Error, hash::BuildHasher, marker::PhantomData, ops::RangeInclusive, sync::Arc};
 
 /// A concurrent DB store access with typed caching.
@@ -124,8 +124,8 @@ where
     pub fn read(&self, key: TKey) -> Result<TData, StoreError>
     where
         TKey: Clone + AsRef<[u8]> + ToString,
-        TData: DeserializeOwned,
-        TLegacy: DeserializeOwned + Into<TData>,
+        TData: DbDecode,
+        TLegacy: DbDecode + Into<TData>,
     {
         if let Some(data) = self.cache.get(&key) {
             return Ok(data);
@@ -135,7 +135,7 @@ where
         }
         let db_key = DbKey::new(&self.prefix, key.clone());
         if let Some(slice) = self.db.get_pinned(&db_key)? {
-            let data: TData = bincode::deserialize(&slice)?;
+            let data = TData::decode(&slice)?;
             self.cache.insert(key, data.clone());
             Ok(data)
         } else {
@@ -192,8 +192,8 @@ where
     fn read_versioned(&self, key: TKey, suffix: u8) -> Result<TData, StoreError>
     where
         TKey: Clone + AsRef<[u8]> + ToString,
-        TData: DeserializeOwned,
-        TLegacy: DeserializeOwned + Into<TData>,
+        TData: DbDecode,
+        TLegacy: DbDecode + Into<TData>,
     {
         // Build the scan prefix = [store_prefix || logical_key]. Both the
         // legacy and versioned physical rows share this byte sequence.
@@ -215,7 +215,7 @@ where
         let data: TData = if found_key.len() == scan_len {
             // Legacy (pre-fork) row: empty tail → decode via the legacy
             // codec and convert into the live `TData`.
-            let legacy_value: TLegacy = bincode::deserialize(&found_bytes)?;
+            let legacy_value = TLegacy::decode(&found_bytes)?;
             legacy_value.into()
         } else if found_key.len() == scan_len + 1 {
             // Versioned row: single tail byte that must match the store's
@@ -228,7 +228,7 @@ where
                     "unexpected version byte {tail:#x} for key {scan_prefix}, expected {suffix:#x}"
                 )));
             }
-            bincode::deserialize(&found_bytes)?
+            TData::decode(&found_bytes)?
         } else {
             // Neither layout matches — corruption or an unknown future variant.
             return Err(StoreError::DataInconsistency(format!(
@@ -275,21 +275,21 @@ where
     pub fn read_with_fallback<TFallbackDeser>(&self, fallback_prefix: &[u8], key: TKey) -> Result<TData, StoreError>
     where
         TKey: Clone + AsRef<[u8]> + ToString,
-        TData: DeserializeOwned,
-        TFallbackDeser: DeserializeOwned + Into<TData>,
+        TData: DbDecode,
+        TFallbackDeser: DbDecode + Into<TData>,
     {
         if let Some(data) = self.cache.get(&key) {
             Ok(data)
         } else {
             let db_key = DbKey::new(&self.prefix, key.clone());
             if let Some(slice) = self.db.get_pinned(&db_key)? {
-                let data: TData = bincode::deserialize(&slice)?;
+                let data = TData::decode(&slice)?;
                 self.cache.insert(key, data.clone());
                 Ok(data)
             } else {
                 let db_key = DbKey::new(fallback_prefix, key.clone());
                 if let Some(slice) = self.db.get_pinned(&db_key)? {
-                    let data: TFallbackDeser = bincode::deserialize(&slice)?;
+                    let data = TFallbackDeser::decode(&slice)?;
                     let data: TData = data.into();
                     self.cache.insert(key, data.clone());
                     Ok(data)
@@ -310,28 +310,23 @@ where
     pub fn iterator(&self) -> impl Iterator<Item = KeyDataResult<TData>> + '_
     where
         TKey: Clone + AsRef<[u8]>,
-        TData: DeserializeOwned, // We need `DeserializeOwned` since the slice coming from `db.get_pinned` has short lifetime
+        TData: DbDecode,
     {
         let prefix_key = DbKey::prefix_only(&self.prefix);
         let mut read_opts = ReadOptions::default();
         read_opts.set_iterate_range(rocksdb::PrefixRange(prefix_key.as_ref()));
         self.db.iterator_opt(IteratorMode::From(prefix_key.as_ref(), Direction::Forward), read_opts).map(move |iter_result| {
-            match iter_result {
-                Ok((key, data_bytes)) => match bincode::deserialize(&data_bytes) {
-                    Ok(data) => Ok((key[prefix_key.prefix_len()..].into(), data)),
-                    Err(e) => Err(e.into()),
-                },
-                Err(e) => Err(e.into()),
-            }
+            let (key, bytes) = iter_result?;
+            Ok((key[prefix_key.prefix_len()..].into(), TData::decode(&bytes)?))
         })
     }
 
     pub fn write(&self, mut writer: impl DbWriter, key: TKey, data: TData) -> Result<(), StoreError>
     where
         TKey: Clone + AsRef<[u8]>,
-        TData: Serialize,
+        TData: DbEncode,
     {
-        let bin_data = bincode::serialize(&data)?;
+        let bin_data = data.encode()?;
         self.cache.insert(key.clone(), data);
         writer.put(self.build_write_key(key), bin_data)?;
         Ok(())
@@ -344,12 +339,12 @@ where
     ) -> Result<(), StoreError>
     where
         TKey: Clone + AsRef<[u8]>,
-        TData: Serialize,
+        TData: DbEncode,
     {
         let iter_clone = iter.clone();
         self.cache.insert_many(iter);
         for (key, data) in iter_clone {
-            let bin_data = bincode::serialize(&data)?;
+            let bin_data = data.encode()?;
             writer.put(self.build_write_key(key), bin_data)?;
         }
         Ok(())
@@ -363,10 +358,10 @@ where
     ) -> Result<(), StoreError>
     where
         TKey: Clone + AsRef<[u8]>,
-        TData: Serialize,
+        TData: DbEncode,
     {
         for (key, data) in iter {
-            let bin_data = bincode::serialize(&data)?;
+            let bin_data = data.encode()?;
             writer.put(self.build_write_key(key), bin_data)?;
         }
         // We must clear the cache in order to avoid invalidated entries
@@ -449,7 +444,7 @@ where
     ) -> impl Iterator<Item = KeyDataResult<TData>> + '_
     where
         TKey: Clone + AsRef<[u8]>,
-        TData: DeserializeOwned,
+        TData: DbDecode,
     {
         let db_key = bucket.map_or_else(
             move || DbKey::prefix_only(&self.prefix),
@@ -476,12 +471,9 @@ where
             db_iterator.next();
         }
 
-        db_iterator.take(limit).map(move |item| match item {
-            Ok((key_bytes, value_bytes)) => match bincode::deserialize::<TData>(value_bytes.as_ref()) {
-                Ok(value) => Ok((key_bytes[db_key.prefix_len()..].into(), value)),
-                Err(err) => Err(err.into()),
-            },
-            Err(err) => Err(err.into()),
+        db_iterator.take(limit).map(move |item| {
+            let (key, bytes) = item?;
+            Ok((key[db_key.prefix_len()..].into(), TData::decode(&bytes)?))
         })
     }
 
@@ -492,7 +484,7 @@ where
     ) -> impl Iterator<Item = StoreResult<(Box<[u8]>, TData)>> + 'a
     where
         TKey: Clone + AsRef<[u8]>,
-        TData: DeserializeOwned,
+        TData: DbDecode,
     {
         let mut read_opts = ReadOptions::default();
         read_opts.set_iterate_range(rocksdb::PrefixRange(self.prefix.as_slice()));
@@ -525,7 +517,7 @@ where
                     continue;
                 }
                 let value_bytes = db_iterator.value().unwrap();
-                let res = bincode::deserialize::<TData>(value_bytes).map(|value| (key_bytes, value)).map_err(StoreError::from);
+                let res = TData::decode(value_bytes).map(|value| (key_bytes, value));
                 db_iterator.next();
                 if let Err(err) = db_iterator.status() {
                     current_seek_range = None;

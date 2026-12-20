@@ -1,6 +1,7 @@
 #![allow(clippy::arithmetic_side_effects)]
 mod access;
 mod cache;
+mod codec;
 mod db;
 mod errors;
 mod item;
@@ -16,6 +17,7 @@ pub mod prelude {
 
     pub use super::access::CachedDbAccess;
     pub use super::cache::{Cache, CachePolicy};
+    pub use super::codec::{DbDecode, DbEncode};
     pub use super::item::{CachedDbItem, CachedDbSetItem};
     pub use super::key::DbKey;
     pub use super::set_access::{CachedDbSetAccess, DbSetAccess, ReadLock};
