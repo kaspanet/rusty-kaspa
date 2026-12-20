@@ -578,18 +578,18 @@ impl<
         missing
     }
 
-    fn committed_coloring(&self, block: Hash, parents: &[Hash], free: &Arc<ColoringData>) -> Arc<ColoringData> {
+    fn committed_coloring(&self, block: Hash, parents: &[Hash], free_coloring: &Arc<ColoringData>) -> Arc<ColoringData> {
         if !self.reachability_service.is_chain_ancestor_of(self.root, block) {
             // The block is in the zone by DAG ancestry, but its selected-parent chain bypasses the root.
             // It belongs to no side of this conflict, so reuse its free coloring for the committed copy.
-            return free.clone();
+            return free_coloring.clone();
         }
 
         // TODO[DK]: Review this deviation from vanilla DK.
         // When reroute is active, every parent in the zone competes using its free coloring.
         // TODO: Compute and store missing ranks before evaluating reroute.
         if self.rank_store.get_rank(block, self.root).unwrap().is_some_and(|rank| self.k > rank) {
-            return free.clone();
+            return free_coloring.clone();
         }
 
         let nca = self.reachability_service.get_next_chain_ancestor(block, self.root);
