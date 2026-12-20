@@ -67,9 +67,8 @@ pub mod test_fixtures {
     use std::{collections::HashMap, sync::Arc};
 
     use kaspa_consensus_core::{
-        BlockHashMap, HashKTypeMap, HashMapCustomHasher, KType,
+        KType,
         blockhash::{BlockHashes, ORIGIN},
-        header::Header,
     };
     use kaspa_hashes::Hash;
     use parking_lot::RwLock;
@@ -89,6 +88,7 @@ pub mod test_fixtures {
             },
         },
         processes::dagknight::umc_voting::ColoringReader,
+        test_helpers::insert_header,
     };
 
     /// In-memory `ColoringReader` backed by a map of synthetic `ColoringData` per chain block.
@@ -118,7 +118,7 @@ pub mod test_fixtures {
             ColoringKind::Committed,
             BlockHashes::new(blues),
             BlockHashes::new(reds),
-            HashKTypeMap::new(BlockHashMap::new()),
+            Default::default(),
         )
     }
 
@@ -207,10 +207,7 @@ pub mod test_fixtures {
                 }
 
                 // Header with uniform bits; cumulative blue work = blue_work * per-block work.
-                let mut header = Header::from_precomputed_hash(hash, parents);
-                header.bits = 0x207fffff;
-                header.blue_work = block_work * block.blue_work;
-                headers.insert(Arc::new(header));
+                insert_header(&headers, hash, parents, block_work * block.blue_work);
 
                 // Zone coloring entry (only blocks the voter reads carry one).
                 if let Some(cd) = &block.cd {

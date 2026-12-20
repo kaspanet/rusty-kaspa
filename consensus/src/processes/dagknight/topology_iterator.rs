@@ -23,8 +23,14 @@ pub struct BackwardTraversal;
 pub trait DirectionSealed<'a>: sealed::Sealed {
     type Heap;
     fn pop(heap: &mut Self::Heap) -> Option<SortableBlock>;
-    /// Create the traversal heap seeded with the start blocks.
-    fn seed<H: HeaderStoreReader>(from: &'a [Hash], to: &'a [Hash], pending: &mut BlockHashSet, headers: &H) -> Self::Heap;
+    /// Create the traversal heap seeded with the start blocks that already lie in the region.
+    fn seed<H: HeaderStoreReader, R: ReachabilityService>(
+        from: &'a [Hash],
+        to: &'a [Hash],
+        pending: &mut BlockHashSet,
+        headers: &H,
+        reach: &R,
+    ) -> Self::Heap;
     /// Whether `curr` lies within the region between `from` and `to`.
     fn is_in_region<R: ReachabilityService>(curr: Hash, from: &'a [Hash], to: &'a [Hash], reach: &R) -> bool;
     /// Enqueue `curr`'s neighbors in the traversal direction.
@@ -49,10 +55,18 @@ impl<'a> DirectionSealed<'a> for ForwardTraversal {
     fn pop(heap: &mut Self::Heap) -> Option<SortableBlock> {
         heap.pop().map(|Reverse(block)| block)
     }
-    fn seed<H: HeaderStoreReader>(from: &'a [Hash], _to: &'a [Hash], pending: &mut BlockHashSet, headers: &H) -> Self::Heap {
+    fn seed<H: HeaderStoreReader, R: ReachabilityService>(
+        from: &'a [Hash],
+        to: &'a [Hash],
+        pending: &mut BlockHashSet,
+        headers: &H,
+        reach: &R,
+    ) -> Self::Heap {
         let mut heap = BinaryHeap::new();
         for &f in from {
-            if pending.insert(f) {
+            // Only seed a block that already lies in the region, so the iterator is empty (rather
+            // than yielding out-of-region blocks) when no `from` block can reach any `to` block.
+            if Self::is_in_region(f, from, to, reach) && pending.insert(f) {
                 let blue_work = headers.get_header(f).unwrap().blue_work;
                 heap.push(Reverse(SortableBlock { hash: f, blue_work }));
             }
@@ -90,10 +104,19 @@ impl<'a> DirectionSealed<'a> for BackwardTraversal {
     fn pop(heap: &mut Self::Heap) -> Option<SortableBlock> {
         heap.pop()
     }
-    fn seed<H: HeaderStoreReader>(_from: &'a [Hash], to: &'a [Hash], pending: &mut BlockHashSet, headers: &H) -> Self::Heap {
+    fn seed<H: HeaderStoreReader, R: ReachabilityService>(
+        from: &'a [Hash],
+        to: &'a [Hash],
+        pending: &mut BlockHashSet,
+        headers: &H,
+        reach: &R,
+    ) -> Self::Heap {
         let mut heap = BinaryHeap::new();
         for &t in to {
-            if pending.insert(t) {
+            // Only seed a block that already lies in the region, so the iterator is empty (rather
+            // than yielding out-of-region blocks) when no `to` block lies in any `from` block's
+            // future.
+            if Self::is_in_region(t, from, to, reach) && pending.insert(t) {
                 let blue_work = headers.get_header(t).unwrap().blue_work;
                 heap.push(SortableBlock { hash: t, blue_work });
             }
@@ -133,8 +156,10 @@ impl<'a> DirectionSealed<'a> for BackwardTraversal {
 /// `from` and `to` are sets of blocks and the region is everything in the future of `from` and in
 /// the past of `to`. With one element each this is the closed interval between them; with several
 /// `from` blocks it is the union of their futures and with several `to` blocks the union of their
-/// pasts (a virtual endpoint). Every block in `to` must have a DAG ancestor in `from`, which
-/// [`Self::new`] asserts. The end blocks are yielded; filter them out for an open interval.
+/// pasts (a virtual endpoint). Seeding only admits blocks that already lie in the region, so if no
+/// `from` block can reach any `to` block (forward) or no `to` block lies in any `from` block's
+/// future (backward) the iterator is simply empty. The end blocks are yielded; filter them out for
+/// an open interval.
 ///
 /// The heap is backed by [`SortableBlock`], so blocks come out in topological order and a branch
 /// is pruned once it leaves the region. Use [`Self::skip_traversal`] to prune branches at expansion time,
@@ -160,12 +185,8 @@ impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService> 
     /// `from` and `to` are sets of blocks; a single element in each yields the closed interval
     /// between them.
     pub fn new(from: &'a [Hash], to: &'a [Hash], headers_store: &'a H, relations_store: &'a L, reachability_service: &'a R) -> Self {
-        assert!(
-            to.iter().all(|&t| from.iter().any(|&f| reachability_service.is_dag_ancestor_of(f, t))),
-            "TopologyIterator requires every block in `to` to have a DAG ancestor in `from`"
-        );
         let mut pending_blocks = BlockHashSet::default();
-        let heap = ForwardTraversal::seed(from, to, &mut pending_blocks, headers_store);
+        let heap = ForwardTraversal::seed(from, to, &mut pending_blocks, headers_store, reachability_service);
         TopologyIterator { heap, pending_blocks, from, to, headers_store, relations_store, reachability_service, skip_traversal: None }
     }
 
@@ -173,7 +194,7 @@ impl<'a, H: HeaderStoreReader, L: RelationsStoreReader, R: ReachabilityService> 
     /// Consumes `self`. The skip function (if any) is carried over.
     pub fn reverse(self) -> TopologyIterator<'a, H, L, R, BackwardTraversal> {
         let mut pending_blocks = BlockHashSet::default();
-        let heap = BackwardTraversal::seed(self.from, self.to, &mut pending_blocks, self.headers_store);
+        let heap = BackwardTraversal::seed(self.from, self.to, &mut pending_blocks, self.headers_store, self.reachability_service);
         TopologyIterator {
             heap,
             pending_blocks,
@@ -337,12 +358,25 @@ mod tests {
         );
     }
 
-    /// `from` must be a strict DAG ancestor of `to`; otherwise `new` panics.
-    #[should_panic]
+    /// When no `from` block can reach any `to` block, the iterator is empty rather than panicking.
     #[test]
-    fn test_new_panics_when_from_not_ancestor() {
-        let (headers, relations, reach) = build_dag(&tie_blocks());
-        // D is not an ancestor of A (A is an ancestor of D).
-        let _ = TopologyIterator::new(&[to_hash(4)], &[to_hash(1)], &headers, &relations, &reach);
+    fn test_empty_iterator_when_from_cannot_reach_to() {
+        // A forks into B and C, which are siblings: neither can reach the other.
+        let blocks = vec![
+            (to_hash(1), vec![ORIGIN], 1),     // A
+            (to_hash(2), vec![to_hash(1)], 2), // B
+            (to_hash(3), vec![to_hash(1)], 3), // C
+        ];
+        let (headers, relations, reach) = build_dag(&blocks);
+        let from = [to_hash(2)]; // B
+        let to = [to_hash(3)]; // C
+
+        // Forward: B is not an ancestor of C, so no seed lies in the region and nothing is yielded.
+        let result: Vec<Hash> = TopologyIterator::new(&from, &to, &headers, &relations, &reach).collect();
+        assert!(result.is_empty(), "forward iterator is empty when no `from` block reaches any `to` block");
+
+        // Backward: C is not in the future of B, so no seed lies in the region and nothing is yielded.
+        let result: Vec<Hash> = TopologyIterator::new(&from, &to, &headers, &relations, &reach).reverse().collect();
+        assert!(result.is_empty(), "backward iterator is empty when no `to` block lies in any `from` block's future");
     }
 }

@@ -3,7 +3,7 @@
 
 use std::{cell::RefCell, collections::HashMap, fmt, sync::Arc};
 
-use kaspa_consensus_core::{BlockHashMap, BlueWorkType, HashKTypeMap, HashMapCustomHasher, KType, blockhash::BlockHashes};
+use kaspa_consensus_core::{BlueWorkType, KType, blockhash::BlockHashes};
 use kaspa_database::prelude::{BatchDbWriter, CachePolicy, CachedDbAccess, DB};
 use kaspa_database::{
     prelude::{DbKey, StoreError},
@@ -19,83 +19,72 @@ use crate::model::stores::ghostdag::ColoringKind;
 /// The per-block POV coloring
 #[derive(Clone, Serialize, Deserialize, Default, Debug)]
 pub struct ColoringData {
+    /// The size of this block's blue set `|Blues_k(x)|`, including x itself; the conflict
+    /// genesis records 1.
     pub blue_score: u64,
+    /// The inclusive color work `W_k(x)`: the total individual work of x's blue set
+    /// `Blues_k(x)`, including `w(x)`; the conflict genesis records `w(root)`. Matches the
+    /// reference record's `score` — deliberately NOT the strict-past convention of
+    /// `GhostdagData.blue_work`.
     pub blue_work: BlueWorkType,
-    pub coloring_progenitor: Hash,
-    pub progenitor_kind: ColoringKind,
-    pub mergeset_blues: BlockHashes,
-    pub mergeset_reds: BlockHashes,
-    pub blues_anticone_sizes: HashKTypeMap,
+    pub selected_anchor: Hash,
+    pub anchor_kind: ColoringKind,
+    /// All blue blocks: the core (anchor + diamond packet).
+    pub blues: BlockHashes,
+    pub reds: BlockHashes,
+    /// The historical max work `H(x)`: the largest individual block work in this block's inclusive
+    /// past within the conflict context. Maintained per block so the guaranteed packet-work bound
+    /// `Δ = q · max H(p)` is a cheap lookup rather than a past scan.
+    pub historical_max_work: BlueWorkType,
 }
 
 impl ColoringData {
     pub fn new(
         blue_score: u64,
         blue_work: BlueWorkType,
-        coloring_progenitor: Hash,
-        progenitor_kind: ColoringKind,
-        mergeset_blues: BlockHashes,
-        mergeset_reds: BlockHashes,
-        blues_anticone_sizes: HashKTypeMap,
+        selected_anchor: Hash,
+        anchor_kind: ColoringKind,
+        blues: BlockHashes,
+        reds: BlockHashes,
+        historical_max_work: BlueWorkType,
     ) -> Self {
-        Self { blue_score, blue_work, coloring_progenitor, progenitor_kind, mergeset_blues, mergeset_reds, blues_anticone_sizes }
+        Self { blue_score, blue_work, selected_anchor, anchor_kind, blues, reds, historical_max_work }
     }
 
-    pub fn new_with_coloring_progenitor(coloring_progenitor: Hash, progenitor_kind: ColoringKind, k: KType) -> Self {
-        let mut mergeset_blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
-        let mut blues_anticone_sizes: BlockHashMap<KType> = BlockHashMap::with_capacity(k as usize);
-        mergeset_blues.push(coloring_progenitor);
-        blues_anticone_sizes.insert(coloring_progenitor, 0);
+    pub fn new_with_selected_anchor(selected_anchor: Hash, anchor_kind: ColoringKind, k: KType) -> Self {
+        let mut blues: Vec<Hash> = Vec::with_capacity((k + 1) as usize);
+        blues.push(selected_anchor);
 
         Self {
             blue_score: Default::default(),
             blue_work: Default::default(),
-            coloring_progenitor,
-            progenitor_kind,
-            mergeset_blues: BlockHashes::new(mergeset_blues),
-            mergeset_reds: Default::default(),
-            blues_anticone_sizes: HashKTypeMap::new(blues_anticone_sizes),
+            selected_anchor,
+            anchor_kind,
+            blues: BlockHashes::new(blues),
+            reds: Default::default(),
+            historical_max_work: Default::default(),
         }
-    }
-
-    pub fn add_blue(&mut self, block: Hash, blue_anticone_size: KType, block_blues_anticone_sizes: &BlockHashMap<KType>) {
-        // Add the new blue block to mergeset blues
-        BlockHashes::make_mut(&mut self.mergeset_blues).push(block);
-
-        // Get a mut ref to internal anticone size map
-        let blues_anticone_sizes = HashKTypeMap::make_mut(&mut self.blues_anticone_sizes);
-
-        // Insert the new blue block with its blue anticone size to the map
-        blues_anticone_sizes.insert(block, blue_anticone_size);
-
-        // Insert/update map entries for blocks affected by this insertion
-        for (blue, size) in block_blues_anticone_sizes {
-            blues_anticone_sizes.insert(*blue, size + 1);
-        }
-    }
-
-    pub fn add_red(&mut self, block: Hash) {
-        // Add the new red block to mergeset reds
-        BlockHashes::make_mut(&mut self.mergeset_reds).push(block);
-    }
-
-    pub fn finalize_coloring_data(&mut self, blue_score: u64, blue_work: BlueWorkType) {
-        self.blue_score = blue_score;
-        self.blue_work = blue_work;
     }
 }
 
 impl MemSizeEstimator for ColoringData {
     fn estimate_mem_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>();
-        bytes += (self.mergeset_blues.len() + self.mergeset_reds.len()) * size_of::<Hash>();
-        bytes += self.blues_anticone_sizes.len() * size_of::<(Hash, KType)>();
+        bytes += (self.blues.len() + self.reds.len()) * size_of::<Hash>();
         bytes
     }
 }
 
 pub struct MemoryConflictZoneColoringStore {
     coloring_map: RefCell<HashMap<ConflictZoneColoringKey, Arc<ColoringData>>>,
+}
+
+impl MemoryConflictZoneColoringStore {
+    /// Every record that the store holds.
+    #[cfg(test)]
+    pub fn probe_entries(&self) -> Vec<(ConflictZoneColoringKey, Arc<ColoringData>)> {
+        self.coloring_map.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
 }
 
 pub trait ConflictZoneColoringStoreReader {
@@ -179,7 +168,7 @@ impl MemoryConflictZoneColoringStore {
 
 impl ConflictZoneColoringStoreReader for MemoryConflictZoneColoringStore {
     fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.coloring_progenitor)
+        Ok(self.get_data(key)?.selected_anchor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -248,7 +237,7 @@ impl DbConflictZoneColoringStore {
 
 impl ConflictZoneColoringStoreReader for DbConflictZoneColoringStore {
     fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
-        Ok(self.get_data(key)?.coloring_progenitor)
+        Ok(self.get_data(key)?.selected_anchor)
     }
 
     fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
@@ -391,20 +380,20 @@ mod tests {
         let cd1 = ColoringData {
             blue_score: 10,
             blue_work: Default::default(),
-            coloring_progenitor: Hash::from_u64_word(1),
-            progenitor_kind: ColoringKind::Committed,
-            mergeset_blues: Default::default(),
-            mergeset_reds: Default::default(),
-            blues_anticone_sizes: Default::default(),
+            selected_anchor: Hash::from_u64_word(1),
+            anchor_kind: ColoringKind::Committed,
+            blues: Default::default(),
+            reds: Default::default(),
+            historical_max_work: Default::default(),
         };
         let cd2 = ColoringData {
             blue_score: 20,
             blue_work: Default::default(),
-            coloring_progenitor: Hash::from_u64_word(2),
-            progenitor_kind: ColoringKind::Committed,
-            mergeset_blues: Default::default(),
-            mergeset_reds: Default::default(),
-            blues_anticone_sizes: Default::default(),
+            selected_anchor: Hash::from_u64_word(2),
+            anchor_kind: ColoringKind::Committed,
+            blues: Default::default(),
+            reds: Default::default(),
+            historical_max_work: Default::default(),
         };
 
         let key1 = ConflictZoneColoringKey::new(root, pov, k1, ColoringKind::Committed);

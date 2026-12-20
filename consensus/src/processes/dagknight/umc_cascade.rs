@@ -439,18 +439,18 @@ impl<O: HeaderStoreReader + 'static, E: UmcCascadeStore + Clone + 'static, R: Re
 
         while coloring_source.is_none_or(|(block, _)| block != conflict_genesis) {
             let blues: Vec<(Hash, BlueWorkType)> =
-                curr_cd.mergeset_blues.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
+                curr_cd.blues.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
 
             let reds: Vec<(Hash, BlueWorkType)> =
-                curr_cd.mergeset_reds.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
+                curr_cd.reds.iter().map(|&h| (h, calc_work(self.headers_store.get_bits(h).unwrap()))).collect();
 
             mergeset_stack.push(Mergeset { coloring_source, mergeset_blues: blues, mergeset_reds: reds });
 
-            let (progenitor, progenitor_kind) = (curr_cd.coloring_progenitor, curr_cd.progenitor_kind);
-            coloring_source = Some((progenitor, progenitor_kind));
-            curr_cd = coloring_reader.get_coloring_data(progenitor, progenitor_kind);
+            let (anchor, anchor_kind) = (curr_cd.selected_anchor, curr_cd.anchor_kind);
+            coloring_source = Some((anchor, anchor_kind));
+            curr_cd = coloring_reader.get_coloring_data(anchor, anchor_kind);
 
-            let state_key = UmcCascadeKey::new(conflict_genesis, k, next_chain_ancestor_of_subgroup, progenitor, progenitor_kind);
+            let state_key = UmcCascadeKey::new(conflict_genesis, k, next_chain_ancestor_of_subgroup, anchor, anchor_kind);
             if let Ok(Some(existing_state)) = self.umc_persistence_store.get_checkpoint(state_key) {
                 checkpoint_state = Some(existing_state);
                 break;

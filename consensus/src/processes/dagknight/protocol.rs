@@ -1,4 +1,4 @@
-use std::{cell::Cell, collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use itertools::Itertools;
 use kaspa_consensus_core::{BlockHashMap, BlockHashSet, KType};
@@ -33,7 +33,6 @@ use crate::{
             umc_cascade_persistence::{UmcCascadeStore, UmcCascadeStoreReader},
             umc_voting::CascadeResult,
         },
-        ghostdag::ordering::SortableBlock,
         reachability::relations::FutureIntersectRelations,
     },
 };
@@ -186,15 +185,15 @@ impl<
             }
 
             // Pick a "winner" among these subgroups
-            let (winning_conflict_genesis, winning_subgroup, winning_rank) = {
-                let best_groups = self.rank(conflict_genesis, &agreement_grouping, &curr_subgroup);
+            let (winning_nca, winning_subgroup, winning_rank) = {
+                let (m, best_groups) = self.rank(conflict_genesis, &agreement_grouping, &curr_subgroup);
 
                 #[allow(clippy::style)]
                 let final_winner = if best_groups.len() > 1 {
-                    self.tie_breaking(conflict_genesis, &curr_subgroup, &best_groups)
+                    self.tie_breaking(conflict_genesis, &curr_subgroup, &best_groups, m)
                 } else {
                     let single_winner = best_groups.into_iter().next().expect("best_groups should be non-empty after filtering");
-                    (single_winner.conflict_genesis, single_winner.subgroup, single_winner.k)
+                    (single_winner.nca, single_winner.subgroup, single_winner.k)
                 };
 
                 // This will always be Some since curr_subgroup.len() > 1 and thus there is at least one subgroup
@@ -207,9 +206,9 @@ impl<
             }
 
             // Add the non-winners to the ordered parents
-            agreement_grouping.iter().for_each(|(&conflict_genesis, subgroup)| {
+            agreement_grouping.iter().for_each(|(&nca, subgroup)| {
                 // TODO[DK]: Asserting here that order of the non-winning parents within a conflict hierarchy doesn't matter
-                if conflict_genesis != winning_conflict_genesis {
+                if nca != winning_nca {
                     conflict_ordered_parents.extend(subgroup.as_ref().iter().copied());
                 }
             });
@@ -285,11 +284,17 @@ impl<
         voter.vote(&ctx)
     }
 
-    /// Tie-breaking rule in case of multiple winning subgroups with the same rank value.
-    fn tie_breaking(&self, conflict_genesis: Hash, all_tips: &[Hash], subgroups: &[GroupMetadata]) -> (Hash, Arc<Vec<Hash>>, KType) {
-        debug!("Winning groups had rank k = {}", subgroups[0].k);
-        let mutual_k = subgroups[0].k;
-
+    /// Common-reference tiebreaking over the compared sides, spanning ranks m and m+1;
+    /// m is the minimum qualifying rank driving the reference width.
+    ///
+    /// Returns the winning side's NCA and subgroup.
+    fn tie_breaking(
+        &self,
+        conflict_genesis: Hash,
+        all_tips: &[Hash],
+        subgroups: &[GroupMetadata],
+        m: KType,
+    ) -> (Hash, Arc<Vec<Hash>>, KType) {
         let winning_index = DagknightTieBreaker::new(
             self.coloring_store.clone(),
             self.rank_store.clone(),
@@ -297,32 +302,37 @@ impl<
             self.relations_store.clone(),
             self.reachability_service.clone(),
         )
-        .tie_break(&TieBreakContext { conflict_genesis, all_tips, subgroups, k: mutual_k });
+        .tie_break(&TieBreakContext { conflict_genesis, all_tips, subgroups, k: m });
 
-        let winning_conflict_genesis = subgroups[winning_index].conflict_genesis;
+        let winning_nca = subgroups[winning_index].nca;
         let winning_subgroup = subgroups[winning_index].subgroup.clone();
 
-        // TODO: Tiebreaking will compare nearby ranks, so retain the winner's actual rank.
         let winning_k = subgroups[winning_index].k;
 
-        (winning_conflict_genesis, winning_subgroup, winning_k)
+        (winning_nca, winning_subgroup, winning_k)
     }
 
     /// Follows the Calculate-Rank algorithm in the DK paper
     ///
-    /// Currently returns both the Rank and a selected parent (deviates from the paper) since the tie breaking logic
-    /// in the caller is simply using blue_work + hash to break ties between subgroups.
+    /// Currently returns the Rank plus the comparison domain (deviates from the paper) since
+    /// the tie breaking logic in the caller breaks ties between subgroups by the side's NCA
+    /// hash (unique per side).
     ///
-    /// Returns an array of winning subgroups with their metadata
+    /// Returns the minimum qualifying rank m and the sides ranked at most m+1 (the tiebreaking comparison domain: a side ranked m+1 can still win). Each side carries its actual rank; the returned m drives the tiebreaking reference width.
     fn rank(
         &self,
         conflict_genesis: Hash,
         agreeing_subgroups: &HashMap<Hash, Arc<Vec<Hash>>>,
         all_tips: &[Hash],
-    ) -> Vec<GroupMetadata> {
-        let mut group_map = Cell::new(agreeing_subgroups.clone());
-        let best_groups_cell = Cell::new(vec![]);
-        let evaluate = |k: KType| -> Option<()> {
+    ) -> (KType, Vec<GroupMetadata>) {
+        let mut groups: Vec<GroupMetadata> = agreeing_subgroups
+            .iter()
+            .map(|(&nca, subgroup)| GroupMetadata { nca, subgroup: subgroup.clone(), k: KType::MAX })
+            .collect();
+
+        // Evaluates every side in `groups` at width k, retaining only qualifying sides
+        // and updating their rank in place.
+        let evaluate_at = |groups: &mut Vec<GroupMetadata>, k: KType| -> bool {
             let reachability_service = self.reachability_service.clone();
             let relations_store = self.relations_store.read();
             let relations_service =
@@ -339,66 +349,72 @@ impl<
 
             conflict_zone_manager.fill_zone_data(all_tips);
 
-            let (filtered_groups_kv, best_groups): (HashMap<_, _>, Vec<GroupMetadata>) = group_map
-                .get_mut()
-                .iter()
-                .filter_map(|(curr_conflict_genesis, subgroup)| {
-                    // `subgroup` is an `&Arc<Vec<Hash>>` here; pass a `&[Hash]` to the colouring function
-                    self.select_parent_from_k_colouring(conflict_genesis, subgroup.as_ref(), all_tips, &conflict_zone_manager).map(
-                        |selected_parent| {
-                            (
-                                (*curr_conflict_genesis, subgroup.clone()),
-                                GroupMetadata {
-                                    conflict_genesis: *curr_conflict_genesis,
-                                    subgroup: subgroup.clone(),
-                                    k,
-                                    selected_parent,
-                                },
-                            )
-                        },
-                    )
-                })
-                .unzip();
-
-            if filtered_groups_kv.is_empty() {
-                None
-            } else {
-                group_map.swap(&Cell::new(filtered_groups_kv));
-                best_groups_cell.swap(&Cell::new(best_groups));
-                Some(())
+            let mut any_qualified = false;
+            for g in groups.iter_mut() {
+                if !self.select_parent_from_k_colouring(conflict_genesis, g, all_tips, &conflict_zone_manager) {
+                    continue;
+                }
+                g.k = k;
+                any_qualified = true;
             }
+            // If any group qualified at k, keep only those winners; otherwise keep groups unchanged.
+            if any_qualified {
+                groups.retain(|g| g.k == k);
+            }
+            any_qualified
         };
 
-        let _search_result = RankSearcher::search(evaluate);
-        // let (best_k) = search_result.map(|r| (r.k, r.result)).unwrap();
-        best_groups_cell.take()
+        let result = RankSearcher::search(|k| if evaluate_at(&mut groups, k) { Some(()) } else { None })
+            .expect("the k-search must always find a qualifying rank");
+
+        // The k-search leaves `groups` holding exactly the rank-m survivors; the
+        // m+1-only sides were dropped, so re-seed from the original grouping and
+        // evaluate just those at m+1 to complete the comparison domain.
+        let mut best_groups = groups;
+        let mut wide_groups: Vec<GroupMetadata> = agreeing_subgroups
+            .iter()
+            .filter(|(nca, _)| best_groups.iter().all(|g| g.nca != **nca))
+            .map(|(&nca, subgroup)| GroupMetadata { nca, subgroup: subgroup.clone(), k: KType::MAX })
+            .collect();
+        // All subgroups made it into the tiebreak when no side is left wide: skip the
+        // m+1 pass (and its per-side colouring) entirely in that case
+        if !wide_groups.is_empty() && evaluate_at(&mut wide_groups, result.rank.saturating_add(1)) {
+            best_groups.extend(wide_groups);
+        }
+        (result.rank, best_groups)
     }
 
     /// Applies a coloring to the conflict zone, and determines if the
-    /// coloring represents a majority over "g" only (as opposed to full UMC)
+    /// coloring represents a majority over "g" only (as opposed to full UMC).
+    /// Returns whether the side qualifies at `k_to_check`.
     /// TODO[DK]: Implement full UMC cascade voting after coloring
     fn select_parent_from_k_colouring(
         &self,
         conflict_genesis: Hash,
-        subgroup: &[Hash],
+        group: &GroupMetadata,
         all_tips: &[Hash],
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R, P>,
-    ) -> Option<SortableBlock> {
+    ) -> bool {
         let k_to_check = conflict_zone_manager.k();
-        // selected a parent in this subgroup => Conditioned upon virtual agreeing with this subgroup
-        let subgroup_virtual_sp = conflict_zone_manager.find_selected_parent(subgroup.iter().copied(), ColoringKind::Committed);
-        let virtual_cd = conflict_zone_manager.k_colouring(all_tips, ColoringKind::Committed, Some(subgroup_virtual_sp));
+        // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
+        // group's NCA, so the anchor is constrained to the agreeing ancestors.
+        let virtual_cd = conflict_zone_manager.find_selected_anchor(all_tips, ColoringKind::Committed, Some(group.nca), None);
 
         let cascade_result =
-            self.umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
+            self.umc_cascade_voting(conflict_genesis, &group.subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
 
         #[cfg(feature = "baseline-debugging")]
         {
             // Compare baseline (per-blue recursive) against cascade (global virtual score)
             // These use different acceptance criteria and are not expected to always agree.
             // The baseline is Algorithm 6 from the paper; the cascade is the optimized implementation.
-            let baseline_result =
-                self.baseline_umc_cascade_voting(conflict_genesis, subgroup, virtual_cd.clone(), k_to_check, &conflict_zone_manager);
+            let baseline_result = self.baseline_umc_cascade_voting(
+                conflict_genesis,
+                &group.subgroup,
+                virtual_cd.clone(),
+                k_to_check,
+                conflict_zone_manager,
+            );
 
             if baseline_result.virtual_score != cascade_result.virtual_score {
                 if baseline_result.accepted != cascade_result.accepted {
@@ -427,14 +443,7 @@ impl<
             cascade_result.estimated_effort_total,
         );
 
-        if cascade_result.accepted {
-            Some(SortableBlock {
-                hash: subgroup_virtual_sp,
-                blue_work: self.headers_store.get_header(subgroup_virtual_sp).unwrap().blue_work,
-            })
-        } else {
-            None
-        }
+        cascade_result.accepted
     }
 }
 
@@ -668,9 +677,9 @@ mod tests {
     use std::str::FromStr;
     use std::{cell::RefCell, fs::File};
 
-    use kaspa_consensus_core::HashMapCustomHasher;
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
+    use kaspa_consensus_core::{BlueWorkType, HashMapCustomHasher};
     use kaspa_math::Uint192;
     use parking_lot::lock_api::RwLock;
 
@@ -1227,5 +1236,138 @@ mod tests {
             t1_hash,
             t2_hash
         );
+    }
+
+    /// Executor over competing linear chain sides above a shared conflict genesis, with unit blue work per block: a side of length p opposite length q ranks max(0, q-p).
+    struct RankDag {
+        executor: DagknightExecutor<
+            MemoryConflictZoneColoringStore,
+            MemoryHeaderStore,
+            MemoryRelationsStore,
+            MemoryUmcCascadeStore,
+            MemoryReachabilityStore,
+            MemoryRankStore,
+        >,
+        genesis: Hash,
+        side1: Vec<Hash>,
+        side2: Vec<Hash>,
+    }
+
+    /// Wires `len` chain blocks above `parent` with chain parents, headers and unit blue work
+    fn add_chain_side(
+        builder: &mut DagBuilder<'_, MemoryReachabilityStore, MemoryRelationsStore>,
+        headers_store: &Arc<MemoryHeaderStore>,
+        parent: Hash,
+        len: usize,
+        next_id: &mut u64,
+    ) -> Vec<Hash> {
+        let mut chain = Vec::with_capacity(len);
+        let mut parent = parent;
+        for _ in 0..len {
+            let id_value = *next_id;
+            let hash: Hash = (id_value).into();
+            *next_id += 1;
+            builder.add_block_with_selected_parent(DagBlock::new(hash, vec![parent]), parent);
+            let mut header = Header::from_precomputed_hash(hash, vec![parent]);
+            header.bits = 0x207fffff;
+            header.daa_score = id_value;
+            // Blue work must respect topology. Important for tests. Requirement is that self.blue_work > parent.blue_work for all parents.
+            // Assumes id value is increasing towards descendant records and therefore automatically satisfies the above requirement.
+            header.blue_work = BlueWorkType::from_u64(id_value);
+            headers_store.insert(Arc::new(header));
+            chain.push(hash);
+            parent = hash;
+        }
+        chain
+    }
+
+    impl RankDag {
+        fn new(side1_len: usize, side2_len: usize) -> Self {
+            let genesis: Hash = 1_u64.into();
+            let dk_map = RefCell::new(HashMap::new());
+            let mut reachability = MemoryReachabilityStore::new();
+            let mut relations_store = MemoryRelationsStore::new();
+            let headers_store = Arc::new(MemoryHeaderStore::new());
+
+            let side1;
+            let side2;
+            {
+                let mut builder = DagBuilder::new(&mut reachability, &mut relations_store);
+                builder.init();
+                builder.add_block(DagBlock::new(genesis, vec![ORIGIN]));
+                let mut genesis_header = Header::from_precomputed_hash(genesis, vec![]);
+                genesis_header.bits = 0x207fffff;
+                headers_store.insert(Arc::new(genesis_header));
+
+                let mut next_id = 2_u64;
+                side1 = add_chain_side(&mut builder, &headers_store, genesis, side1_len, &mut next_id);
+                side2 = add_chain_side(&mut builder, &headers_store, genesis, side2_len, &mut next_id);
+            }
+
+            let executor = DagknightExecutor {
+                genesis_hash: genesis,
+                coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(dk_map)),
+                rank_store: Arc::new(MemoryRankStore::new()),
+                headers_store,
+                reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
+                relations_store: Arc::new(RwLock::new(relations_store)),
+                counters: Arc::new(DagknightCounters::new()),
+                umc_persistence_store: Arc::new(MemoryUmcCascadeStore::new()),
+            };
+            Self { executor, genesis, side1, side2 }
+        }
+
+        /// Ranks the sides, returning (anchor, rank) per side
+        fn rank_sides(&self) -> Vec<(Hash, KType)> {
+            let mut grouping: HashMap<Hash, Arc<Vec<Hash>>> = HashMap::new();
+            for side in [&self.side1, &self.side2] {
+                if !side.is_empty() {
+                    grouping.insert(side[0], Arc::new(vec![*side.last().unwrap()]));
+                }
+            }
+            let tips: Vec<Hash> = grouping.values().flat_map(|v| v.iter().copied()).collect();
+            let (_, ranked) = self.executor.rank(self.genesis, &grouping, &tips);
+            ranked.into_iter().map(|g| (g.nca, g.k)).collect()
+        }
+    }
+
+    /// A single unopposed side qualifies at rank 0 and forms the whole comparison domain
+    #[test]
+    fn test_rank_single_group() {
+        let dag = RankDag::new(3, 0);
+        let ranked = dag.rank_sides();
+        assert_eq!(ranked.len(), 1, "the single side is returned");
+        assert_eq!(ranked[0], (dag.side1[0], 0), "an unopposed side has no red deficit");
+    }
+
+    /// Two symmetric sides share the minimal rank and both enter the comparison domain
+    #[test]
+    fn test_rank_equal_groups() {
+        let dag = RankDag::new(2, 2);
+        let ranked = dag.rank_sides();
+        assert_eq!(ranked.len(), 2, "both sides are returned");
+        assert_eq!(ranked[0].1, ranked[1].1, "symmetric sides share a rank");
+        assert!(ranked.iter().any(|&(anchor, _)| anchor == dag.side1[0]));
+        assert!(ranked.iter().any(|&(anchor, _)| anchor == dag.side2[0]));
+    }
+
+    /// Sides of lengths 2 and 3 rank 1 and 0: the domain spans m=0 and m+1=1, keeping both
+    #[test]
+    fn test_rank_domain_spans_m_and_m_plus_one() {
+        let dag = RankDag::new(2, 3);
+        let ranked = dag.rank_sides();
+        assert_eq!(ranked.len(), 2, "the rank m+1 side stays in the comparison domain");
+        let ranks: HashMap<Hash, KType> = ranked.into_iter().collect();
+        assert_eq!(ranks[&dag.side1[0]], 1, "shorter side ranks by its genesis deficit");
+        assert_eq!(ranks[&dag.side2[0]], 0);
+    }
+
+    /// Sides of lengths 1 and 6 rank 2 and 0: the domain caps at m+1=1 and drops the rank-2 side
+    #[test]
+    fn test_rank_domain_caps_at_m_plus_one() {
+        let dag = RankDag::new(1, 6);
+        let ranked = dag.rank_sides();
+        assert_eq!(ranked.len(), 1, "a side ranked beyond m+1 is excluded");
+        assert_eq!(ranked[0], (dag.side2[0], 0));
     }
 }
