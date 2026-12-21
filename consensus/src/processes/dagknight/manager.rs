@@ -247,8 +247,8 @@ impl<
     /// folds with the endpoint's own work into the record's historical max work.
     fn run_anchor_search(&self, q: usize, parents: &[Hash], nca: Option<Hash>) -> (Hash, Vec<Hash>, BlueWorkType) {
         // A single parent means we can just inherit from that
-        if parents.len() == 1 {
-            return (parents[0], vec![], self.past_work_bound(parents));
+        if let [single] = parents {
+            return (*single, vec![], self.past_work_bound(parents));
         }
 
         // Free search: use parents directly
@@ -548,9 +548,7 @@ impl<
             if self.has(curr) && in_scope {
                 frontier.push(curr);
             } else {
-                for parent in self.relations_store.get_parents(curr).unwrap().iter() {
-                    queue.push_back(*parent);
-                }
+                queue.extend(self.relations_store.get_parents(curr).unwrap().iter());
             }
         }
 
