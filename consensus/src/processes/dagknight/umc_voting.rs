@@ -17,7 +17,7 @@ pub trait ColoringReader {
     /// Returns the stored coloring data for a zone block.
     ///
     /// Zone data for every chain block between the virtual GD and the conflict genesis
-    /// is guaranteed present by `fill_zone_data` + `k_colouring`; a missing entry is a bug.
+    /// is guaranteed present by `fill_zone_data`; a missing entry is a bug.
     fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData>;
 }
 

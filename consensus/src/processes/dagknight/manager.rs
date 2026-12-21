@@ -74,9 +74,6 @@ fn cleanup_k_colouring_locks() {
 }
 
 // START Copied from GD Manager
-// NOTE: This is a copy from GD Manager right now, but the idea here is that it will update k_colouring to
-// be more in line with what the paper needs
-// Renamed from ghostdag_customized to k_colouring
 pub struct ConflictZoneManager<
     C: ConflictZoneColoringStore + ConflictZoneColoringStoreReader,
     O: HeaderStoreReader,
@@ -165,12 +162,10 @@ impl<
     // ========================================================================
     // Diamond checkpoint-search coloring engine
     //
-    // Work-weighted anchor search ported from `diamond_manager.rs` (the isolated
-    // reference clone). Unlike the GHOSTDAG-copy `k_colouring` above, this engine
-    // runs a heap search over the frontier expanding via parents, forms the open
-    // diamond + a bounded packet (top `q` by topology key), and scores
-    // `W(a) + Σ w(P)`.
-    // Two work-based cutoffs prune the search with the guaranteed historical bound
+    // The work-weighted anchor search: a heap search over the frontier
+    // expanding via parents, forming the open diamond + a bounded packet
+    // (top `q` by topology key), and scoring `W(a) + Σ w(P)`. Two work-based
+    // cutoffs prune the search with the guaranteed historical bound
     // `Δ = (k+1)·max_past_work`.
     // ========================================================================
 
@@ -187,7 +182,7 @@ impl<
     fn agrees(&self, a: Hash, nca: Option<Hash>) -> bool {
         self.free_search
             || a == self.root
-            || nca.is_none()
+            || nca.is_none() // TODO[DK]: revisit need for this
             || nca.is_some_and(|n| self.reachability_service.is_chain_ancestor_of(n, a))
     }
 
@@ -215,11 +210,6 @@ impl<
     /// endpoint, lie inside `Past(endpoint)`, so they belong to the open diamond. Only the anchor
     /// itself is excluded.
     fn take_packet(&self, anchor: Hash, tips: &[Hash], q: usize) -> Vec<Hash> {
-        assert!(
-            tips.iter().all(|&t| self.reachability_service.is_dag_ancestor_of(self.root, t)),
-            "take_packet requires every tip to have the conflict genesis as a DAG ancestor"
-        );
-
         let from = [anchor];
         let to = tips;
 
@@ -349,6 +339,7 @@ impl<
         let mut frontier: Vec<Hash> = Vec::new();
         let mut seen: BlockHashSet = BlockHashSet::new();
         let mut stack: Vec<Hash> = parents.to_vec();
+        // TODO[DK]: Consider bounding the walk
         while let Some(b) = stack.pop() {
             if !seen.insert(b) {
                 continue;
@@ -358,9 +349,7 @@ impl<
                 frontier.push(b);
             } else {
                 // Traversal-only: walk back through it. A recordless block is walked, not collected.
-                for &p in self.relations_store.get_parents(b).unwrap().iter() {
-                    stack.push(p);
-                }
+                stack.extend(self.relations_store.get_parents(b).unwrap().iter());
             }
         }
         frontier
@@ -407,9 +396,7 @@ impl<
                 continue;
             }
             max_work = max_work.max(self.block_work(x));
-            for &p in self.relations_store.get_parents(x).unwrap().iter() {
-                stack.push(p);
-            }
+            stack.extend(self.relations_store.get_parents(x).unwrap().iter());
         }
         max_work
     }
@@ -581,11 +568,12 @@ impl<
 
         TopologyIterator::new(&last_known_tips, tips, &*self.headers_store, &self.relations_store, &self.reachability_service)
             .skip_traversal(|&c: &Hash| {
-                if self.free_search {
-                    !self.reachability_service.try_is_dag_ancestor_of(self.root, c).unwrap_or(false)
+                let is_ancestor = if self.free_search {
+                    self.reachability_service.try_is_dag_ancestor_of(self.root, c).unwrap_or(false)
                 } else {
-                    !self.reachability_service.try_is_chain_ancestor_of(self.root, c).unwrap_or(false)
-                }
+                    self.reachability_service.try_is_chain_ancestor_of(self.root, c).unwrap_or(false)
+                };
+                !is_ancestor
             })
             .for_each(|current_hash| {
                 if self.has(current_hash) {
@@ -604,9 +592,7 @@ impl<
                     Some(next_chain_ancestor_of_current)
                 };
 
-                let candidates = parents.iter().copied().filter(|&a| self.agrees(a, nca)).collect::<Vec<_>>();
-
-                self.sanity_check(current_hash, parents, &candidates, tips, &last_known_tips);
+                self.sanity_check(current_hash, parents, nca, tips, &last_known_tips);
 
                 let current_gd = self.find_selected_anchor(parents, self.k, nca, Some(current_hash));
 
@@ -623,7 +609,8 @@ impl<
     /// Diagnostic sanity checks for a block being colored. These do not affect the coloring logic;
     /// they only catch processing errors (e.g. a missing parent's coloring data) early, with a
     /// detailed panic message for diagnosis.
-    fn sanity_check(&self, current_hash: Hash, parents: &[Hash], candidates: &[Hash], tips: &[Hash], last_known_tips: &[Hash]) {
+    fn sanity_check(&self, current_hash: Hash, parents: &[Hash], nca: Option<Hash>, tips: &[Hash], last_known_tips: &[Hash]) {
+        let candidates = parents.iter().copied().filter(|&a| self.agrees(a, nca)).collect::<Vec<_>>();
         assert!(
             !candidates.is_empty(),
             "Expected at least one agreeing anchor candidate | current: {:#?} | parents: {:#?}",
@@ -1832,7 +1819,7 @@ mod tests {
     }
 
     /// Reproduction of the "Why cardinality saturation fails with work" counterexample
-    /// (reference fixture `weighted_saturation` in code/diamond_search.py):
+    /// (reference fixture `weighted_saturation`):
     ///
     /// ~~~text
     /// r(1) → h(3) → u(7), v(7)
@@ -1933,8 +1920,8 @@ mod tests {
 
         // Coloring records. (block, anchor, engine blue_work, blue_score). The blue_work column
         // is the inclusive W and matches the reference fixture's `score` column exactly
-        // (1, 4, 11, 11, 5, 15, 5, 15, 22 — `python3 diamond_search.py --fixture
-        // weighted_saturation`); blue_score is the blue-set cardinality, endpoint included.
+        // (1, 4, 11, 11, 5, 15, 5, 15, 22); blue_score is the blue-set cardinality, endpoint
+        // included.
         let records: [(Hash, Hash, u64, u64); 9] = [
             (r, ORIGIN, 1, 1),
             (h, r, 4, 2),
