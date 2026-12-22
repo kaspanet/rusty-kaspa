@@ -72,6 +72,13 @@ impl<F: Fn(Hash) -> bool> SmtStore for VersionedBranchReader<'_, F> {
         let entity = BranchEntity { depth: key.depth, node_key: key.node_key };
         Ok(self.stores.get_node(entity, self.bounds, |bh| (self.is_canonical)(bh)).and_then(|v| *v.data()))
     }
+
+    fn get_leaf(&self, key: &Hash) -> Result<Option<Hash>, StoreError> {
+        Ok(self
+            .stores
+            .get_lane(*key, self.bounds, |bh| (self.is_canonical)(bh))
+            .map(|lane| smt_leaf_hash(&SmtLeafInput { lane_tip: lane.data(), blue_score: lane.blue_score() })))
+    }
 }
 
 /// All versioned SMT DB stores with in-memory caches.
@@ -600,10 +607,9 @@ impl SmtBuild {
         // node_key derives from the surviving sibling lane X — never from a
         // touched/expired lane. Pruning enumerates `BranchKey::new(d, &lk)`
         // over score-index lane_keys, so it would miss that tombstone unless
-        // X is recorded. Every such promotion records `Collapsed(cl)` in
-        // node_changes at the parent depth (record_change normalizes
-        // existing_for_write to None via expand_singleton, so the parent
-        // write is unconditional); cl.lane_key is X. Filter out lanes the
+        // X is recorded. Every promotion that alters the stored subtree
+        // records `Collapsed(cl)` in node_changes at the parent depth;
+        // cl.lane_key is X. Filter out lanes the
         // block already touched — those are covered by the `LeafUpdate` /
         // base structural sets — and add the rest.
         let promoted_lane_keys: BTreeSet<LaneKey> = self

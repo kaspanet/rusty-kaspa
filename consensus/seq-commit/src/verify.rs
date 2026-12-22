@@ -1,7 +1,7 @@
 //! IBD SMT verification: metadata check.
 //!
-//! Proof verification with branch caching uses [`SmtProof::compute_root_with_visitor`]
-//! from `kaspa-smt` with `&mut ProofBranchCache` as the visitor.
+//! Proof verification with branch caching uses [`SmtProof::verify_cached`]
+//! from `kaspa-smt` with a `ProofBranchCache`.
 
 use crate::hashing::{activity_root_hash, seq_state_root};
 use crate::types::SeqState;
