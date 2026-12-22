@@ -7,6 +7,7 @@ use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff};
 use rocksdb::WriteBatch;
 use std::{ops::Range, sync::Arc};
 
+pub mod codec;
 mod view;
 pub use view::{QueueDiff, QueueView};
 

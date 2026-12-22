@@ -3773,16 +3773,21 @@ dependencies = [
  "rayon",
  "serde",
  "serde_with",
+ "zerocopy 0.8.42",
 ]
 
 [[package]]
 name = "kaspa-quhash-store"
 version = "2.3.0"
 dependencies = [
+ "kaspa-database",
  "kaspa-hashes",
  "kaspa-quhash",
+ "kaspa-utils",
  "parking_lot",
  "rocksdb",
+ "serde",
+ "zerocopy 0.8.42",
 ]
 
 [[package]]

@@ -13,10 +13,14 @@ repository.workspace = true
 test-utils = ["dep:parking_lot"]
 
 [dependencies]
+kaspa-database.workspace = true
 kaspa-hashes.workspace = true
-kaspa-quhash.workspace = true
+kaspa-quhash = { workspace = true, features = ["serde"] }
+kaspa-utils.workspace = true
 parking_lot = { workspace = true, optional = true }
 rocksdb.workspace = true
+serde.workspace = true
+zerocopy.workspace = true
 
 [dev-dependencies]
 parking_lot.workspace = true

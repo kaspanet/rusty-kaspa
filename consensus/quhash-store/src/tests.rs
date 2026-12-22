@@ -3,7 +3,7 @@ use crate::memory::{MemoryActiveFrameStore, MemoryBlockQueueStore, MemoryFrameDa
 use kaspa_quhash::{Event, Queue, QueueReader, QueueUpdate};
 
 pub(super) fn digest(i: u8) -> Hash384 {
-    Hash384::from_bytes([i; 48])
+    Hash384::from_bytes([i; Hash384::SIZE])
 }
 
 // These transitions start on the published history, with no pending edits.

@@ -50,7 +50,7 @@ impl TestReader {
 }
 
 fn digest(value: u8) -> Hash384 {
-    Hash384::from_bytes([value; 48])
+    Hash384::from_bytes([value; Hash384::SIZE])
 }
 
 #[test]

@@ -38,7 +38,7 @@ impl BlockQueueStore for MemoryBlockQueueStore {
     }
 }
 
-type FrameKey = (u64, [u8; 48]);
+type FrameKey = (u64, [u8; Hash384::SIZE]);
 
 #[derive(Default)]
 pub struct MemoryFrameDataStore {
@@ -68,7 +68,7 @@ impl FrameDataStore for MemoryFrameDataStore {
 
     fn prune_below(&self, _batch: &mut WriteBatch, first_seq: u64) -> Result<(), MissingKey> {
         let mut frames = self.frames.write();
-        *frames = frames.split_off(&(first_seq, [0; 48]));
+        *frames = frames.split_off(&(first_seq, [0; Hash384::SIZE]));
         Ok(())
     }
 }

@@ -85,6 +85,11 @@ pub enum DatabaseStorePrefixes {
     SmtSyncFlag = 75,
     SmtSeqCommitMeta = 76,
 
+    // ---- QuHash ----
+    QuHashBlockQueue = 80,
+    QuHashFrameData = 81,
+    QuHashActiveFrame = 82,
+
     // ---- Separator ----
     /// Reserved as a separator
     Separator = SEPARATOR,
