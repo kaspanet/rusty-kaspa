@@ -418,6 +418,22 @@ where
         Ok(())
     }
 
+    /// Delete a half-open range of logical keys. Bounds may be key prefixes and
+    /// exclude the store prefix and any version suffix.
+    /// Cache eviction takes O(n) time for n cached entries, regardless of the range size.
+    /// As with `delete_all`, the caller must exclude readers until the batch is published.
+    pub fn delete_range(&self, mut writer: impl DbWriter, range: std::ops::Range<impl AsRef<[u8]>>) -> StoreResult<()>
+    where
+        TKey: AsRef<[u8]>,
+    {
+        let range = range.start.as_ref()..range.end.as_ref();
+        let from = DbKey::new(&self.prefix, range.start);
+        let to = DbKey::new(&self.prefix, range.end);
+        self.cache.delete_if(|key| range.contains(&key.as_ref()));
+        writer.delete_range(from, to)?;
+        Ok(())
+    }
+
     /// Deletes all entries in the store using the underlying rocksdb `delete_range` operation
     pub fn delete_all(&self, mut writer: impl DbWriter) -> Result<(), StoreError>
     where
@@ -561,6 +577,29 @@ mod tests {
         assert_eq!(16, access.iterator().count());
         db.write(batch).unwrap();
         assert_eq!(0, access.iterator().count());
+    }
+
+    #[test]
+    fn test_delete_range_by_key_prefix() {
+        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let access = CachedDbAccess::<[u8; 2], u64>::new(db.clone(), CachePolicy::Count(4), vec![1, 2]);
+        for key in [[0, 1], [1, 0], [1, 2], [2, 0]] {
+            access.write(DirectDbWriter::new(&db), key, 1).unwrap();
+        }
+
+        let mut batch = WriteBatch::default();
+        access.delete_range(BatchDbWriter::new(&mut batch), [1]..[2]).unwrap();
+        assert_eq!(access.iterator().count(), 4);
+        db.write(batch).unwrap();
+
+        assert_eq!(access.read_from_cache([0, 1]), Some(1));
+        assert_eq!(access.read_from_cache([1, 0]), None);
+        assert_eq!(access.read_from_cache([1, 2]), None);
+        assert_eq!(access.read_from_cache([2, 0]), Some(1));
+        assert!(access.has([0, 1]).unwrap());
+        assert!(!access.has([1, 0]).unwrap());
+        assert!(!access.has([1, 2]).unwrap());
+        assert!(access.has([2, 0]).unwrap());
     }
 
     #[test]

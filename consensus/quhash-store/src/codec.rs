@@ -1,7 +1,11 @@
 //! CachedDbAccess prefixes the block hash, frame key and active ordinal.
 //! Big-endian ordinals keep all forks at each position together for range pruning.
 
-use kaspa_database::prelude::{DbDecode, DbEncode, StoreError, StoreResult};
+use crate::MissingKey;
+use kaspa_database::{
+    prelude::{DbDecode, DbEncode, DbKey, StoreError, StoreResult},
+    registry::DatabaseStorePrefixes,
+};
 use kaspa_quhash::{Cursor, Event, Frame, Hash384};
 use kaspa_utils::mem_size::MemSizeEstimator;
 use serde::{Deserialize, Serialize};
@@ -10,6 +14,17 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
 
 #[cfg(test)]
 mod tests;
+
+impl From<MissingKey> for StoreError {
+    fn from(missing: MissingKey) -> Self {
+        use DatabaseStorePrefixes::*;
+        Self::KeyNotFound(match missing {
+            MissingKey::Block(hash) => DbKey::new(QuHashBlockQueue.as_ref(), hash),
+            MissingKey::Frame(seq, tail) => DbKey::new(QuHashFrameData.as_ref(), FrameKey::new(seq, tail)),
+            MissingKey::ActiveFrame(seq) => DbKey::new(QuHashActiveFrame.as_ref(), FrameSeq::from(seq)),
+        })
+    }
+}
 
 /// Key for the active frame index and the leading bytes of every frame key.
 #[derive(Clone, Copy, Eq, PartialEq, Hash, IntoBytes, Immutable)]

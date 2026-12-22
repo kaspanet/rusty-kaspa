@@ -3,12 +3,13 @@
 //! The caller guards the active frame index and the spend set.
 
 use super::{ActiveFrameStore, ActiveFrameStoreReader, BlockQueueStore, FrameDataStore, MissingKey, SpendSetStore};
+use kaspa_database::prelude::{StoreError, StoreResult};
 use kaspa_hashes::Hash;
 use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff, SpendSet, link_frame};
 use parking_lot::RwLock;
 use rocksdb::WriteBatch;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, btree_map::Entry},
     ops::Range,
     sync::Arc,
 };
@@ -59,10 +60,13 @@ impl FrameDataStore for MemoryFrameDataStore {
         self.frames.read().get(&(seq, *tail_hash.as_bytes())).cloned().ok_or(MissingKey::Frame(seq, tail_hash))
     }
 
-    fn insert_batch(&self, _batch: &mut WriteBatch, seq: u64, tail_hash: Hash384, frame: Frame) -> Result<(), MissingKey> {
+    fn insert_batch(&self, _batch: &mut WriteBatch, seq: u64, tail_hash: Hash384, frame: Frame) -> StoreResult<()> {
         debug_assert_eq!(tail_hash, link_frame(&frame.prev_tail(), frame.events().len(), &frame.frame_root()));
-        // Different blocks can append the same frame.
-        self.frames.write().entry((seq, *tail_hash.as_bytes())).or_insert_with(|| Arc::new(frame));
+        let mut frames = self.frames.write();
+        let Entry::Vacant(entry) = frames.entry((seq, *tail_hash.as_bytes())) else {
+            return Err(StoreError::KeyAlreadyExists(crate::codec::FrameKey::new(seq, tail_hash).to_string()));
+        };
+        entry.insert(Arc::new(frame));
         Ok(())
     }
 

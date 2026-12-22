@@ -442,6 +442,9 @@ impl PruningProcessor {
                 let first_seq = self.block_queue_store.block_cursor(retention_period_root).unwrap().first_seq();
                 let mut active = self.active_frame_store.write();
                 active.prune_below(&mut batch, first_seq).unwrap();
+                // The RocksDB store scans the bounded frame cache once under the pruning lock. Even the smallest
+                // frame costs three units, so a 100 MiB budget at 49 bytes per unit bounds the scan to ~713k keys.
+                // TODO(QuHash): Evaluate segmented pruning to limit worst-case lock time.
                 self.frame_data_store.prune_below(&mut batch, first_seq).unwrap();
                 active
             });
