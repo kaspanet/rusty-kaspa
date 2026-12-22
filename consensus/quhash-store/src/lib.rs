@@ -8,10 +8,12 @@ use kaspa_quhash::{Cursor, Frame, Hash384, SpendDiff};
 use rocksdb::WriteBatch;
 use std::{ops::Range, sync::Arc};
 
+mod active_frame;
 mod block_queue;
 mod codec;
 mod frame_data;
 mod view;
+pub use active_frame::DbActiveFrameStore;
 pub use block_queue::DbBlockQueueStore;
 pub use frame_data::DbFrameDataStore;
 pub use view::{QueueDiff, QueueView};

@@ -79,6 +79,11 @@ pub struct StoredCursor(pub Cursor);
 
 impl MemSizeEstimator for StoredCursor {}
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct StoredTail(pub Hash384);
+
+impl MemSizeEstimator for StoredTail {}
+
 /// The original frame is immutable. Only the cursor records how much of it has been consumed.
 #[derive(FromBytes, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]

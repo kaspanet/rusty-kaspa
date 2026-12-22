@@ -24,6 +24,13 @@ fn keys_have_fixed_prefixes_and_sort_by_frame_ordinal() {
 }
 
 #[test]
+fn active_tail_codec_is_the_raw_digest() {
+    let tail = Hash384::from_bytes(std::array::from_fn(|i| i as u8));
+    assert_eq!(StoredTail(tail).encode().unwrap(), tail.as_bytes());
+    assert_eq!(StoredTail::decode(tail.as_bytes()).unwrap().0, tail);
+}
+
+#[test]
 fn cursor_codec_uses_fixed_little_endian_values() {
     let cursor =
         Cursor { head_hash: digest(1), tail_hash: digest(2), length: 258, frame_count: 3, skip: 5, next_seq: 0x0102_0304_0506_0708 };

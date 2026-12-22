@@ -1,13 +1,17 @@
 use super::{ActiveQueue, digest};
-use crate::{BlockQueueStore, DbBlockQueueStore, DbFrameDataStore, FrameDataStore};
+use crate::{
+    ActiveFrameStore, ActiveFrameStoreReader, BlockQueueStore, DbActiveFrameStore, DbBlockQueueStore, DbFrameDataStore,
+    FrameDataStore, memory::MemoryActiveFrameStore,
+};
 use kaspa_database::{
     create_temp_db,
     prelude::{CachePolicy, ConnBuilder, StoreError, StoreResultExt, StoreResultUnitExt},
+    utils::get_kaspa_tempdir,
 };
 use kaspa_quhash::{Cursor, Event::Create, Queue, QueueUpdate};
 use kaspa_utils::mem_size::MemMode;
 use rocksdb::WriteBatch;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 fn append(parent: Cursor, i: u8) -> QueueUpdate {
     Queue::new(parent, &ActiveQueue::default()).apply(&[Create(digest(i))]).unwrap()
@@ -83,4 +87,61 @@ fn oversized_frame_is_readable_after_cache_eviction() {
     let second = frames.frame(0, a.cursor.tail_hash).unwrap();
     assert_eq!(first.events(), second.events());
     assert!(!Arc::ptr_eq(&first, &second));
+}
+
+#[test]
+fn active_frame_changes_match_memory() {
+    let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+    let mut active = DbActiveFrameStore::new(db.clone(), CachePolicy::Count(8));
+    let mut memory = MemoryActiveFrameStore::default();
+
+    // Old suffix, replacement tails, expected number of puts and point deletes.
+    let changes: &[(Range<u64>, &[u8], usize)] = &[
+        (254..254, &[1, 2, 3], 3),
+        (257..257, &[4], 1),    // Append
+        (256..258, &[5, 6], 2), // Replace in place
+        (257..258, &[7, 8], 2), // Longer fork
+        (259..259, &[], 0),     // Unchanged sink
+        (258..259, &[], 1),     // Roll back
+        (255..258, &[9], 3),    // Shorter fork
+    ];
+    for (old_suffix, tails, writes) in changes {
+        let tails = tails.iter().copied().map(digest).collect::<Vec<_>>();
+        let mut batch = WriteBatch::default();
+        memory.apply_changes(&mut batch, old_suffix.clone(), &tails).unwrap();
+        active.apply_changes(&mut batch, old_suffix.clone(), &tails).unwrap();
+        assert_eq!(batch.len(), *writes);
+        db.write(batch).unwrap();
+        for seq in 254..260 {
+            assert_eq!(active.active_tail(seq).optional().unwrap(), memory.active_tail(seq).optional().unwrap());
+        }
+    }
+}
+
+#[test]
+fn active_frame_reorg_and_pruning_survive_reopen() {
+    let dir = get_kaspa_tempdir();
+    let open = |create| {
+        ConnBuilder::default().with_db_path(dir.path().to_owned()).with_create_if_missing(create).with_files_limit(10).build().unwrap()
+    };
+    {
+        let db = open(true);
+        let mut active = DbActiveFrameStore::new(db.clone(), CachePolicy::Count(4));
+        let mut batch = WriteBatch::default();
+        active.apply_changes(&mut batch, 255..255, &[digest(1), digest(2), digest(3)]).unwrap();
+        db.write(batch).unwrap();
+
+        // Overwrite 256 and detach 257, then prune 255 across the byte boundary.
+        let mut batch = WriteBatch::default();
+        active.apply_changes(&mut batch, 256..258, &[digest(4)]).unwrap();
+        active.prune_below(&mut batch, 256).unwrap();
+        db.write(batch).unwrap();
+        assert_eq!(active.active_tail(255).optional().unwrap(), None);
+        assert_eq!(active.active_tail(256).unwrap(), digest(4));
+        assert_eq!(active.active_tail(257).optional().unwrap(), None);
+    }
+    let active = DbActiveFrameStore::new(open(false), CachePolicy::Empty);
+    assert_eq!(active.active_tail(255).optional().unwrap(), None);
+    assert_eq!(active.active_tail(256).unwrap(), digest(4));
+    assert_eq!(active.active_tail(257).optional().unwrap(), None);
 }
