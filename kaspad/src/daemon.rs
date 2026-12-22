@@ -430,7 +430,7 @@ do you confirm? (answer y/n or pass --yes to the Kaspad command line to confirm 
                     .with_mem_budget(rocksdb_mem_budget)
                     .with_wal_dir(wal_dir.clone())
                     .with_cache_budget(cache_budget)
-                    .build()
+                    .build_readonly()
                     .unwrap();
 
                 let headers_store = DbHeadersStore::new(consensus_db, CachePolicy::Empty, CachePolicy::Empty);

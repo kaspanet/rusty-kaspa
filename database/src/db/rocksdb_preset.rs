@@ -74,16 +74,12 @@ impl RocksDbPreset {
     /// * `mem_budget` - Memtable budget, four write buffers (Default and LowIo, HDD uses fixed 256MB)
     pub fn apply_to_options(&self, opts: &mut Options, parallelism: usize, mem_budget: usize, cache_budget: Option<usize>) {
         self.apply_base_options(opts, parallelism, mem_budget);
-        let default_cache_size = match self {
-            Self::Default => return, // Keep RocksDB's default table factory.
-            Self::Hdd => 256 * 1024 * 1024,
-            Self::LowIo => LOWIO_CACHE_SIZE,
-        };
-        let cache = Cache::new_lru_cache(cache_budget.unwrap_or(default_cache_size));
-        opts.set_block_based_table_factory(&self.block_options(&cache));
+        if *self != Self::Default {
+            opts.set_block_based_table_factory(&self.block_options(&self.block_cache(cache_budget)));
+        }
     }
 
-    fn apply_base_options(&self, opts: &mut Options, parallelism: usize, mem_budget: usize) {
+    pub(super) fn apply_base_options(&self, opts: &mut Options, parallelism: usize, mem_budget: usize) {
         match self {
             Self::Default => self.apply_default(opts, parallelism, mem_budget),
             Self::Hdd => self.apply_hdd(opts, parallelism),
@@ -91,7 +87,17 @@ impl RocksDbPreset {
         }
     }
 
-    fn block_options(&self, cache: &Cache) -> BlockBasedOptions {
+    /// Use one cache for all table factories in a database.
+    pub(super) fn block_cache(&self, cache_budget: Option<usize>) -> Cache {
+        let size = match self {
+            Self::Default => 32 * 1024 * 1024, // RocksDB's implicit cache size
+            Self::Hdd => 256 * 1024 * 1024,
+            Self::LowIo => LOWIO_CACHE_SIZE,
+        };
+        Cache::new_lru_cache(cache_budget.unwrap_or(size))
+    }
+
+    pub(super) fn block_options(&self, cache: &Cache) -> BlockBasedOptions {
         let mut block_opts = BlockBasedOptions::default();
         block_opts.set_block_cache(cache);
         let (bits_per_key, block_size) = match self {
