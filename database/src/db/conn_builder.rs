@@ -1,7 +1,18 @@
 use super::rocksdb_preset::RocksDbPreset;
 use crate::db::DB;
-use rocksdb::{DBWithThreadMode, MultiThreaded};
+use kaspa_utils::fd_budget::FDGuard;
+use rocksdb::{DBWithThreadMode, MultiThreaded, Options};
 use std::{path::PathBuf, sync::Arc};
+
+type RocksDb = DBWithThreadMode<MultiThreaded>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbOpenError {
+    #[error(transparent)]
+    FileLimit(#[from] kaspa_utils::fd_budget::Error),
+    #[error(transparent)]
+    RocksDb(#[from] rocksdb::Error),
+}
 
 #[derive(Debug)]
 pub struct Unspecified;
@@ -157,15 +168,21 @@ macro_rules! default_opts {
         let guard = kaspa_utils::fd_budget::acquire_guard($self.files_limit)?;
         opts.set_max_open_files($self.files_limit);
         opts.create_if_missing($self.create_if_missing);
-        Ok((opts, guard))
+        (opts, guard)
     }};
 }
 
+impl<const STATS_ENABLED: bool, StatsPeriod> ConnBuilder<PathBuf, STATS_ENABLED, StatsPeriod, i32> {
+    fn open(self, opts: Options, guard: FDGuard) -> Result<Arc<DB>, DbOpenError> {
+        let db = RocksDb::open(&opts, self.db_path.to_str().unwrap())?;
+        Ok(Arc::new(DB::new(db, guard)))
+    }
+}
+
 impl ConnBuilder<PathBuf, false, Unspecified, i32> {
-    pub fn build(self) -> Result<Arc<DB>, kaspa_utils::fd_budget::Error> {
-        let (opts, guard) = default_opts!(self)?;
-        let db = Arc::new(DB::new(<DBWithThreadMode<MultiThreaded>>::open(&opts, self.db_path.to_str().unwrap()).unwrap(), guard));
-        Ok(db)
+    pub fn build(self) -> Result<Arc<DB>, DbOpenError> {
+        let (opts, guard) = default_opts!(self);
+        self.open(opts, guard)
     }
 
     pub fn build_readonly(self) -> Result<Arc<DB>, Box<dyn std::error::Error>> {
@@ -176,30 +193,27 @@ impl ConnBuilder<PathBuf, false, Unspecified, i32> {
             )));
         }
 
-        let (mut opts, guard) =
-            default_opts!(self).map_err(|err: kaspa_utils::fd_budget::Error| -> Box<dyn std::error::Error> { Box::new(err) })?;
+        let (mut opts, guard) = default_opts!(self);
         opts.create_if_missing(false);
-        let db = Arc::new(DB::new(<DBWithThreadMode<MultiThreaded>>::open_for_read_only(&opts, &self.db_path, false)?, guard));
+        let db = Arc::new(DB::new(RocksDb::open_for_read_only(&opts, &self.db_path, false)?, guard));
         Ok(db)
     }
 }
 
 impl ConnBuilder<PathBuf, true, Unspecified, i32> {
-    pub fn build(self) -> Result<Arc<DB>, kaspa_utils::fd_budget::Error> {
-        let (mut opts, guard) = default_opts!(self)?;
+    pub fn build(self) -> Result<Arc<DB>, DbOpenError> {
+        let (mut opts, guard) = default_opts!(self);
         opts.enable_statistics();
-        let db = Arc::new(DB::new(<DBWithThreadMode<MultiThreaded>>::open(&opts, self.db_path.to_str().unwrap()).unwrap(), guard));
-        Ok(db)
+        self.open(opts, guard)
     }
 }
 
 impl ConnBuilder<PathBuf, true, u32, i32> {
-    pub fn build(self) -> Result<Arc<DB>, kaspa_utils::fd_budget::Error> {
-        let (mut opts, guard) = default_opts!(self)?;
+    pub fn build(self) -> Result<Arc<DB>, DbOpenError> {
+        let (mut opts, guard) = default_opts!(self);
         opts.enable_statistics();
         opts.set_report_bg_io_stats(true);
         opts.set_stats_dump_period_sec(self.stats_period);
-        let db = Arc::new(DB::new(<DBWithThreadMode<MultiThreaded>>::open(&opts, self.db_path.to_str().unwrap()).unwrap(), guard));
-        Ok(db)
+        self.open(opts, guard)
     }
 }
