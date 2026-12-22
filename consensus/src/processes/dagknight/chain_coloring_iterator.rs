@@ -25,7 +25,7 @@ use crate::{
 /// counts exactly the blocks streamed.
 pub struct ChainColoringIterator<'a, R: ColoringReader, H: HeaderStoreReader> {
     root: Hash,
-    chain_hash: Hash,
+    chain: Hash,
     chain_kind: ColoringKind,
     heap: BinaryHeap<SortableBlock>,
     coloring_reader: &'a R,
@@ -38,7 +38,7 @@ impl<'a, R: ColoringReader, H: HeaderStoreReader> ChainColoringIterator<'a, R, H
     pub fn new(coloring: &ColoringData, root: Hash, coloring_reader: &'a R, headers_store: &'a H) -> Self {
         let mut it = Self {
             root,
-            chain_hash: coloring.selected_anchor,
+            chain: coloring.selected_anchor,
             chain_kind: coloring.anchor_kind,
             heap: BinaryHeap::with_capacity(coloring.blues.len() + 1),
             coloring_reader,
@@ -62,9 +62,9 @@ impl<'a, R: ColoringReader, H: HeaderStoreReader> Iterator for ChainColoringIter
     fn next(&mut self) -> Option<Hash> {
         let record = self.heap.pop()?;
         let block = record.hash;
-        if block == self.chain_hash && block != self.root {
+        if block == self.chain && block != self.root {
             let data = self.coloring_reader.get_coloring_data(block, self.chain_kind);
-            self.chain_hash = data.selected_anchor;
+            self.chain = data.selected_anchor;
             self.chain_kind = data.anchor_kind;
             for &blue in data.blues.iter() {
                 let blue = self.sortable_block(blue);

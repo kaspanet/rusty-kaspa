@@ -43,6 +43,7 @@ pub struct ColoringData {
 }
 
 impl ColoringData {
+    // TODO: reconsider if we need blue_score, which seems irrelevant to this internal coloring.
     pub fn new(
         blue_score: u64,
         blue_work: BlueWorkType,
