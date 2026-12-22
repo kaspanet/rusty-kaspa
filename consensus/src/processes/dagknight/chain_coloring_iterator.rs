@@ -33,7 +33,8 @@ pub struct ChainColoringIterator<'a, R: ColoringReader, H: HeaderStoreReader> {
 }
 
 impl<'a, R: ColoringReader, H: HeaderStoreReader> ChainColoringIterator<'a, R, H> {
-    /// Iterates the blue set future-to-past, following each recorded anchor and its coloring kind to `root`.
+    /// Iterates the blue set of `coloring` future-to-past. `coloring.selected_anchor`
+    /// must start a selected-anchor chain that reaches `root`.
     pub fn new(coloring: &ColoringData, root: Hash, coloring_reader: &'a R, headers_store: &'a H) -> Self {
         let mut it = Self {
             root,

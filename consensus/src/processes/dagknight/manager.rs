@@ -167,11 +167,6 @@ impl<
     /// endpoint, lie inside `Past(endpoint)`, so they belong to the open diamond. Only the anchor
     /// itself is excluded.
     fn take_packet(&self, anchor: Hash, tips: &[Hash], q: usize) -> Vec<Hash> {
-        assert!(
-            tips.iter().all(|&t| self.reachability_service.is_dag_ancestor_of(self.root, t)),
-            "take_packet requires every tip to have the conflict genesis as a DAG ancestor"
-        );
-
         let from = [anchor];
         let to = tips;
 
@@ -201,8 +196,8 @@ impl<
 
         let max_past_work = self.past_work_bound(kind, parents);
         // A single parent means we can just inherit from that
-        if parents.len() == 1 {
-            return (parents[0], vec![], max_past_work);
+        if let [single] = parents {
+            return (*single, vec![], max_past_work);
         }
 
         // Free search: use parents directly
@@ -301,6 +296,7 @@ impl<
         let mut frontier: Vec<Hash> = Vec::new();
         let mut seen: BlockHashSet = BlockHashSet::new();
         let mut stack: Vec<Hash> = parents.to_vec();
+        // TODO[DK]: Consider bounding the walk
         while let Some(b) = stack.pop() {
             if !seen.insert(b) {
                 continue;
@@ -310,9 +306,7 @@ impl<
                 frontier.push(b);
             } else {
                 // Traversal-only: walk back through it. A recordless block is walked, not collected.
-                for &p in self.relations_store.get_parents(b).unwrap().iter() {
-                    stack.push(p);
-                }
+                stack.extend(self.relations_store.get_parents(b).unwrap().iter());
             }
         }
         frontier
@@ -1540,7 +1534,7 @@ mod tests {
     }
 
     /// Reproduction of the "Why cardinality saturation fails with work" counterexample
-    /// (reference fixture `weighted_saturation` in code/diamond_search.py):
+    /// (reference fixture `weighted_saturation`):
     ///
     /// ~~~text
     /// r(1) → h(3) → u(7), v(7)
@@ -1641,8 +1635,8 @@ mod tests {
 
         // Coloring records. (block, anchor, engine blue_work, blue_score). The blue_work column
         // is the inclusive W and matches the reference fixture's `score` column exactly
-        // (1, 4, 11, 11, 5, 15, 5, 15, 22 — `python3 diamond_search.py --fixture
-        // weighted_saturation`); blue_score is the blue-set cardinality, endpoint included.
+        // (1, 4, 11, 11, 5, 15, 5, 15, 22); blue_score is the blue-set cardinality, endpoint
+        // included.
         let records: [(Hash, Hash, u64, u64); 9] = [
             (r, ORIGIN, 1, 1),
             (h, r, 4, 2),
