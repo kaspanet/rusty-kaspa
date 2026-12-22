@@ -215,6 +215,14 @@ where
     }
 }
 
+/// Waits (bounded) until the value behind `weak` is dropped.
+pub async fn wait_dropped<T>(weak: std::sync::Weak<T>, panic_message: &'static str) {
+    async fn dropped<T>(weak: std::sync::Weak<T>) -> bool {
+        weak.strong_count() == 0
+    }
+    wait_for(50, 200, move || Box::pin(dropped(weak.clone())), panic_message).await;
+}
+
 pub fn generate_tx(
     schnorr_key: Keypair,
     utxos: &[(TransactionOutpoint, UtxoEntry)],
@@ -266,6 +274,38 @@ pub async fn fetch_spendable_utxos(
 pub fn is_utxo_spendable(entry: &RpcUtxoEntry, virtual_daa_score: u64, coinbase_maturity: u64) -> bool {
     let needed_confirmations = if !entry.is_coinbase { 10 } else { coinbase_maturity };
     entry.block_daa_score + needed_confirmations <= virtual_daa_score
+}
+
+/// Mines a block through `submitting_client` without waiting for notifications. Returns the block hash.
+pub async fn mine_block_alone(pay_address: Address, submitting_client: &GrpcClient) -> kaspa_hashes::Hash {
+    let template = submitting_client.get_block_template(pay_address, vec![]).await.unwrap();
+    let hash: kaspa_hashes::Hash = (&template.block.header).try_into().map(|header: Header| header.hash).unwrap();
+    submitting_client.submit_block(template.block, false).await.unwrap();
+    hash
+}
+
+/// Mines blocks through `submitting_client` until `receiver` gets a BlockAdded notification.
+/// Subscription commands are processed asynchronously, so the first notification may lag.
+pub async fn mine_until_block_added(
+    pay_address: Address,
+    submitting_client: &GrpcClient,
+    receiver: &async_channel::Receiver<Notification>,
+) {
+    for _ in 0..10 {
+        mine_block_alone(pay_address.clone(), submitting_client).await;
+        if let Ok(Ok(Notification::BlockAdded(_))) = timeout(Duration::from_secs(2), receiver.recv()).await {
+            return;
+        }
+    }
+    panic!("no BlockAdded notification after mining 10 blocks");
+}
+
+/// Waits (bounded) until the next notification on `receiver` is the BlockAdded notification for `hash`.
+pub async fn expect_block_added(hash: kaspa_hashes::Hash, receiver: &async_channel::Receiver<Notification>) {
+    match timeout(Duration::from_secs(10), receiver.recv()).await.expect("no notification within 10 seconds").unwrap() {
+        Notification::BlockAdded(notification) => assert_eq!(notification.block.header.hash, hash, "wrong block notified"),
+        notification => panic!("unexpected notification {notification:?}"),
+    }
 }
 
 pub async fn mine_block(pay_address: Address, submitting_client: &GrpcClient, listening_clients: &[ListeningClient]) {

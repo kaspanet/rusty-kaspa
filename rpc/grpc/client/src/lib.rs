@@ -7,7 +7,7 @@ use async_trait::async_trait;
 pub use client_pool::ClientPool;
 use connection_event::ConnectionEvent;
 use futures::{future::FutureExt, pin_mut, select};
-use kaspa_core::{debug, error, trace};
+use kaspa_core::{debug, error, trace, warn};
 use kaspa_grpc_core::{
     RPC_MAX_MESSAGE_SIZE,
     channel::NotificationChannel,
@@ -35,7 +35,10 @@ use kaspa_rpc_core::{
     model::message::*,
     notify::{collector::RpcCoreConverter, connection::ChannelConnection, mode::NotificationMode},
 };
-use kaspa_utils::{channel::Channel, triggers::DuplexTrigger};
+use kaspa_utils::{
+    channel::Channel,
+    triggers::{DuplexTrigger, SingleTrigger},
+};
 use kaspa_utils_tower::{
     counters::TowerConnectionCounters,
     middleware::{CountBytesBody, MapRequestBodyLayer, MapResponseBodyLayer, ServiceBuilder},
@@ -66,6 +69,9 @@ pub type GrpcClientNotifier = Notifier<Notification, ChannelConnection>;
 
 type DirectSubscriptions = Mutex<EventArray<DynSubscription>>;
 
+/// Dropping the last clone disconnects from the server and stops the notification services from a
+/// background task. Call [`disconnect()`](Self::disconnect) and [`join()`](Self::join) beforehand
+/// for a clean shutdown.
 #[derive(Debug, Clone)]
 pub struct GrpcClient {
     inner: Arc<Inner>,
@@ -77,6 +83,25 @@ pub struct GrpcClient {
     subscription_context: SubscriptionContext,
     policies: MutationPolicies,
     notification_mode: NotificationMode,
+    _guard: Arc<ClientGuard>,
+}
+
+/// Held only by [`GrpcClient`] clones, so it is dropped exactly once, when the last clone is
+/// dropped. Its `Drop` closes the notifier, ending its tasks without a join, and signals the
+/// release task, which disconnects the client.
+#[derive(Debug)]
+struct ClientGuard {
+    notifier: Option<Arc<GrpcClientNotifier>>,
+    release: SingleTrigger,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        if let Some(notifier) = &self.notifier {
+            notifier.close();
+        }
+        self.release.trigger.trigger();
+    }
 }
 
 const GRPC_CLIENT: &str = "grpc-client";
@@ -160,14 +185,31 @@ impl GrpcClient {
             }
         };
 
+        // Stop the client once the last handle is dropped.
+        // The task is started here, while a runtime is running, so that `ClientGuard::drop` only
+        // has to signal it.
+        let release = SingleTrigger::new();
+        let released = release.listener.clone();
+        let release_inner = inner.clone();
+        tokio::spawn(async move {
+            released.await;
+            let active = release_inner.is_connected();
+            let _ = release_inner.disconnect().await;
+            if active {
+                warn!("GRPC client: dropped without disconnect(). Call disconnect() before dropping for a clean shutdown.");
+            }
+        });
+
         if reconnect {
             // Start the connection monitor
             inner.clone().spawn_connection_monitor(notifier.clone(), subscriptions.clone(), subscription_context.clone());
         }
 
-        Ok(Self { inner, notifier, collector, subscriptions, subscription_context, policies, notification_mode })
+        let _guard = Arc::new(ClientGuard { notifier: notifier.clone(), release });
+        Ok(Self { inner, notifier, collector, subscriptions, subscription_context, policies, notification_mode, _guard })
     }
 
+    /// Returns the notifier in multi listener mode. It is closed once the last clone is dropped.
     #[inline(always)]
     pub fn notifier(&self) -> Option<Arc<GrpcClientNotifier>> {
         self.notifier.clone()
@@ -887,6 +929,9 @@ impl Inner {
         self.stop_timeout_monitor().await?;
         self.stop_response_receiver_task().await?;
         self.request_receiver.close();
+        // The receiver task closes the notification channel when it ends, unless a reconnection is
+        // pending. Closing it here as well ends the collectors in every case.
+        self.notification_channel.close();
         trace!("GRPC client: disconnected");
         Ok(())
     }

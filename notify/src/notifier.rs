@@ -197,6 +197,15 @@ where
     pub async fn join(&self) -> Result<()> {
         self.inner.clone().join().await
     }
+
+    /// Closes the notifier: listeners are unregistered and closed, and broadcasters and
+    /// subscribers end on their own, without a [`join()`](Self::join). Collectors end once their
+    /// notification source is closed. A closed notifier cannot be restarted.
+    pub fn close(&self) {
+        self.inner.close_listeners();
+        self.inner.notification_channel.sender.close();
+        self.inner.subscribers.iter().for_each(|subscriber| subscriber.close());
+    }
 }
 
 impl<N, C> Notify<N> for Notifier<N, C>
@@ -488,6 +497,16 @@ where
         })
     }
 
+    fn close_listeners(&self) {
+        let listener_ids = self.listeners.lock().keys().cloned().collect_vec();
+        listener_ids.iter().for_each(|id| {
+            let listener = self.listeners.lock().remove(id);
+            if let Some(listener) = listener {
+                listener.close();
+            }
+        });
+    }
+
     async fn join(self: Arc<Self>) -> Result<()> {
         trace!("[Notifier {}] joining", self.name);
         if self.started.load(Ordering::SeqCst) {
@@ -513,13 +532,7 @@ where
             // Finally, we close all listeners, propagating shutdown by closing their channel when they have one
             // Note that unregistering listeners is no longer meaningful since both broadcasters and subscribers were stopped
             debug!("[Notifier {}] closing listeners", self.name);
-            let listener_ids = self.listeners.lock().keys().cloned().collect_vec();
-            listener_ids.iter().for_each(|id| {
-                let listener = self.listeners.lock().remove(id);
-                if let Some(listener) = listener {
-                    listener.close();
-                }
-            });
+            self.close_listeners();
         } else {
             trace!("[Notifier {}] join ignored since it was never started", self.name);
             return Err(Error::AlreadyStoppedError);
@@ -823,11 +836,12 @@ pub mod test_helpers {
 mod tests {
     use super::{test_helpers::*, *};
     use crate::{
-        collector::CollectorFrom,
+        collector::{Collector, CollectorFrom},
         connection::ChannelType,
         converter::ConverterFrom,
         events::EVENT_TYPE_ARRAY,
         notification::test_helpers::*,
+        scope::BlockAddedScope,
         subscriber::test_helpers::{SubscriptionManagerMock, SubscriptionMessage},
     };
     use async_channel::{Receiver, Sender, unbounded};
@@ -1003,5 +1017,65 @@ mod tests {
         kaspa_core::log::try_init_logger("trace,kaspa_notify=trace");
         let test = Test::new("UtxosChanged broadcast", 3, utxos_changed_test_steps(SUBSCRIPTION_MANAGER_ID));
         test.run().await;
+    }
+
+    type TestConverter = ConverterFrom<TestNotification, TestNotification>;
+    type TestCollector = CollectorFrom<TestConverter>;
+
+    /// Builds a notifier with one collector, broadcaster and subscriber. Returns it with its notification source.
+    fn build_notifier() -> (Arc<TestNotifier>, Sender<TestNotification>, Arc<TestCollector>) {
+        let (notification_sender, notification_receiver) = unbounded();
+        let (subscription_sender, _subscription_receiver) = unbounded();
+        let collector = Arc::new(TestCollector::new("close", notification_receiver, Arc::new(TestConverter::new())));
+        let subscription_manager = Arc::new(SubscriptionManagerMock::new(subscription_sender));
+        let subscriber =
+            Arc::new(Subscriber::new("close", EVENT_TYPE_ARRAY[..].into(), subscription_manager, SUBSCRIPTION_MANAGER_ID));
+        let notifier = TestNotifier::new(
+            "close",
+            EVENT_TYPE_ARRAY[..].into(),
+            vec![collector.clone()],
+            vec![subscriber],
+            SubscriptionContext::new(),
+            1,
+            Default::default(),
+        );
+        (Arc::new(notifier), notification_sender, collector)
+    }
+
+    #[test]
+    fn close_closes_every_channel_and_unregisters_listeners() {
+        let (notifier, _notification_sender, _collector) = build_notifier();
+        let (listener_sender, listener_receiver) = unbounded();
+        let connection = TestConnection::new("close", listener_sender, ChannelType::Closable);
+        notifier.register_new_listener(connection, ListenerLifespan::Dynamic);
+        let mutation = Mutation::new(Command::Start, Scope::BlockAdded(BlockAddedScope {}));
+        assert!(notifier.inner.subscribers[0].mutate(mutation.clone()).is_ok());
+
+        notifier.close();
+        notifier.close();
+
+        assert!(notifier.inner.notification_channel.sender.is_closed(), "the notification channel should be closed");
+        assert!(notifier.inner.subscribers[0].mutate(mutation).is_err(), "the subscription channel should be closed");
+        assert!(notifier.inner.listeners.lock().is_empty(), "the listeners should be unregistered");
+        assert!(listener_receiver.is_closed(), "the listener channel should be closed");
+    }
+
+    #[tokio::test]
+    async fn close_ends_broadcasters_and_subscribers_without_join() {
+        let (notifier, notification_sender, collector) = build_notifier();
+        notifier.clone().start();
+
+        notifier.close();
+
+        for broadcaster in &notifier.inner.broadcasters {
+            timeout(SYNC_MAX_DELAY, broadcaster.join()).await.expect("a broadcaster did not end after close()").unwrap();
+        }
+        for subscriber in &notifier.inner.subscribers {
+            timeout(SYNC_MAX_DELAY, subscriber.join()).await.expect("a subscriber did not end after close()").unwrap();
+        }
+        assert!(collector.is_started(), "the collector should still be running");
+
+        drop(notification_sender);
+        timeout(SYNC_MAX_DELAY, collector.join()).await.expect("the collector did not end once its source was closed").unwrap();
     }
 }
