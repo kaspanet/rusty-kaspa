@@ -929,6 +929,36 @@ fn test_generator_should_pick_valid_alternative_utxo_after_storage_mass_rejectio
 }
 
 #[test]
+fn test_generator_absorbs_change_too_small_for_storage_mass() -> Result<()> {
+    // The 0.002 KAS left over is above the dust threshold, but as a change output
+    // its storage mass alone would exceed the transaction mass limit.
+    generator(test_network_id(), &[100.0], &[], None, Fees::sender(Sompi(0)), [(output_address, Kaspa(99.998))].as_slice())?
+        .harness()
+        .fetch(&Expected {
+            is_final: true,
+            input_count: 1,
+            aggregate_input_value: Kaspa(100.0),
+            output_count: 1,
+            priority_fees: FeesExpected::None,
+        })
+        .finalize();
+
+    Ok(())
+}
+
+#[test]
+fn test_generator_does_not_absorb_large_change_on_storage_mass_rejection() -> Result<()> {
+    // The 0.02 KAS output uses nearly the entire storage mass limit, so adding the 1 KAS
+    // change exceeds it. That change is valuable and must not be turned into a fee.
+    let generator =
+        generator(test_network_id(), &[1.02], &[], None, Fees::sender(Sompi(0)), [(output_address, Kaspa(0.02))].as_slice())?;
+
+    assert!(matches!(generator.generate_transaction(), Err(Error::StorageMassExceedsMaximumTransactionMass { .. })));
+
+    Ok(())
+}
+
+#[test]
 fn test_generator_rejects_output_covenant_binding() {
     let network_id = test_network_id();
     let covenant = CovenantBinding::new(0, Hash::from_u64_word(1));
