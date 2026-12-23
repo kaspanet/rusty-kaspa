@@ -53,10 +53,16 @@ fn digest(value: u8) -> Hash384 {
     Hash384::from_bytes([value; Hash384::SIZE])
 }
 
+fn create(i: u8) -> Event {
+    Event::create(digest(i))
+}
+
+fn spend(i: u8) -> Event {
+    Event::spend(digest(i))
+}
+
 #[test]
 fn queue_matches_fifo_model_across_batches() {
-    let create = |i| Event::Create(digest(i));
-    let spend = |i| Event::Spend(digest(i));
     let initial: Vec<_> = (0..20).map(create).collect();
     // Spend near the back first so spend markers carry across batches.
     let churn = [spend(19), create(20), spend(17), spend(0), spend(9)];
@@ -66,38 +72,36 @@ fn queue_matches_fifo_model_across_batches() {
     let mut reader = TestReader::default();
     let mut cursor = Cursor::initial();
     let mut live = HashSet::new();
-    let mut expected = VecDeque::new();
+    let mut expected = VecDeque::<Event>::new();
     for batch in batches {
         for &event in batch {
-            match event {
-                Event::Create(digest) => assert!(live.insert(digest)),
-                Event::Spend(digest) => assert!(live.remove(&digest)),
+            match event.kind() {
+                EventKind::Create => assert!(live.insert(event.digest())),
+                EventKind::Spend => assert!(live.remove(&event.digest())),
             }
         }
 
         let mut tail = Vec::new();
         for &event in batch {
             tail.push(event);
-            let Event::Spend(_) = event else { continue };
+            if event.kind() == EventKind::Create {
+                continue;
+            }
             for head in expected.drain(..expected.len().min(6)) {
-                if let Event::Create(digest) = head
-                    && live.contains(&digest)
-                {
+                if head.kind() == EventKind::Create && live.contains(&head.digest()) {
                     tail.push(head);
                 }
             }
         }
         if expected.is_empty() {
-            tail.retain(|event| matches!(event, Event::Create(_)));
+            tail.retain(|event| event.kind() == EventKind::Create);
         }
         expected.extend(tail);
         let update = Queue::new(cursor, &reader).apply(batch).unwrap();
         cursor = reader.commit(update);
         assert_eq!(reader.events(cursor).as_slice(), expected.make_contiguous());
-        let spent = expected.iter().filter_map(|event| match event {
-            Event::Create(digest) if !live.contains(digest) => Some(*digest),
-            _ => None,
-        });
+        let spent =
+            expected.iter().filter(|event| event.kind() == EventKind::Create && !live.contains(&event.digest())).map(Event::digest);
         assert_eq!(reader.spends, spent.collect::<SpendSet>());
         assert_eq!(cursor.length, expected.len() as u64);
         assert!(cursor.length <= 2u64.strict_mul(live.len() as u64));
@@ -107,15 +111,14 @@ fn queue_matches_fifo_model_across_batches() {
 
 #[test]
 fn earlier_inspection_consumes_a_later_spend_marker() {
-    use Event::{Create, Spend};
     let mut reader = TestReader::default();
-    let [a, b, c, d, e, f, g, h] = [0, 1, 2, 3, 4, 5, 6, 7].map(digest);
-    let seed = Queue::new(Cursor::initial(), &reader).apply(&[a, b, c, d, e, f, g, h].map(Create)).unwrap();
+    let [a, b, c, d, e, f, g, h] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let seed = Queue::new(Cursor::initial(), &reader).apply(&[a, b, c, d, e, f, g, h].map(create)).unwrap();
     let parent = reader.commit(seed);
 
     // Spending a drops both +a and +b. Spending b finishes the parent at +h.
-    let update = Queue::new(parent, &reader).apply(&[Spend(a), Spend(b)]).unwrap();
-    assert_eq!(update.frame.unwrap().events(), [c, d, e, f, g, h].map(Create));
+    let update = Queue::new(parent, &reader).apply(&[spend(a), spend(b)]).unwrap();
+    assert_eq!(update.frame.unwrap().events(), [c, d, e, f, g, h].map(create));
     assert!(update.spends.added.is_empty() && update.spends.removed.is_empty());
     assert_eq!(reader.frame_reads.get(), 1);
     assert_eq!(reader.marker_reads.get(), 6);
@@ -123,18 +126,17 @@ fn earlier_inspection_consumes_a_later_spend_marker() {
 
 #[test]
 fn exhausted_parent_drops_spends_and_preserves_creation_order() {
-    use Event::{Create, Spend};
     let mut reader = TestReader::default();
-    let [a, b, c, d, e, f] = [0, 1, 2, 3, 4, 5].map(digest);
-    let seed = Queue::new(Cursor::initial(), &reader).apply(&[a, b, c].map(Create)).unwrap();
+    let [a, b, c, d, e, f] = [0, 1, 2, 3, 4, 5];
+    let seed = Queue::new(Cursor::initial(), &reader).apply(&[a, b, c].map(create)).unwrap();
     let parent = reader.commit(seed);
 
     // The first spend exhausts the parent and rotates +b between +d and +e.
-    let update = Queue::new(parent, &reader).apply(&[Create(d), Spend(a), Create(e), Spend(c), Create(f)]).unwrap();
-    assert_eq!(update.frame.unwrap().events(), [d, b, e, f].map(Create));
+    let update = Queue::new(parent, &reader).apply(&[create(d), spend(a), create(e), spend(c), create(f)]).unwrap();
+    assert_eq!(update.frame.unwrap().events(), [d, b, e, f].map(create));
     assert_eq!((reader.frame_reads.get(), reader.marker_reads.get()), (1, 1));
 
-    let empty = Queue::new(parent, &reader).apply(&[a, b, c].map(Spend)).unwrap();
+    let empty = Queue::new(parent, &reader).apply(&[a, b, c].map(spend)).unwrap();
     assert!(empty.frame.is_none());
     assert!(empty.spends.added.is_empty() && empty.spends.removed.is_empty());
     assert_eq!(empty.cursor, Cursor { head_hash: parent.tail_hash, length: 0, frame_count: 0, ..parent });
@@ -143,7 +145,7 @@ fn exhausted_parent_drops_spends_and_preserves_creation_order() {
 #[test]
 fn empty_net_diff_preserves_the_parent_without_reads() {
     let mut reader = TestReader::default();
-    let seed = Queue::new(Cursor::initial(), &reader).apply(&[Event::Create(digest(0))]).unwrap();
+    let seed = Queue::new(Cursor::initial(), &reader).apply(&[create(0)]).unwrap();
     let parent = reader.commit(seed);
     let update = Queue::new(parent, &reader).apply(&[]).unwrap();
     assert_eq!(update.cursor, parent);
@@ -157,9 +159,9 @@ fn missing_second_frame_aborts_the_update() {
     let mut reader = TestReader::default();
     let mut cursor = Cursor::initial();
     for i in 0..2 {
-        let update = Queue::new(cursor, &reader).apply(&[Event::Create(digest(i))]).unwrap();
+        let update = Queue::new(cursor, &reader).apply(&[create(i)]).unwrap();
         cursor = reader.commit(update);
     }
     reader.frames.pop();
-    assert!(matches!(Queue::new(cursor, &reader).apply(&[Event::Spend(digest(0))]), Err(1)));
+    assert!(matches!(Queue::new(cursor, &reader).apply(&[spend(0)]), Err(1)));
 }

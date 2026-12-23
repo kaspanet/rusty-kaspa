@@ -17,7 +17,7 @@ use kaspa_consensus_core::{
 };
 use kaspa_database::prelude::StoreResultExt;
 use kaspa_hashes::Hash;
-use kaspa_quhash::{Cursor, Event, Frame, Hash384, Queue, QueueReader, QueueUpdate, SpendSet};
+use kaspa_quhash::{Cursor, Event, EventKind, Frame, Hash384, Queue, QueueReader, QueueUpdate, SpendSet};
 use kaspa_quhash_store::{ActiveFrameStoreReader, BlockQueueStore, FrameDataStore, SpendSetStore};
 use std::{collections::VecDeque, sync::Arc, thread::JoinHandle};
 
@@ -383,7 +383,7 @@ async fn run_muhash_quhash_dag(rounds: u64, width: usize, workers: usize, quhash
 }
 
 fn genesis_queue(funding: &[(TransactionOutpoint, UtxoEntry)]) -> QueueUpdate {
-    let events = funding.iter().map(|(outpoint, entry)| Event::Create(hash_utxo(outpoint, entry))).collect::<Vec<_>>();
+    let events = funding.iter().map(|(outpoint, entry)| Event::create(hash_utxo(outpoint, entry))).collect::<Vec<_>>();
     Queue::new(Cursor::initial(), &TestQueueStore::default()).apply(&events).unwrap()
 }
 
@@ -436,7 +436,7 @@ fn quhash_genesis_seeds_block_and_virtual_in_funding_order() {
             let tail = storage.active_frame_store.read().active_tail(0).unwrap();
             let frame = storage.frame_data_store.frame(0, tail).unwrap();
             for ((outpoint, entry), event) in funding.iter().zip_eq(frame.events()) {
-                assert_eq!(*event, Event::Create(hash_utxo(outpoint, entry)));
+                assert_eq!(*event, Event::create(hash_utxo(outpoint, entry)));
                 assert_eq!(*stores.utxo_set.get(outpoint).unwrap(), *entry);
                 assert_eq!(*storage.pruning_meta_stores.read().utxo_set.get(outpoint).unwrap(), *entry);
             }
@@ -485,10 +485,11 @@ impl TestQueueStore {
         assert_eq!(cursor.length + cursor.skip, frames.iter().map(|frame| frame.events().len() as u64).sum::<u64>());
         let events = frames.iter().flat_map(|frame| frame.events()).skip(cursor.skip as usize);
         for &event in events {
-            match event {
-                Event::Create(digest) => assert!(live.insert(digest)),
-                Event::Spend(digest) if live.remove(&digest) => assert!(spends.insert(digest)),
-                Event::Spend(_) => {} // Its creation has already left the queue.
+            let digest = event.digest();
+            match event.kind() {
+                EventKind::Create => assert!(live.insert(digest)),
+                EventKind::Spend if live.remove(&digest) => assert!(spends.insert(digest)),
+                EventKind::Spend => {} // Its creation has already left the queue.
             }
         }
         assert_eq!(spends, self.spends);
@@ -1263,7 +1264,7 @@ async fn quhash_double_search_disqualified_test() {
         assert_eq!(active_tails(), original_tails);
         let branch = processor.block_queue_store.block_cursor(root).unwrap();
         let frame = processor.frame_data_store.frame(branch.next_seq - 1, branch.tail_hash).unwrap();
-        assert!(frame.events().contains(&Event::Spend(spent)));
+        assert!(frame.events().contains(&Event::spend(spent)));
         assert!(processor.block_queue_store.block_cursor(tip).optional().unwrap().is_none());
         assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
     }

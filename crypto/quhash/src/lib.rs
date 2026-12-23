@@ -111,12 +111,37 @@ impl HasherBase for RecordHasher {
     }
 }
 
-/// The stored sign byte matches the sign hashed in each page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(u8)]
-pub enum Event {
-    Create(Hash384) = 1,
-    Spend(Hash384) = 0,
+pub enum EventKind {
+    Create = 1,
+    Spend = 0,
+}
+
+/// The stored sign byte and digest are hashed verbatim in each page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct Event {
+    kind: EventKind,
+    digest: Hash384,
+}
+
+impl Event {
+    pub const fn create(digest: Hash384) -> Self {
+        Self { kind: EventKind::Create, digest }
+    }
+
+    pub const fn spend(digest: Hash384) -> Self {
+        Self { kind: EventKind::Spend, digest }
+    }
+
+    pub const fn kind(&self) -> EventKind {
+        self.kind
+    }
+
+    pub const fn digest(&self) -> Hash384 {
+        self.digest
+    }
 }
 
 fn page_hash(events: &[Event]) -> Hash384 {

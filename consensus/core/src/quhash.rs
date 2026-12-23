@@ -6,7 +6,7 @@ use crate::{
     utxo::{UtxoAccumulator, utxo_diff::UtxoDiff},
 };
 use alloc::vec::Vec;
-use kaspa_quhash::{Event, Hash384, RecordHasher};
+use kaspa_quhash::{Event, EventKind, Hash384, RecordHasher};
 
 /// The same QuHash record digest identifies both the creation and the spend.
 pub fn hash_utxo(outpoint: &TransactionOutpoint, entry: &UtxoEntry) -> Hash384 {
@@ -28,11 +28,11 @@ impl UtxoAccumulator for Vec<HashedEvent> {
     }
 
     fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
-        self.push(HashedEvent { outpoint: *outpoint, event: Event::Create(hash_utxo(outpoint, entry)) });
+        self.push(HashedEvent { outpoint: *outpoint, event: Event::create(hash_utxo(outpoint, entry)) });
     }
 
     fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
-        self.push(HashedEvent { outpoint: *outpoint, event: Event::Spend(hash_utxo(outpoint, entry)) });
+        self.push(HashedEvent { outpoint: *outpoint, event: Event::spend(hash_utxo(outpoint, entry)) });
     }
 
     fn merge(&mut self, other: Self) {
@@ -60,9 +60,9 @@ pub fn net_events(events: Vec<HashedEvent>, diff: &UtxoDiff) -> Vec<Event> {
     net.extend(
         events
             .into_iter()
-            .filter(|e| match e.event {
-                Event::Create(_) => diff.add.contains_key(&e.outpoint),
-                Event::Spend(_) => diff.remove.contains_key(&e.outpoint),
+            .filter(|e| match e.event.kind() {
+                EventKind::Create => diff.add.contains_key(&e.outpoint),
+                EventKind::Spend => diff.remove.contains_key(&e.outpoint),
             })
             .map(|e| e.event),
     );
@@ -82,7 +82,7 @@ mod tests {
     };
     use alloc::{sync::Arc, vec};
     use kaspa_hashes::Hash;
-    use kaspa_quhash::{Cursor, Event::*, Frame, Queue, QueueReader};
+    use kaspa_quhash::{Cursor, Frame, Queue, QueueReader};
 
     fn input(outpoint: TransactionOutpoint) -> TransactionInput {
         TransactionInput::new_with_compute_budget(outpoint, vec![], 0, 0)
@@ -112,10 +112,10 @@ mod tests {
         assert_eq!(
             net_events(transaction_events(&tx, 42), &diff),
             [
-                Spend(hash_utxo(&a, &diff.remove[&a])),
-                Spend(hash_utxo(&b, &diff.remove[&b])),
-                Create(hash_utxo(&x, &diff.add[&x])),
-                Create(hash_utxo(&y, &diff.add[&y])),
+                Event::spend(hash_utxo(&a, &diff.remove[&a])),
+                Event::spend(hash_utxo(&b, &diff.remove[&b])),
+                Event::create(hash_utxo(&x, &diff.add[&x])),
+                Event::create(hash_utxo(&y, &diff.add[&y])),
             ]
         );
     }
@@ -128,7 +128,7 @@ mod tests {
         let entry = UtxoEntry::new(50, ScriptPublicKey::default(), 42, true, None);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].outpoint, outpoint);
-        assert_eq!(events[0].event, Create(hash_utxo(&outpoint, &entry)));
+        assert_eq!(events[0].event, Event::create(hash_utxo(&outpoint, &entry)));
     }
 
     #[test]
@@ -151,11 +151,12 @@ mod tests {
         let x = TransactionOutpoint::new(first.id(), 1);
         let y = TransactionOutpoint::new(second.id(), 0);
         let parent_digest = hash_utxo(&a, &diff.remove[&a]);
-        let expected = [Spend(parent_digest), Create(hash_utxo(&x, &diff.add[&x])), Create(hash_utxo(&y, &diff.add[&y]))];
+        let expected =
+            [Event::spend(parent_digest), Event::create(hash_utxo(&x, &diff.add[&x])), Event::create(hash_utxo(&y, &diff.add[&y]))];
         let net = net_events(events, &diff);
         assert_eq!(net, expected);
 
-        let seed = Queue::new(Cursor::initial(), &Reader(None)).apply(&[Create(parent_digest)]).unwrap();
+        let seed = Queue::new(Cursor::initial(), &Reader(None)).apply(&[Event::create(parent_digest)]).unwrap();
         let reader = Reader(seed.frame.map(Arc::new));
         let actual = Queue::new(seed.cursor, &reader).apply(&net).unwrap();
         let reference = Queue::new(seed.cursor, &reader).apply(&expected).unwrap();

@@ -1,4 +1,4 @@
-use super::{ActiveQueue, digest};
+use super::{ActiveQueue, create, digest, spend};
 use crate::{
     ActiveFrameStore, ActiveFrameStoreReader, BlockQueueStore, DbActiveFrameStore, DbBlockQueueStore, DbFrameDataStore,
     DbSpendSetStore, FrameDataStore, QueueDiff, SpendSetStore,
@@ -9,17 +9,13 @@ use kaspa_database::{
     prelude::{CachePolicy, ConnBuilder, DB, StoreError, StoreResultExt, StoreResultUnitExt},
     utils::get_kaspa_tempdir,
 };
-use kaspa_quhash::{
-    Cursor,
-    Event::{Create, Spend},
-    Queue, QueueUpdate, SpendDiff,
-};
+use kaspa_quhash::{Cursor, Queue, QueueUpdate, SpendDiff};
 use kaspa_utils::mem_size::MemMode;
 use rocksdb::WriteBatch;
 use std::{ops::Range, sync::Arc};
 
 fn append(parent: Cursor, i: u8) -> QueueUpdate {
-    Queue::new(parent, &ActiveQueue::default()).apply(&[Create(digest(i))]).unwrap()
+    Queue::new(parent, &ActiveQueue::default()).apply(&[create(i)]).unwrap()
 }
 
 #[test]
@@ -199,10 +195,10 @@ fn spend_markers_match_memory() {
 fn active_frames_and_spends_reopen_together() {
     let dir = get_kaspa_tempdir();
     let mut queue = ActiveQueue::default();
-    let creates = (1..=7).map(|i| Create(digest(i))).collect::<Vec<_>>();
+    let creates = (1..=7).map(create).collect::<Vec<_>>();
     let parent = queue.publish_block(1.into(), Cursor::initial(), &creates);
     // Six inspections leave +7 at the head, so -7 contributes a marker.
-    let child = Queue::new(parent, &queue).apply(&[Spend(digest(7))]).unwrap();
+    let child = Queue::new(parent, &queue).apply(&[spend(7)]).unwrap();
 
     let make_batch = |db: &Arc<DB>| {
         let mut active = DbActiveFrameStore::new(db.clone(), CachePolicy::Count(2));
