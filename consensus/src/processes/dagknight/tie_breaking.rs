@@ -10,7 +10,8 @@ use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
-            conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            conflict_zone_coloring::{ColoringData, ColoringKind, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            dagknight_rank::RankStoreReader,
             headers::HeaderStoreReader,
             reachability::ReachabilityStoreReader,
             relations::RelationsStoreReader,
@@ -65,8 +66,10 @@ pub struct DagknightTieBreaker<
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
+    P: RankStoreReader,
 > {
     pub coloring_store: Arc<C>,
+    rank_store: Arc<P>,
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub reachability_service: MTReachabilityService<R>,
@@ -77,7 +80,8 @@ impl<
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> DagknightTieBreaker<C, O, D, R>
+    P: RankStoreReader,
+> DagknightTieBreaker<C, O, D, R, P>
 {
     /// A block chains to the deciding endpoint (the scan head) when it is a DAG
     /// ancestor of a same-side witness among the previous ell+2 reference
@@ -91,19 +95,16 @@ impl<
 
     pub fn new(
         coloring_store: Arc<C>,
+        rank_store: Arc<P>,
         headers_store: Arc<O>,
         relations_store: Arc<RwLock<D>>,
         reachability_service: MTReachabilityService<R>,
     ) -> Self {
-        Self { coloring_store, headers_store, relations_store, reachability_service }
+        Self { coloring_store, rank_store, headers_store, relations_store, reachability_service }
     }
 
     /// Free-search k-colouring over the conflict zone: fills the zone below
     /// `all_tips` and colours the deciding block above them.
-    ///
-    /// This is equivalent to `select_parent_from_k_colouring` but uses
-    /// `ConflictZoneManager::with_free_search` with `free_search = true`,
-    /// allowing unrestricted maximization of the k-cluster across all parents.
     ///
     /// Returns the filled zone manager and the deciding block's colouring data.
     pub fn free_coloring(
@@ -111,24 +112,24 @@ impl<
         conflict_genesis: Hash,
         all_tips: &[Hash],
         k: KType,
-    ) -> (ConflictZoneManager<C, O, D, R>, ColoringData) {
+    ) -> (ConflictZoneManager<C, O, D, R, P>, ColoringData) {
         let relations_store = self.relations_store.read().clone();
         let relations_service = FutureIntersectRelations::new(relations_store, self.reachability_service.clone(), conflict_genesis);
 
-        let zone = ConflictZoneManager::with_free_search(
+        let zone = ConflictZoneManager::new(
             k,
             conflict_genesis,
             self.coloring_store.clone(),
+            self.rank_store.clone(),
             self.headers_store.clone(),
             relations_service,
             self.reachability_service.clone(),
-            true, // free_search = true
         );
 
         zone.fill_zone_data(all_tips);
 
         // Free search: no NCA is passed, so the anchor is freely selected from all parents.
-        let virtual_cd: ColoringData = zone.find_selected_anchor(all_tips, k, None, None);
+        let virtual_cd: ColoringData = zone.find_selected_anchor(all_tips, ColoringKind::Free, None, None);
         (zone, virtual_cd)
     }
 
@@ -187,7 +188,8 @@ impl<
     O: HeaderStoreReader + 'static,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> TieBreaker for DagknightTieBreaker<C, O, D, R>
+    P: RankStoreReader,
+> TieBreaker for DagknightTieBreaker<C, O, D, R, P>
 {
     /// Tiebreaking through a common reference: prefers the side whose committed path can follow the free reference F furthest back.
     ///
@@ -245,7 +247,7 @@ mod tests {
 
     use crate::{
         model::stores::{
-            conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore,
+            conflict_zone_coloring::MemoryConflictZoneColoringStore, dagknight_rank::MemoryRankStore, headers::MemoryHeaderStore,
             reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
         },
         processes::reachability::tests::{DagBlock, DagBuilder},
@@ -279,8 +281,13 @@ mod tests {
         #[allow(dead_code)]
         pub hash_y: Hash,
         pub hash_x: Hash,
-        pub tie_breaker:
-            DagknightTieBreaker<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>,
+        pub tie_breaker: DagknightTieBreaker<
+            MemoryConflictZoneColoringStore,
+            MemoryHeaderStore,
+            MemoryRelationsStore,
+            MemoryReachabilityStore,
+            MemoryRankStore,
+        >,
     }
 
     impl TestDag {
@@ -295,6 +302,7 @@ mod tests {
 
             let dk_map = RefCell::new(HashMap::new());
             let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
+            let rank_store = Arc::new(MemoryRankStore::new());
             let headers_store = Arc::new(MemoryHeaderStore::new());
             let mut reachability = MemoryReachabilityStore::new();
             let mut relations_store = MemoryRelationsStore::new();
@@ -327,8 +335,13 @@ mod tests {
             }
 
             let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-            let tie_breaker =
-                DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+            let tie_breaker = DagknightTieBreaker::new(
+                coloring_store,
+                rank_store,
+                headers_store,
+                Arc::new(RwLock::new(relations_store)),
+                reachability_service,
+            );
 
             Self { hash_a, hash_b, hash_c, hash_d, hash_z, hash_y, hash_x, tie_breaker }
         }
@@ -349,12 +362,16 @@ mod tests {
         // Verify the exact free search chain: X → C → B → A
         assert_eq!(virtual_cd.selected_anchor, dag.hash_x, "virtual selected anchor must be X (max blue_work)");
         assert_eq!(
-            zone.get_data(dag.hash_x).unwrap().selected_anchor,
+            zone.get_selected_anchor(dag.hash_x, ColoringKind::Free).unwrap(),
             dag.hash_c,
             "X's free-selected anchor must be C (bw=3 > Y's bw=2)"
         );
-        assert_eq!(zone.get_data(dag.hash_c).unwrap().selected_anchor, dag.hash_b, "C's free-selected anchor must be B");
-        assert_eq!(zone.get_data(dag.hash_b).unwrap().selected_anchor, dag.hash_a, "B's anchor is genesis A");
+        assert_eq!(
+            zone.get_selected_anchor(dag.hash_c, ColoringKind::Free).unwrap(),
+            dag.hash_b,
+            "C's free-selected parent must be B"
+        );
+        assert_eq!(zone.get_selected_anchor(dag.hash_b, ColoringKind::Free).unwrap(), dag.hash_a, "B's parent is genesis A");
 
         // All 4 discovered blocks are blue within k=0 (D is dead-end, not discovered)
         let blues: Vec<Hash> = ChainColoringIterator::new(&virtual_cd, dag.hash_a, &zone, &*dag.tie_breaker.headers_store).collect();
@@ -410,8 +427,13 @@ mod tests {
         // But we only assert content equality since the tie-break could pick either side.
     }
 
-    type TestTieBreaker =
-        DagknightTieBreaker<MemoryConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>;
+    type TestTieBreaker = DagknightTieBreaker<
+        MemoryConflictZoneColoringStore,
+        MemoryHeaderStore,
+        MemoryRelationsStore,
+        MemoryReachabilityStore,
+        MemoryRankStore,
+    >;
 
     /// Builds linear chain sides above a shared genesis with per-block (blue_score,
     /// blue_work), blue_work controlling the reference order; returns the tie breaker,
@@ -452,8 +474,13 @@ mod tests {
             }
         }
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            Arc::new(MemoryRankStore::new()),
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+        );
         (tie_breaker, genesis, chains)
     }
 
@@ -645,8 +672,13 @@ mod tests {
                 insert(hash_c2, c2_parents, 4);
             }
             let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-            let tie_breaker =
-                DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+            let tie_breaker = DagknightTieBreaker::new(
+                coloring_store,
+                Arc::new(MemoryRankStore::new()),
+                headers_store,
+                Arc::new(RwLock::new(relations_store)),
+                reachability_service,
+            );
             (tie_breaker, hash_a, hash_b)
         };
 
@@ -713,8 +745,13 @@ mod tests {
             insert(s3, vec![s2, x], 11);
         }
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            Arc::new(MemoryRankStore::new()),
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+        );
 
         let ordered = [s3, t2, s2, t, x];
         assert_eq!(
@@ -774,8 +811,13 @@ mod tests {
             insert(f, vec![l], 10);
         }
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
-        let tie_breaker =
-            DagknightTieBreaker::new(coloring_store, headers_store, Arc::new(RwLock::new(relations_store)), reachability_service);
+        let tie_breaker = DagknightTieBreaker::new(
+            coloring_store,
+            Arc::new(MemoryRankStore::new()),
+            headers_store,
+            Arc::new(RwLock::new(relations_store)),
+            reachability_service,
+        );
 
         let ordered = [f, l, m, t2, t, s, genesis];
         assert_eq!(

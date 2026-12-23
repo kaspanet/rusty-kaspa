@@ -3,7 +3,10 @@ use std::collections::BinaryHeap;
 use kaspa_hashes::Hash;
 
 use crate::{
-    model::stores::{conflict_zone_coloring::ColoringData, headers::HeaderStoreReader},
+    model::stores::{
+        conflict_zone_coloring::{ColoringData, ColoringKind},
+        headers::HeaderStoreReader,
+    },
     processes::{dagknight::umc_voting::ColoringReader, ghostdag::ordering::SortableBlock},
 };
 
@@ -23,6 +26,7 @@ use crate::{
 pub struct ChainColoringIterator<'a, R: ColoringReader, H: HeaderStoreReader> {
     root: Hash,
     chain: Hash,
+    chain_kind: ColoringKind,
     heap: BinaryHeap<SortableBlock>,
     coloring_reader: &'a R,
     headers_store: &'a H,
@@ -35,6 +39,7 @@ impl<'a, R: ColoringReader, H: HeaderStoreReader> ChainColoringIterator<'a, R, H
         let mut it = Self {
             root,
             chain: coloring.selected_anchor,
+            chain_kind: coloring.anchor_kind,
             heap: BinaryHeap::with_capacity(coloring.blues.len() + 1),
             coloring_reader,
             headers_store,
@@ -58,8 +63,9 @@ impl<'a, R: ColoringReader, H: HeaderStoreReader> Iterator for ChainColoringIter
         let record = self.heap.pop()?;
         let block = record.hash;
         if block == self.chain && block != self.root {
-            let data = self.coloring_reader.get_coloring_data(block);
+            let data = self.coloring_reader.get_coloring_data(block, self.chain_kind);
             self.chain = data.selected_anchor;
+            self.chain_kind = data.anchor_kind;
             for &blue in data.blues.iter() {
                 let blue = self.sortable_block(blue);
                 debug_assert!(blue < record, "mergeset blues sort below their record");

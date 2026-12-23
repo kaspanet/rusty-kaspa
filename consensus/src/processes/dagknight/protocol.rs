@@ -15,7 +15,8 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             children::ChildrenStore,
-            conflict_zone_coloring::{ColoringData, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            conflict_zone_coloring::{ColoringData, ColoringKind, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
+            dagknight_rank::RankStoreReader,
             headers::HeaderStoreReader,
             reachability::{MemoryReachabilityStore, ReachabilityStore, ReachabilityStoreReader},
             relations::{MemoryRelationsStore, RelationsStore, RelationsStoreReader},
@@ -93,9 +94,11 @@ pub struct DagknightExecutor<
     D: RelationsStoreReader + Clone,
     E: UmcCascadeStoreReader + Clone + 'static,
     R: ReachabilityStoreReader + Clone,
+    P: RankStoreReader + 'static,
 > {
     pub genesis_hash: Hash,
     pub coloring_store: Arc<C>,
+    pub rank_store: Arc<P>,
     pub headers_store: Arc<O>,
     pub relations_store: Arc<RwLock<D>>,
     pub umc_persistence_store: Arc<E>,
@@ -105,6 +108,8 @@ pub struct DagknightExecutor<
 
 #[derive(Clone)]
 pub struct DagknightData {
+    /// Winning rank for each resolved conflict, in resolution order.
+    pub winning_ranks: Vec<(Hash, KType)>,
     pub selected_parent: Hash,               // The selected parent for this call
     pub conflict_ordered_parents: Vec<Hash>, // The rest of the parents, ordered by conflict hierarchy (parents from latest/topmost conflicts first)
 }
@@ -115,7 +120,8 @@ impl<
     D: RelationsStoreReader + Clone,
     E: UmcCascadeStore + Clone,
     R: ReachabilityStoreReader + Clone,
-> DagknightExecutor<C, O, D, E, R>
+    P: RankStoreReader + 'static,
+> DagknightExecutor<C, O, D, E, R, P>
 {
     pub fn dagknight(&self, parents: &[Hash]) -> DagknightData {
         /*
@@ -140,6 +146,7 @@ impl<
         let mut conflict_genesis = self.common_chain_ancestor(parents);
         let mut curr_subgroup = Arc::new(parents.iter().unique().copied().collect_vec());
         let mut conflict_ordered_parents = vec![];
+        let mut winning_ranks = Vec::new();
         debug!("conflict_genesis: {:#?}", conflict_genesis);
 
         while curr_subgroup.len() > 1 {
@@ -172,7 +179,7 @@ impl<
             }
 
             // Pick a "winner" among these subgroups
-            let (winning_nca, winning_subgroup) = {
+            let (winning_nca, winning_subgroup, winning_rank) = {
                 let (m, best_groups) = self.rank(conflict_genesis, &agreement_grouping, &curr_subgroup);
 
                 #[allow(clippy::style)]
@@ -180,12 +187,15 @@ impl<
                     self.tie_breaking(conflict_genesis, &curr_subgroup, &best_groups, m)
                 } else {
                     let single_winner = best_groups.into_iter().next().expect("best_groups should be non-empty after filtering");
-                    (single_winner.nca, single_winner.subgroup)
+                    (single_winner.nca, single_winner.subgroup, single_winner.k)
                 };
 
                 // This will always be Some since curr_subgroup.len() > 1 and thus there is at least one subgroup
                 final_winner
             };
+
+            debug!("Dagknight conflict {}: winning rank {}", conflict_genesis, winning_rank);
+            winning_ranks.push((conflict_genesis, winning_rank));
 
             // Add the non-winners to the ordered parents
             agreement_grouping.iter().for_each(|(&nca, subgroup)| {
@@ -205,7 +215,7 @@ impl<
 
         debug!("dk::sp: {} | conflict_ordered_parents: {:?}", curr_subgroup[0], conflict_ordered_parents);
 
-        DagknightData { selected_parent: curr_subgroup[0], conflict_ordered_parents }
+        DagknightData { selected_parent: curr_subgroup[0], conflict_ordered_parents, winning_ranks }
     }
 
     fn common_chain_ancestor(&self, parents: &[Hash]) -> Hash {
@@ -241,7 +251,7 @@ impl<
         subgroup: &[Hash],
         virtual_cd: ColoringData,
         k: KType,
-        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R, P>,
     ) -> CascadeResult {
         let voter = BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone());
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd: &virtual_cd, k, coloring_reader: conflict_zone_manager };
@@ -255,7 +265,7 @@ impl<
         subgroup: &[Hash],
         virtual_cd: ColoringData,
         k: KType,
-        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R, P>,
     ) -> CascadeResult {
         let voter = SegmentTreeUmcVoter::new(
             self.headers_store.clone(),
@@ -276,9 +286,10 @@ impl<
         all_tips: &[Hash],
         subgroups: &[GroupMetadata],
         m: KType,
-    ) -> (Hash, Arc<Vec<Hash>>) {
+    ) -> (Hash, Arc<Vec<Hash>>, KType) {
         let winning_index = DagknightTieBreaker::new(
             self.coloring_store.clone(),
+            self.rank_store.clone(),
             self.headers_store.clone(),
             self.relations_store.clone(),
             self.reachability_service.clone(),
@@ -288,7 +299,9 @@ impl<
         let winning_nca = subgroups[winning_index].nca;
         let winning_subgroup = subgroups[winning_index].subgroup.clone();
 
-        (winning_nca, winning_subgroup)
+        let winning_k = subgroups[winning_index].k;
+
+        (winning_nca, winning_subgroup, winning_k)
     }
 
     /// Follows the Calculate-Rank algorithm in the DK paper
@@ -320,19 +333,17 @@ impl<
                 k,
                 conflict_genesis,
                 self.coloring_store.clone(),
+                self.rank_store.clone(),
                 self.headers_store.clone(),
                 relations_service,
                 reachability_service.clone(),
             );
 
-            // This fill will color from bottom-up, starting from last known tips (if any, else starting from CG).
-            // Each coloring will be from the POV of each block and committed colorings are subject to each block's
-            // committed coloring rule and may only have SP that agrees with it (if committed coloring).
             conflict_zone_manager.fill_zone_data(all_tips);
 
             let mut any_qualified = false;
             for g in groups.iter_mut() {
-                if !self.select_parent_from_k_colouring(conflict_genesis, g, all_tips, k, &conflict_zone_manager) {
+                if !self.select_parent_from_k_colouring(conflict_genesis, g, all_tips, &conflict_zone_manager) {
                     continue;
                 }
                 g.k = k;
@@ -374,12 +385,12 @@ impl<
         conflict_genesis: Hash,
         group: &GroupMetadata,
         all_tips: &[Hash],
-        k_to_check: KType,
-        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R, P>,
     ) -> bool {
+        let k_to_check = conflict_zone_manager.k();
         // Select the virtual endpoint's anchor over all tips, filtered by agreement with this
         // group's NCA, so the anchor is constrained to the agreeing ancestors.
-        let virtual_cd = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca), None);
+        let virtual_cd = conflict_zone_manager.find_selected_anchor(all_tips, ColoringKind::Committed, Some(group.nca), None);
 
         let cascade_result =
             self.umc_cascade_voting(conflict_genesis, &group.subgroup, virtual_cd.clone(), k_to_check, conflict_zone_manager);
@@ -672,7 +683,7 @@ mod tests {
     use crate::processes::reachability::tests::r#gen::generate_complex_dag;
     use crate::{
         model::stores::{
-            conflict_zone_coloring::MemoryConflictZoneColoringStore, ghostdag::MemoryGhostdagStore,
+            conflict_zone_coloring::MemoryConflictZoneColoringStore, dagknight_rank::MemoryRankStore, ghostdag::MemoryGhostdagStore,
             reachability::MemoryReachabilityStore, relations::MemoryRelationsStore,
         },
         processes::reachability::tests::{DagBlock, DagBuilder},
@@ -739,6 +750,7 @@ mod tests {
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
+            rank_store: Arc::new(MemoryRankStore::new()),
             headers_store: headers_store.clone(),
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
@@ -944,6 +956,7 @@ mod tests {
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
+            rank_store: Arc::new(MemoryRankStore::new()),
             headers_store: headers_store.clone(),
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
@@ -1025,6 +1038,7 @@ mod tests {
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
+            rank_store: Arc::new(MemoryRankStore::new()),
             headers_store: headers_store.clone(),
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
@@ -1142,6 +1156,7 @@ mod tests {
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
+            rank_store: Arc::new(MemoryRankStore::new()),
             headers_store,
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
@@ -1193,6 +1208,7 @@ mod tests {
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
+            rank_store: Arc::new(MemoryRankStore::new()),
             headers_store,
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
@@ -1222,6 +1238,7 @@ mod tests {
             MemoryRelationsStore,
             MemoryUmcCascadeStore,
             MemoryReachabilityStore,
+            MemoryRankStore,
         >,
         genesis: Hash,
         side1: Vec<Hash>,
@@ -1282,6 +1299,7 @@ mod tests {
             let executor = DagknightExecutor {
                 genesis_hash: genesis,
                 coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(dk_map)),
+                rank_store: Arc::new(MemoryRankStore::new()),
                 headers_store,
                 reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
                 relations_store: Arc::new(RwLock::new(relations_store)),
