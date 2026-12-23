@@ -383,6 +383,17 @@ impl<B: Base> Tower<B> {
         // f(x) = x^k - r(x). `terms` contains the non-zero coefficients r_i.
         // x is a_0..a_{k-1} and y is b_0..b_{k-1}. Each coefficient has s base elements.
         let (k, terms) = &self.levels[t - 1];
+        if t == 1 && *k == 2 {
+            // Reduce the quadratic term directly using x^2 = r_0 + r_1*x.
+            let high = self.base.mul(&x[1], &y[1]);
+            out[0] = self.base.mul(&x[0], &y[0]);
+            out[1] = self.base.add(&self.base.mul(&x[0], &y[1]), &self.base.mul(&x[1], &y[0]));
+            for (i, coefficient) in terms {
+                let reduced = self.base.mul(&coefficient[0], &high);
+                out[*i] = self.base.add(&out[*i], &reduced);
+            }
+            return;
+        }
         let s = x.len() / k;
         // `r` gets the product c_0..c_{2k-2}. `tmp` gets one product from level t-1. Set `r` to 0.
         let (r, rest) = scratch.split_at_mut((2 * k - 1) * s);
@@ -880,6 +891,15 @@ mod tests {
                 b / a,
                 n.map_or("-".to_string(), |n| format!("{n:7.0} ns ({:5.1}x)", b / n)),
             );
+        }
+    }
+
+    #[test]
+    fn quadratic_mul_handles_sparse_reduction_terms() {
+        // (1 + 2*x)(3 + 4*x) = 3 + 10*x + 8*x^2 before reduction modulo 17.
+        for (constant, linear, expected) in [(0, 0, [3u8, 10]), (5, 0, [9, 10]), (0, 7, [3, 15]), (5, 7, [9, 15])] {
+            let f = Field::define(&[17], &[2, constant, linear]).unwrap();
+            assert_eq!(f.apply(FieldOp::Mul, &[1, 2], &[3, 4]).unwrap(), expected, "reduction coefficients [{constant}, {linear}]");
         }
     }
 
