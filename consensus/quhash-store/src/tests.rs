@@ -155,7 +155,7 @@ fn draining_the_queue_updates_spends_without_appending_a_frame() {
     let first = reader.publish_block(1.into(), Cursor::initial(), &initial);
     let second = reader.publish_block(2.into(), first, &[Event::Spend(digest(7))]);
     assert_eq!(second.skip, 6);
-    assert_eq!(reader.spends.is_spent_batch(&[digest(7), digest(1), digest(7)]).unwrap(), [true, false, true]);
+    assert!(reader.spends.is_spent_batch(&[digest(7), digest(1), digest(7)]).map(Result::unwrap).eq([true, false, true]));
     assert!(reader.spends.is_spent(&digest(7)).unwrap());
 
     let rest = (1..=6).map(|i| Event::Spend(digest(i))).collect::<Vec<_>>();

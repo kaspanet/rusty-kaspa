@@ -121,8 +121,8 @@ impl SpendSetStore for MemorySpendSetStore {
         Ok(self.spends.contains(digest))
     }
 
-    fn is_spent_batch(&self, digests: &[Hash384]) -> Result<Vec<bool>, MissingKey> {
-        Ok(digests.iter().map(|digest| self.spends.contains(digest)).collect())
+    fn is_spent_batch(&self, digests: &[Hash384]) -> impl ExactSizeIterator<Item = Result<bool, MissingKey>> {
+        digests.iter().map(|digest| Ok(self.spends.contains(digest)))
     }
 
     fn apply_spends(&mut self, _batch: &mut WriteBatch, spends: SpendDiff) -> Result<(), MissingKey> {

@@ -922,7 +922,7 @@ async fn quhash_spending_siblings(mut config: Config) -> (TestContext, Vec<Hash3
         let seq = processor.block_queue_store.block_cursor(3u64.into()).unwrap().next_seq;
         assert_eq!(processor.active_frame_store.read().active_tail(seq), Err(MissingKey::ActiveFrame(seq)));
         assert_eq!(processor.frame_data_store.frame_count(), initial_frames);
-        assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), vec![false; spends.len()]);
+        assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq(std::iter::repeat_n(false, spends.len())));
         expected = root;
     }
     (ctx, spends)
@@ -950,7 +950,7 @@ async fn quhash_queue_stays_at_sink_while_virtual_mergeset_grows() {
     assert_eq!(processor.frame_data_store.frame_count(), initial_frames + 1);
     assert_eq!(processor.active_frame_store.read().active_tail(cursor.next_seq - 1).unwrap(), cursor.tail_hash);
     assert!(processor.frame_data_store.frame(cursor.next_seq - 1, cursor.tail_hash).is_ok());
-    assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), [true; 3]);
+    assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
 }
 
 #[tokio::test]
@@ -1100,7 +1100,7 @@ async fn quhash_double_search_disqualified_test() {
     };
     let original_tails = {
         let stores = processor.virtual_stores.read();
-        assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), [true; 3]);
+        assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
         active_tails()
     };
 
@@ -1128,7 +1128,7 @@ async fn quhash_double_search_disqualified_test() {
         let frame = processor.frame_data_store.frame(branch.next_seq - 1, branch.tail_hash).unwrap();
         assert!(frame.events().contains(&Event::Spend(spent)));
         assert_eq!(processor.block_queue_store.block_cursor(tip), Err(MissingKey::Block(tip)));
-        assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), [true; 3]);
+        assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
     }
     assert_disqualified_chains_merge(&mut ctx, sink, tips[0], tips[1]).await;
 }

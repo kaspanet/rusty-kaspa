@@ -268,8 +268,11 @@ where
             skip = 0;
         }
         if !unresolved.is_empty() {
-            let answers = self.spend_set.is_spent_batch(&unresolved)?;
-            self.spends.extend(unresolved.into_iter().zip(answers));
+            let answers = self.spend_set.is_spent_batch(&unresolved);
+            self.spends.reserve(answers.len());
+            for (&digest, spent) in unresolved.iter().zip(answers) {
+                self.spends.insert(digest, spent?);
+            }
         }
         Ok(self)
     }

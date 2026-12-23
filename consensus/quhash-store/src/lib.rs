@@ -12,10 +12,12 @@ mod active_frame;
 mod block_queue;
 mod codec;
 mod frame_data;
+mod spend_set;
 mod view;
 pub use active_frame::DbActiveFrameStore;
 pub use block_queue::DbBlockQueueStore;
 pub use frame_data::DbFrameDataStore;
+pub use spend_set::DbSpendSetStore;
 pub use view::{QueueDiff, QueueView};
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -88,6 +90,6 @@ pub trait SpendSetStore {
     fn is_spent(&self, digest: &Hash384) -> Result<bool, Self::Error>;
 
     /// One answer per digest in input order, including repeats.
-    fn is_spent_batch(&self, digests: &[Hash384]) -> Result<Vec<bool>, Self::Error>;
+    fn is_spent_batch(&self, digests: &[Hash384]) -> impl ExactSizeIterator<Item = Result<bool, Self::Error>>;
     fn apply_spends(&mut self, batch: &mut WriteBatch, spends: SpendDiff) -> Result<(), Self::Error>;
 }
