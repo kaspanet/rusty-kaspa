@@ -1,7 +1,7 @@
 import Mod17
 import Quadratic
 
-namespace FieldMathVerification
+namespace FieldTowerVerification
 
 open Aeneas Aeneas.Std Aeneas.Std.WP
 open Aeneas.Std.alloc.vec (Vec)
@@ -20,7 +20,7 @@ private theorem mod17QuadraticTerms_spec (r₀ r₁ : Fin 17) :
     simp [mod17QuadraticTerms, mod17Term, TowerSpec.sparse, List.zipIdx_cons, h₀, h₁, Prod.swap]
 
 /-- The generated Mod17 tower at its first quadratic level. -/
-def mod17QuadraticTower (r₀ r₁ : Fin 17) : FieldMath.Tower Unit (Fin 17) :=
+def mod17QuadraticTower (r₀ r₁ : Fin 17) : FieldTower.Tower Unit (Fin 17) :=
   ⟨(), Vec.from [(2#usize, mod17QuadraticTerms r₀ r₁)] (by simp; scalar_tac)⟩
 
 private def pair (a b : Fin 17) : Slice (Fin 17) :=
@@ -30,7 +30,7 @@ private def pair (a b : Fin 17) : Slice (Fin 17) :=
 relation and every pair of operands, with arbitrary initial output and scratch. -/
 theorem mul_into_mod17_quadratic_matches_tower
     (r₀ r₁ a₀ a₁ b₀ b₁ old₀ old₁ : Fin 17) (scratch : Slice (Fin 17)) :
-    FieldMath.Tower.mul_into mod17 mod17.corecloneCloneInst mod17.corecmpPartialEqInst
+    FieldTower.Tower.mul_into mod17 mod17.corecloneCloneInst mod17.corecmpPartialEqInst
       (mod17QuadraticTower r₀ r₁) 1#usize (pair a₀ a₁) (pair b₀ b₁) (pair old₀ old₁) scratch
       ⦃ result =>
         result.1.val = ((TowerSpec.Tower.quadraticTower r₀ r₁).multiply
@@ -45,4 +45,4 @@ theorem mul_into_mod17_quadratic_matches_tower
 
 #print axioms mul_into_mod17_quadratic_matches_tower
 
-end FieldMathVerification
+end FieldTowerVerification

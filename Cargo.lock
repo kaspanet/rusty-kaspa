@@ -3480,7 +3480,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kaspa-field-math"
+name = "kaspa-field-tower"
 version = "2.1.0"
 
 [[package]]
@@ -4213,7 +4213,7 @@ dependencies = [
  "kaspa-addresses",
  "kaspa-consensus-core",
  "kaspa-core",
- "kaspa-field-math",
+ "kaspa-field-tower",
  "kaspa-hashes",
  "kaspa-r0-recursion-legacy",
  "kaspa-txscript-errors",

@@ -1,14 +1,14 @@
 import Mod17
 
-open Aeneas Aeneas.Std FieldMathVerification
+open Aeneas Aeneas.Std FieldTowerVerification
 open Aeneas.Std.alloc.vec (Vec)
 
-namespace FieldMathExecutionChecks
+namespace FieldTowerExecutionChecks
 
-private def checkSquare (label : String) (tower : FieldMath.Tower Unit (Fin 17))
+private def checkSquare (label : String) (tower : FieldTower.Tower Unit (Fin 17))
     (depth : Usize) (input scratch : Slice (Fin 17)) (expected : List (Fin 17)) : IO Unit := do
   let out := Slice.from (List.replicate input.leng 0) (by simpa using input.bound)
-  let product := FieldMath.Tower.mul_into mod17 mod17.corecloneCloneInst mod17.corecmpPartialEqInst
+  let product := FieldTower.Tower.mul_into mod17 mod17.corecloneCloneInst mod17.corecmpPartialEqInst
     tower depth input input out scratch
   match product.match with
   | .ok (result, _) =>
@@ -34,4 +34,4 @@ private def checkSquare (label : String) (tower : FieldMath.Tower Unit (Fin 17))
   checkSquare "sparse cubic Mod17" ⟨(), levels⟩ 1#usize
     (Slice.from [0, 0, 1] (by simp; scalar_tac)) (Slice.from (List.replicate 12 0) (by simp; scalar_tac)) [1, 1, 1]
 
-end FieldMathExecutionChecks
+end FieldTowerExecutionChecks

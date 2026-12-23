@@ -36,7 +36,7 @@ itertools.workspace = true
 js-sys = { workspace = true, optional = true }
 kaspa-addresses.workspace = true
 kaspa-consensus-core.workspace = true
-kaspa-field-math.workspace = true
+kaspa-field-tower.workspace = true
 kaspa-hashes.workspace = true
 kaspa-txscript-errors = { workspace = true, features = ["std"] }
 kaspa-utils.workspace = true

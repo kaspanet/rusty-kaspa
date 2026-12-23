@@ -8,7 +8,7 @@ fi
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 crate_dir=$(cd -- "$script_dir/../.." && pwd -P)
-tool_home=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-math/aeneas-6aaefc2}
+tool_home=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-tower/aeneas-6aaefc2}
 if [[ ! -x $tool_home/bin/charon || ! -x $tool_home/bin/aeneas || ! -d $tool_home/rustup ]]; then
     printf 'Pinned tools are required. Run %s/setup.sh first.\n' "$script_dir" >&2
     exit 1
@@ -46,8 +46,8 @@ cd -- "$crate_dir"
 
 # Select the actual generic method and its reachable dependencies from the unmodified crate.
 if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
-    --start-from crate::Tower::mul_into --dest-file "$output_dir/field_math.llbc" \
-    -- src/lib.rs --crate-name=field_math --crate-type=lib --edition=2024 \
+    --start-from crate::Tower::mul_into --dest-file "$output_dir/field_tower.llbc" \
+    -- src/lib.rs --crate-name=field_tower --crate-type=lib --edition=2024 \
     --target=x86_64-unknown-linux-gnu -C overflow-checks=yes --out-dir "$output_dir/rust" \
     >"$output_dir/charon.log" 2>&1; then
     cat "$output_dir/charon.log" >&2
@@ -55,16 +55,16 @@ if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
 fi
 
 # Recursive loop definitions let Lean check mutual recursion between loop bodies and mul_into.
-if ! "$aeneas" -backend lean -namespace FieldMath -dest "$output_dir" -no-progress-bar \
-    -loops-to-rec -warnings-as-errors -emit-json "$output_dir/field_math.llbc" \
+if ! "$aeneas" -backend lean -namespace FieldTower -dest "$output_dir" -no-progress-bar \
+    -loops-to-rec -warnings-as-errors -emit-json "$output_dir/field_tower.llbc" \
     >"$output_dir/aeneas.log" 2>&1; then
     cat "$output_dir/aeneas.log" >&2
     exit 1
 fi
 
-model="$output_dir/FieldMath.lean"
-if ! grep -qx 'namespace FieldMath' "$model" || ! grep -qE '^def Tower\.mul_into([[:space:]]|$)' "$model"; then
-    printf '%s\n' 'The expected FieldMath.Tower.mul_into definition is missing.' >&2
+model="$output_dir/FieldTower.lean"
+if ! grep -qx 'namespace FieldTower' "$model" || ! grep -qE '^def Tower\.mul_into([[:space:]]|$)' "$model"; then
+    printf '%s\n' 'The expected FieldTower.Tower.mul_into definition is missing.' >&2
     exit 1
 fi
 if grep -nE '^[[:space:]]*(axiom|opaque)[[:space:]]|(^|[^[:alnum:]_])(sorry|admit)($|[^[:alnum:]_])' "$model"; then

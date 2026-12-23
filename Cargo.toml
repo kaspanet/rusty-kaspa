@@ -24,7 +24,7 @@ members = [
     "wasm",
     "wasm/core",
     "math",
-    "crypto/field-math",
+    "crypto/field-tower",
     "crypto/hashes",
     "crypto/muhash",
     "crypto/addresses",
@@ -109,7 +109,7 @@ kaspa-consensusmanager = { version = "2.1.0", path = "components/consensusmanage
 kaspa-core = { version = "2.1.0", path = "core" }
 kaspa-daemon = { version = "2.1.0", path = "daemon" }
 kaspa-database = { version = "2.1.0", path = "database" }
-kaspa-field-math = { version = "2.1.0", path = "crypto/field-math" }
+kaspa-field-tower = { version = "2.1.0", path = "crypto/field-tower" }
 kaspa-grpc-client = { version = "2.1.0", path = "rpc/grpc/client" }
 kaspa-grpc-core = { version = "2.1.0", path = "rpc/grpc/core" }
 kaspa-grpc-server = { version = "2.1.0", path = "rpc/grpc/server" }

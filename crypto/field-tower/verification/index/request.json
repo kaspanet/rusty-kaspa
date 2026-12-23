@@ -3,7 +3,7 @@
   "compilation": {
     "source_root": "../..",
     "crate_root": "src/lib.rs",
-    "crate_name": "kaspa_field_math",
+    "crate_name": "kaspa_field_tower",
     "crate_type": "lib",
     "panic": "unwind",
     "overflow_checks": false,

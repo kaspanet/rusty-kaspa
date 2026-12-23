@@ -1,10 +1,10 @@
-import FieldMath
+import FieldTower
 
-namespace FieldMathVerification
+namespace FieldTowerVerification
 
 open Aeneas Aeneas.Std
 
-def mod17 : FieldMath.Base Unit (Fin 17) where
+def mod17 : FieldTower.Base Unit (Fin 17) where
   corecloneCloneInst := BuiltinClone _
   corecmpPartialEqInst := ⟨fun a b => .ok (a == b), fun a b => .ok (a != b)⟩
   width _ := .ok 1#usize
@@ -17,4 +17,4 @@ def mod17 : FieldMath.Base Unit (Fin 17) where
   sub _ a b := .ok (a - b)
   mul _ a b := .ok (a * b)
 
-end FieldMathVerification
+end FieldTowerVerification

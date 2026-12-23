@@ -1,15 +1,15 @@
-import FieldMath
+import FieldTower
 import TowerLaws
 import TowerProduct
 
-namespace FieldMathVerification
+namespace FieldTowerVerification
 
 open Aeneas Aeneas.Std Aeneas.Std.WP
 
 /-- Both checked operations succeed and the result is the bounded destination
 from the low-first reduction law. The bound in 64 bits also holds on 32-bit hosts. -/
 theorem reduction_index_spec (m k i : Usize) (hi : i.val < k.val) (hk : k.val ≤ m.val) :
-    FieldMath.reduction_index m k i ⦃ result =>
+    FieldTower.reduction_index m k i ⦃ result =>
       result.val = m.val - k.val + i.val ∧ result.val < m.val ∧ result.val < 2 ^ 64 ∧
         m.val - k.val < 2 ^ 64 ⦄ := by
   have hm : m.val < 2 ^ System.Platform.numBits := UScalar.hBounds m
@@ -17,7 +17,7 @@ theorem reduction_index_spec (m k i : Usize) (hi : i.val < k.val) (hk : k.val �
     Nat.lt_of_lt_of_le hm (Nat.pow_le_pow_right (by decide) System.Platform.numBits_le)
   have ⟨smaller, indexBound, subtractionBound⟩ :=
     TowerLaws.reductionIndexBounds m.val k.val i.val hi hk hm64
-  unfold FieldMath.reduction_index
+  unfold FieldTower.reduction_index
   apply spec_bind (Usize.sub_spec hk)
   intro offset hoffset
   have hadd : offset.val + i.val ≤ Usize.max := by
@@ -36,15 +36,15 @@ the checked slice model, sets the first output coefficient, and preserves the
 remaining output coefficients and scratch. The sole backend law is its
 successful multiplication as viewed through the coefficient representation. -/
 theorem mul_into_base_spec {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R]
-    (base : FieldMath.Base B E) (self : FieldMath.Tower B E)
+    (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
     (x y out scratch : Slice E) (repr : E → R)
     (hx : 0 < x.val.length) (hy : 0 < y.val.length) (hout : 0 < out.val.length)
     (hmul : ∀ a b, base.mul self.base a b ⦃ product => repr product = repr a * repr b ⦄) :
-    FieldMath.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
+    FieldTower.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
       0#usize x y out scratch ⦃ result =>
         ∃ product, result.1.val = product :: out.val.drop 1 ∧ result.2 = scratch ∧
           repr product = repr (x.val[0]'hx) * repr (y.val[0]'hy) ⦄ := by
-  rw [FieldMath.Tower.mul_into.eq_1, ite_eq_left rfl]
+  rw [FieldTower.Tower.mul_into.eq_1, ite_eq_left rfl]
   apply spec_bind (Slice.index_usize_spec x (0#usize) (by simpa using hx))
   intro a ha
   apply spec_bind (Slice.index_usize_spec y (0#usize) (by simpa using hy))
@@ -76,11 +76,11 @@ theorem mul_into_base_spec {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.Co
 /-- On exact-width level-zero slices, the whole output is the coefficient
 vector computed by the tower's mathematical multiplication. -/
 theorem mul_into_base_matches_tower {B : Type u} {E : Type v} {R : Type w}
-    [Lean.Grind.CommRing R] (base : FieldMath.Base B E) (self : FieldMath.Tower B E)
+    [Lean.Grind.CommRing R] (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
     (x y out scratch : Slice E) (repr : E → R)
     (hx : x.val.length = 1) (hy : y.val.length = 1) (hout : out.val.length = 1)
     (hmul : ∀ a b, base.mul self.base a b ⦃ product => repr product = repr a * repr b ⦄) :
-    FieldMath.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
+    FieldTower.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
       0#usize x y out scratch ⦃ result =>
         result.1.val.map repr = ((TowerSpec.Tower.base : TowerSpec.Tower R).multiply True.intro
           ⟨x.val.map repr, by simpa only [List.length_map, TowerSpec.Tower.width] using hx⟩
@@ -102,4 +102,4 @@ theorem mul_into_base_matches_tower {B : Type u} {E : Type v} {R : Type w}
 #print axioms mul_into_base_spec
 #print axioms mul_into_base_matches_tower
 
-end FieldMathVerification
+end FieldTowerVerification

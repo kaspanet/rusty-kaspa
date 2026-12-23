@@ -1,5 +1,5 @@
 [package]
-name = "kaspa-field-math"
+name = "kaspa-field-tower"
 description = "Arithmetic over towers of polynomial quotient rings"
 version = "2.1.0"
 edition = "2024"

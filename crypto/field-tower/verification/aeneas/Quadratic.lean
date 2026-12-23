@@ -1,7 +1,7 @@
 import QuadraticLoop
 import TowerUnique
 
-namespace FieldMathVerification
+namespace FieldTowerVerification
 
 open Aeneas Aeneas.Std Aeneas.Std.WP
 open TowerSpec.Tower
@@ -29,7 +29,7 @@ private theorem set_coefficient_spec {E : Type v} {F : Type z}
 
 /-- Compute the three unreduced coefficients, writing the first two output slots. -/
 private theorem quadratic_prefix_spec {B : Type u} {E : Type v} {R : Type w} {F : Type z}
-    [Lean.Grind.CommRing R] (base : FieldMath.Base B E) (b : B)
+    [Lean.Grind.CommRing R] (base : FieldTower.Base B E) (b : B)
     (x y out : Slice E) (repr : E → R)
     (hx : x.val.length = 2) (hy : y.val.length = 2) (hout : out.val.length = 2)
     (hmul : ∀ a b', base.mul b a b' ⦃ product => repr product = repr a * repr b' ⦄)
@@ -110,7 +110,7 @@ private theorem vector_head_spec {E : Type v} (xs : alloc.vec.Vec E) (a : E)
 leaves scratch intact. Only the first descriptor level is consulted. -/
 theorem mul_into_quadratic_matches_tower {B : Type u} {E : Type v} {R : Type w}
     [Lean.Grind.CommRing R] [DecidableEq R]
-    (base : FieldMath.Base B E) (self : FieldMath.Tower B E)
+    (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
     (x y out scratch : Slice E) (repr : E → R)
     (terms : alloc.vec.Vec (Usize × alloc.vec.Vec E)) (r₀ r₁ : R)
     (hx : x.val.length = 2) (hy : y.val.length = 2) (hout : out.val.length = 2)
@@ -119,7 +119,7 @@ theorem mul_into_quadratic_matches_tower {B : Type u} {E : Type v} {R : Type w}
       TowerSpec.sparse [[r₀], [r₁]])
     (hmul : ∀ a b, base.mul self.base a b ⦃ product => repr product = repr a * repr b ⦄)
     (hadd : ∀ a b, base.add self.base a b ⦃ sum => repr sum = repr a + repr b ⦄) :
-    FieldMath.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
+    FieldTower.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
       1#usize x y out scratch ⦃ result =>
         result.1.val.map repr =
           ((quadraticTower r₀ r₁).multiply (quadraticTower_valid r₀ r₁)
@@ -127,7 +127,7 @@ theorem mul_into_quadratic_matches_tower {B : Type u} {E : Type v} {R : Type w}
             (quadraticElement r₀ r₁ (repr (y.val[0]'(by omega))) (repr (y.val[1]'(by omega))))).val ∧
         result.2 = scratch ⦄ := by
   have notZero : (1#usize) ≠ (0#usize) := by scalar_tac
-  rw [FieldMath.Tower.mul_into.eq_1, ite_eq_right notZero]
+  rw [FieldTower.Tower.mul_into.eq_1, ite_eq_right notZero]
   apply spec_bind (Usize.sub_spec (x := 1#usize) (y := 1#usize) (Nat.le_refl _))
   intro i hi
   have iZero : i = (0#usize) := UScalar.eq_of_val_eq (by simpa using hi.1)
@@ -149,4 +149,4 @@ theorem mul_into_quadratic_matches_tower {B : Type u} {E : Type v} {R : Type w}
 
 #print axioms mul_into_quadratic_matches_tower
 
-end FieldMathVerification
+end FieldTowerVerification

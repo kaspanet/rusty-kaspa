@@ -1,4 +1,4 @@
-use kaspa_field_math::{Base, FieldOp, Tower, TowerError};
+use kaspa_field_tower::{Base, FieldOp, Tower, TowerError};
 
 include!("support/mod17.rs");
 

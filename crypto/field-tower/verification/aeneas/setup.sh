@@ -10,7 +10,7 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 aeneas_tag=nightly-2026.12.23-6aaefc2
 lean_version=4.36.0
 rust_channel=nightly-2026-11-25
-cache=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-math/aeneas-6aaefc2}
+cache=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-tower/aeneas-6aaefc2}
 mkdir -p -- "$cache/archives"
 cache=$(realpath -- "$cache")
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"

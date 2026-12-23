@@ -10,8 +10,8 @@ use crypto_bigint::{
     U4096, Uint,
     modular::runtime_mod::{DynResidue, DynResidueParams},
 };
-pub use kaspa_field_math::FieldOp;
-use kaspa_field_math::{Base as ArithmeticBase, Tower as FieldTower, TowerError};
+pub use kaspa_field_tower::FieldOp;
+use kaspa_field_tower::{Base as ArithmeticBase, Tower as FieldTower, TowerError};
 
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // Each price is 2 times the measured time of the operation. The time of one signature check gives the rate.

@@ -1,6 +1,6 @@
 # Aeneas verification of field tower multiplication
 
-[Charon](https://github.com/AeneasVerif/charon) reads the [Rust kernel](../../src/lib.rs) with overflow checks enabled. [Aeneas](https://github.com/AeneasVerif/aeneas) turns `Tower::mul_into` and its dependencies into a Lean module called `FieldMath`. The generated function takes the coefficient operations as a parameter. We can state what multiplication must do once, then prove separately that a concrete backend meets those conditions.
+[Charon](https://github.com/AeneasVerif/charon) reads the [Rust kernel](../../src/lib.rs) with overflow checks enabled. [Aeneas](https://github.com/AeneasVerif/aeneas) turns `Tower::mul_into` and its dependencies into a Lean module called `FieldTower`. The generated function takes the coefficient operations as a parameter. We can state what multiplication must do once, then prove separately that a concrete backend meets those conditions.
 
 ## What Lean checks
 
@@ -33,23 +33,23 @@ The [standalone multiplication theorem](../TowerProduct.lean) covers every valid
 From the repository root on x86-64 Linux, run
 
 ```sh
-crypto/field-math/verification/aeneas/setup.sh
-crypto/field-math/verification/aeneas/verify.sh
+crypto/field-tower/verification/aeneas/setup.sh
+crypto/field-tower/verification/aeneas/verify.sh
 ```
 
 The [setup script](setup.sh) installs the [Aeneas release](https://github.com/AeneasVerif/aeneas/releases/tag/nightly-2026.12.23-6aaefc2), its bundled Charon, Rust nightly 2026-11-25 and Lean 4.36.0 in a versioned cache. It checks the release archives against SHA-256 digests and uses the backend's pinned Lean dependencies. The tested cache occupied about 7.5 GiB. Allow extra space for temporary files. You need Bash, Rustup, Git, curl, Python 3, a C toolchain, GNU coreutils, tar, zstd and flock. The first run needs network access.
 
-To choose a cache location, export `AENEAS_HOME` before running either command. The default is `$XDG_CACHE_HOME/kaspa-field-math/aeneas-6aaefc2`, with `$HOME/.cache` as the fallback cache root. Aeneas uses a private `RUSTUP_HOME`. The [Anneal runner](../verify.sh) keeps its existing Lean 4.35.0 requirement.
+To choose a cache location, export `AENEAS_HOME` before running either command. The default is `$XDG_CACHE_HOME/kaspa-field-tower/aeneas-6aaefc2`, with `$HOME/.cache` as the fallback cache root. Aeneas uses a private `RUSTUP_HOME`. The [Anneal runner](../verify.sh) keeps its existing Lean 4.35.0 requirement.
 
 The [verification script](verify.sh) extracts the current source on each run and checks the model and proofs in a temporary directory. To inspect the generated Lean and Charon files, give [extract.sh](extract.sh) a **new** output directory.
 
 ```sh
 out=$(mktemp -d)/model
-crypto/field-math/verification/aeneas/extract.sh "$out"
-less "$out/FieldMath.lean"
+crypto/field-tower/verification/aeneas/extract.sh "$out"
+less "$out/FieldTower.lean"
 ```
 
-The output includes the source hash and tool versions in `provenance.txt`, the intermediate representation in `field_math.llbc`, and extraction logs. These are build products. The proof sources and setup scripts live in Git.
+The output includes the source hash and tool versions in `provenance.txt`, the intermediate representation in `field_tower.llbc`, and extraction logs. These are build products. The proof sources and setup scripts live in Git.
 
 The pinned release uses `-loops-to-rec`. With the default loop translation, Lean cannot establish monotonicity of a recursive call inside the convolution loop. Recursive loop translation lets Lean accept the generated recursive definitions unchanged. Termination for the remaining branches still needs a proof.
 

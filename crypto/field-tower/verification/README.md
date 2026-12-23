@@ -24,16 +24,16 @@ The comparison needs the [extraction commit](https://github.com/michaelsutton/ru
 cargo install --locked cargo-anneal@0.2.0-alpha.19
 cargo anneal setup
 # Set LEAN to the Lean 4.35.0 executable if it is not on PATH.
-crypto/field-math/verification/verify.sh
+crypto/field-tower/verification/verify.sh
 ```
 
-For the mathematical proofs alone, run `crypto/field-math/verification/verify.sh --lean-only` with Lean 4.35.0. This does not need Anneal or Mathlib.
+For the mathematical proofs alone, run `crypto/field-tower/verification/verify.sh --lean-only` with Lean 4.35.0. This does not need Anneal or Mathlib.
 
 Run the Rust checks independently.
 
 ```sh
-crypto/field-math/verification/compare.sh
-cargo test --locked --release -p kaspa-field-math -p kaspa-txscript --lib --tests
+crypto/field-tower/verification/compare.sh
+cargo test --locked --release -p kaspa-field-tower -p kaspa-txscript --lib --tests
 ```
 
 The [comparison](compare.sh) covers all $17^6 = 24{,}137{,}569$ ordered combinations of two quadratic operands and two reduction coefficients over $\mathbb{F}_{17}$. Another 26,214 deterministic products cover cubic, mixed-level and recursive cases through degree 12. This checks that the [loop rewrite](https://github.com/michaelsutton/rusty-kaspa/commit/340b172bcae089b0c249202cb7bb0975f9000762) preserves the tested behavior. Both versions could share a mistake.
@@ -119,8 +119,8 @@ This optional diagnostic appends the test backend to an unchanged copy of the li
 ```sh
 tmp=$(mktemp -d)
 mkdir -p "$tmp/client/src"
-cp crypto/field-math/Cargo.toml "$tmp/client/"
-cat crypto/field-math/src/lib.rs crypto/field-math/tests/support/mod17.rs > "$tmp/client/src/lib.rs"
+cp crypto/field-tower/Cargo.toml "$tmp/client/"
+cat crypto/field-tower/src/lib.rs crypto/field-tower/tests/support/mod17.rs > "$tmp/client/src/lib.rs"
 cargo anneal init --manifest-path "$tmp/client/Cargo.toml" --profile v2 --proof-dir "$tmp/proof"
 cargo anneal verify --manifest-path "$tmp/client/Cargo.toml" --overflow-checks \
   --instantiate '{"path":"Tower::<B, E>::mul_into","args":["Mod17","u8"]}' \

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-tool_home=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-math/aeneas-6aaefc2}
+tool_home=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-tower/aeneas-6aaefc2}
 if [[ ! -x $tool_home/lean-4.36.0-linux/bin/lean || ! -s $tool_home/leanpath ]]; then
     printf 'Pinned Lean and Aeneas libraries are required. Run %s/setup.sh first.\n' "$script_dir" >&2
     exit 1
@@ -24,7 +24,7 @@ export LEAN_PATH="$build_dir/olean:$(<"$tool_home/leanpath")"
 "$script_dir/extract.sh" "$build_dir/model"
 (
     cd -- "$build_dir/model"
-    "$lean" -DwarningAsError=true -o "$build_dir/olean/FieldMath.olean" FieldMath.lean
+    "$lean" -DwarningAsError=true -o "$build_dir/olean/FieldTower.olean" FieldTower.lean
 )
 (
     cd -- "$script_dir/.."
@@ -49,21 +49,21 @@ open Lean Elab Command
 
 run_cmd do
   let env ← getEnv
-  let some modelId := env.getModuleIdx? `FieldMath
-    | throwError "Missing FieldMath module"
+  let some modelId := env.getModuleIdx? `FieldTower
+    | throwError "Missing FieldTower module"
   let some mod17Id := env.getModuleIdx? `Mod17
     | throwError "Missing Mod17 module"
-  let kernel := `FieldMath.Tower.mul_into
+  let kernel := `FieldTower.Tower.mul_into
   unless env.getModuleIdxFor? kernel == some modelId && env.hasExposedBody kernel do
-    throwError "Missing body for FieldMath.Tower.mul_into"
+    throwError "Missing body for FieldTower.Tower.mul_into"
   let permitted := #[`propext, `Classical.choice, `Quot.sound]
   let proofs := #[
-    (`Proofs, `FieldMathVerification.reduction_index_spec),
-    (`Proofs, `FieldMathVerification.mul_into_base_spec),
-    (`Proofs, `FieldMathVerification.mul_into_base_matches_tower),
-    (`QuadraticLoop, `FieldMathVerification.mul_into_loop0_spec),
-    (`Quadratic, `FieldMathVerification.mul_into_quadratic_matches_tower),
-    (`QuadraticWitness, `FieldMathVerification.mul_into_mod17_quadratic_matches_tower)]
+    (`Proofs, `FieldTowerVerification.reduction_index_spec),
+    (`Proofs, `FieldTowerVerification.mul_into_base_spec),
+    (`Proofs, `FieldTowerVerification.mul_into_base_matches_tower),
+    (`QuadraticLoop, `FieldTowerVerification.mul_into_loop0_spec),
+    (`Quadratic, `FieldTowerVerification.mul_into_quadratic_matches_tower),
+    (`QuadraticWitness, `FieldTowerVerification.mul_into_mod17_quadratic_matches_tower)]
   let mut auditedModules := #[modelId, mod17Id]
   for (moduleName, proof) in proofs do
     let some moduleId := env.getModuleIdx? moduleName
