@@ -261,10 +261,10 @@ __KeccakF1600:
 	.byte	0xf3,0xc3
 
 
-.globl	KeccakF1600
-.def	KeccakF1600;	.scl 2;	.type 32;	.endef
+.globl	kaspa_keccak_f1600
+.def	kaspa_keccak_f1600;	.scl 2;	.type 32;	.endef
 .p2align	5
-KeccakF1600:
+kaspa_keccak_f1600:
 	.byte	0xf3,0x0f,0x1e,0xfa
 	movq	%rdi,8(%rsp)
 	movq	%rsi,16(%rsp)
@@ -328,10 +328,10 @@ KeccakF1600:
 	.byte	0xf3,0xc3
 
 .LSEH_end_KeccakF1600:
-.globl	SHA3_absorb
-.def	SHA3_absorb;	.scl 2;	.type 32;	.endef
+.globl	kaspa_sha3_absorb
+.def	kaspa_sha3_absorb;	.scl 2;	.type 32;	.endef
 .p2align	5
-SHA3_absorb:
+kaspa_sha3_absorb:
 	.byte	0xf3,0x0f,0x1e,0xfa
 	movq	%rdi,8(%rsp)
 	movq	%rsi,16(%rsp)
@@ -427,10 +427,10 @@ SHA3_absorb:
 	.byte	0xf3,0xc3
 
 .LSEH_end_SHA3_absorb:
-.globl	SHA3_squeeze
-.def	SHA3_squeeze;	.scl 2;	.type 32;	.endef
+.globl	kaspa_sha3_squeeze
+.def	kaspa_sha3_squeeze;	.scl 2;	.type 32;	.endef
 .p2align	5
-SHA3_squeeze:
+kaspa_sha3_squeeze:
 	.byte	0xf3,0x0f,0x1e,0xfa
 	movq	%rdi,8(%rsp)
 	movq	%rsi,16(%rsp)
@@ -476,7 +476,7 @@ SHA3_squeeze:
 	jnz	.Loop_squeeze
 
 	movq	%rdi,%rcx
-	call	KeccakF1600
+	call	kaspa_keccak_f1600
 	movq	%rdi,%r8
 	movq	%r14,%rcx
 	jmp	.Loop_squeeze
