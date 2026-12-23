@@ -14,7 +14,7 @@ use kaspa_rpc_core::{
 };
 pub use kaspa_rpc_macros::build_wrpc_client_interface;
 use std::fmt::Debug;
-use workflow_core::{channel::Multiplexer, runtime as application_runtime};
+use workflow_core::{channel::Multiplexer, runtime as application_runtime, trigger::SingleTrigger};
 use workflow_dom::utils::window;
 use workflow_rpc::client::Ctl as WrpcCtl;
 pub use workflow_rpc::client::{
@@ -127,6 +127,20 @@ impl Inner {
         let mut intake = self.notification_intake_channel.lock().unwrap();
         intake.sender.close();
         *intake = Channel::unbounded();
+    }
+
+    /// Stops the background services if they are running.
+    async fn stop_background_services(&self) -> Result<()> {
+        if self.background_services_running.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            self.service_ctl.signal(()).await?;
+            self.reset_notification_intake_channel();
+            let notifier = self.notifier.lock().unwrap().clone();
+            if let Some(notifier) = notifier {
+                notifier.join().await?;
+            }
+        }
+
+        Ok(())
     }
 
     /// Start sending notifications of some type to the client.
@@ -248,7 +262,60 @@ impl RpcResolver for Inner {
 
 const WRPC_CLIENT: &str = "wrpc-client";
 
+/// Held only by [`KaspaRpcClient`] clones, so it is dropped exactly once, when the last clone is
+/// dropped. Background tasks keep the shared state alive on their own, so its `Drop` releases
+/// them: it breaks the reference cycles holding [`Inner`] and signals the release task, which
+/// stops whatever is still running.
+struct ClientGuard {
+    inner: Arc<Inner>,
+    // Awaited by the release task, so it runs only once the last handle is dropped.
+    release: SingleTrigger,
+    release_task_spawned: std::sync::OnceLock<()>,
+}
+
+impl ClientGuard {
+    /// Spawns the task that stops the background services once the last handle is dropped.
+    fn start_release_task(&self) {
+        self.release_task_spawned.get_or_init(|| {
+            let released = self.release.listener.clone();
+            let inner = self.inner.clone();
+            spawn(async move {
+                released.await;
+                let active = inner.background_services_running.load(Ordering::SeqCst) || inner.rpc_client.is_connected();
+                let _ = inner.rpc_client.shutdown().await;
+                // Also ends the collector if the stop below finds the services already stopping
+                inner.reset_notification_intake_channel();
+                let _ = inner.stop_background_services().await;
+                if active {
+                    log_warn!("KaspaRpcClient dropped without disconnect(). Call disconnect() before dropping for clean shutdown.");
+                }
+            });
+        });
+    }
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        // Break the `Inner -> Notifier -> Subscriber -> Arc<Inner>` cycle by taking the notifier
+        // out of `Inner`. Closing it ends its tasks without a join.
+        if let Some(notifier) = self.inner.notifier.lock().unwrap_or_else(|err| err.into_inner()).take() {
+            notifier.close();
+        }
+
+        // Break the `Inner -> rpc_client -> WebSocketConfig.resolver -> Arc<Inner>` cycle (the
+        // WebSocket client keeps the resolver configured by `connect()`).
+        self.inner.rpc_client.configure(WebSocketConfig::default());
+
+        self.release.trigger.trigger();
+    }
+}
+
 /// # [`KaspaRpcClient`] connects to Kaspa wRPC endpoint via binary Borsh or JSON protocols.
+///
+/// While connected, the client runs background tasks and holds a network connection. Call
+/// [`disconnect()`](Self::disconnect) for a clean shutdown. Dropping the last clone instead
+/// releases everything from a background task, logging a warning if it was not disconnected
+/// first.
 ///
 /// RpcClient has two ways to interface with the underlying RPC subsystem:
 /// [`Interface`] that has a [`notification()`](Interface::notification)
@@ -259,10 +326,10 @@ const WRPC_CLIENT: &str = "wrpc-client";
 /// The node address can be supplied via a URL or a [`Resolver`] that
 /// can be used to resolve a public node address dynamically. [`Resolver`] can also
 /// be configured to operate against custom node clusters.
-///
 #[derive(Clone)]
 pub struct KaspaRpcClient {
     inner: Arc<Inner>,
+    _guard: Arc<ClientGuard>,
 }
 
 impl Debug for KaspaRpcClient {
@@ -301,7 +368,9 @@ impl KaspaRpcClient {
         crate::ensure_crypto_provider();
         let inner = Arc::new(Inner::new(encoding, url, resolver, network_id)?);
         inner.build_notifier(subscription_context)?;
-        let client = KaspaRpcClient { inner };
+        let _guard =
+            Arc::new(ClientGuard { inner: inner.clone(), release: SingleTrigger::new(), release_task_spawned: Default::default() });
+        let client = KaspaRpcClient { inner, _guard };
         //     notification_mode: NotificationMode,
         //     url: &str,
         //     subscription_context: Option<SubscriptionContext>,
@@ -334,12 +403,6 @@ impl KaspaRpcClient {
     async fn start_notifier(&self) -> Result<()> {
         let notifier = self.inner.build_notifier(None)?;
         notifier.start();
-        Ok(())
-    }
-
-    async fn stop_notifier(&self) -> Result<()> {
-        self.inner.reset_notification_intake_channel();
-        self.notifier().join().await?;
         Ok(())
     }
 
@@ -386,6 +449,7 @@ impl KaspaRpcClient {
         self.inner.node_descriptor.lock().unwrap().clone()
     }
 
+    /// The underlying wRPC client. It belongs to the client state and is shut down once the last clone is dropped.
     pub fn rpc_client(&self) -> &Arc<RpcClient<RpcApiOps>> {
         &self.inner.rpc_client
     }
@@ -404,8 +468,8 @@ impl KaspaRpcClient {
 
     /// Start background RPC services.
     pub async fn start(&self) -> Result<()> {
-        if !self.inner.background_services_running.load(Ordering::SeqCst) {
-            self.inner.background_services_running.store(true, Ordering::SeqCst);
+        if self.inner.background_services_running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+            self._guard.start_release_task();
             self.start_notifier().await?;
             self.start_rpc_ctl_service().await?;
         }
@@ -415,13 +479,7 @@ impl KaspaRpcClient {
 
     /// Stop background RPC services.
     pub async fn stop(&self) -> Result<()> {
-        if self.inner.background_services_running.load(Ordering::SeqCst) {
-            self.stop_rpc_ctl_service().await?;
-            self.stop_notifier().await?;
-            self.inner.background_services_running.store(false, Ordering::SeqCst);
-        }
-
-        Ok(())
+        self.inner.stop_background_services().await
     }
 
     /// Starts a background async connection task connecting
@@ -492,8 +550,9 @@ impl KaspaRpcClient {
     /// process to be initiated from non-async contexts.
     pub fn connect_as_task(&self) -> Result<()> {
         let self_ = self.clone();
-        workflow_core::task::spawn(async move {
-            self_.inner.rpc_client.connect(ConnectOptions::default()).await.ok();
+        let options = ConnectOptions { url: self.inner.default_url(), ..Default::default() };
+        spawn(async move {
+            let _ = self_.connect(Some(options)).await;
         });
         Ok(())
     }
@@ -592,11 +651,6 @@ impl KaspaRpcClient {
             inner.service_ctl.response.send(()).await.unwrap();
         });
 
-        Ok(())
-    }
-
-    async fn stop_rpc_ctl_service(&self) -> Result<()> {
-        self.inner.service_ctl.signal(()).await?;
         Ok(())
     }
 
@@ -704,5 +758,96 @@ impl RpcApi for KaspaRpcClient {
     async fn stop_notify(&self, id: ListenerId, scope: Scope) -> RpcResult<()> {
         self.notifier().try_stop_notify(id, scope)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(2);
+
+    fn client() -> KaspaRpcClient {
+        KaspaRpcClient::new(WrpcEncoding::Borsh, Some("ws://127.0.0.1:1"), None, None, None).unwrap()
+    }
+
+    #[test]
+    fn inner_state_is_freed_when_last_handle_is_dropped_without_connecting() {
+        // A freshly constructed client already holds the `Inner -> Notifier -> Subscriber -> Inner`
+        // cycle; dropping the last handle must break it so `Inner` is actually freed.
+        let client = client();
+        let weak = Arc::downgrade(&client.inner);
+        let clone = client.clone();
+
+        drop(client);
+        assert!(weak.strong_count() > 0, "a remaining clone must keep the client state alive");
+        assert!(clone.inner.notifier.lock().unwrap().is_some(), "the client state must only be released by the last handle");
+
+        drop(clone);
+        assert_eq!(weak.strong_count(), 0, "client state must be freed once the last handle is dropped");
+    }
+
+    /// Drops a `stop()` that was polled `polls` times without completing, then the last handle,
+    /// and waits for the client state to be freed.
+    async fn assert_freed_after_interrupted_stop(polls: usize) {
+        let client = client();
+        client.start().await.unwrap();
+        let weak = Arc::downgrade(&client.inner);
+
+        {
+            let mut stop = std::pin::pin!(client.stop());
+            for _ in 0..polls {
+                assert!(futures::poll!(stop.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+        }
+
+        drop(client);
+        tokio::time::timeout(WAIT, async {
+            while weak.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("client state should be freed once the last handle is dropped during a stop");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inner_state_is_freed_when_last_handle_is_dropped_while_a_stop_waits_for_the_ctl_service() {
+        assert_freed_after_interrupted_stop(1).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inner_state_is_freed_when_last_handle_is_dropped_while_a_stop_joins_the_notifier() {
+        assert_freed_after_interrupted_stop(2).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_stops_both_return() {
+        let client = client();
+        client.start().await.unwrap();
+
+        let (first, second) =
+            tokio::time::timeout(WAIT, async { tokio::join!(client.stop(), client.stop()) }).await.expect("both stops should return");
+        first.unwrap();
+        second.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_as_task_connects_to_the_url_set_with_set_url() {
+        let client = client();
+        client.set_url(Some("ws://127.0.0.1:2")).unwrap();
+
+        client.connect_as_task().unwrap();
+
+        tokio::time::timeout(WAIT, async {
+            while client.url().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should start connecting");
+        assert_eq!(client.url().as_deref(), Some("ws://127.0.0.1:2"));
     }
 }

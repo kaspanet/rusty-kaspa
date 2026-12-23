@@ -3,7 +3,7 @@ use crate::common::{
     client_notify::ChannelNotify,
     daemon::Daemon,
     fee,
-    utils::{fetch_spendable_utxos, mine_block, wait_for},
+    utils::{fetch_spendable_utxos, mine_block, wait_dropped, wait_for},
 };
 use kaspa_addresses::Address;
 use kaspa_alloc::init_allocator_with_default_settings;
@@ -1296,4 +1296,200 @@ async fn daemon_banned_ip_inbound_rejection_test() {
     rpc_client2.disconnect().await.unwrap();
     kaspad1.shutdown();
     kaspad2.shutdown();
+}
+
+/// Dropping the last `KaspaRpcClient` handle frees the client state and closes the connection:
+/// while still connected, after an explicit `disconnect()`, after `stop()` without `disconnect()`,
+/// after `stop()` followed by `start()`, and when connected through `connect_as_task()`.
+///
+/// See: https://github.com/kaspanet/rusty-kaspa/issues/683
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_wrpc_client_drop_test() {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("info,kaspa_wrpc_client=trace");
+
+    let mut kaspad = Daemon::new_random(10);
+
+    // Keep the daemon running via a gRPC client.
+    let _grpc_client = kaspad.start().await;
+
+    // Dropped while still connected.
+    let weak = {
+        let wrpc_client = kaspad.new_wrpc_client();
+        wrpc_client.connect(None).await.expect("wRPC client should connect");
+        let server_info = wrpc_client.get_server_info().await.expect("should get server info");
+        assert!(!server_info.server_version.is_empty(), "server version should not be empty");
+        let weak = Arc::downgrade(wrpc_client.rpc_client());
+        assert!(weak.strong_count() > 0);
+        drop(wrpc_client);
+        weak
+    };
+    wait_dropped(weak, "client state should be freed after dropping a connected client").await;
+
+    // Dropped after an explicit disconnect().
+    let weak = {
+        let wrpc_client = kaspad.new_wrpc_client();
+        wrpc_client.connect(None).await.expect("wRPC client should connect");
+        wrpc_client.disconnect().await.expect("wRPC client should disconnect");
+        let weak = Arc::downgrade(wrpc_client.rpc_client());
+        drop(wrpc_client);
+        weak
+    };
+    wait_dropped(weak, "client state should be freed after dropping a disconnected client").await;
+
+    // Dropped after stop() without disconnect(): the connection is closed anyway.
+    let (ctl, weak) = {
+        let wrpc_client = kaspad.new_wrpc_client();
+        wrpc_client.connect(None).await.expect("wRPC client should connect");
+        wrpc_client.stop().await.expect("wRPC client should stop");
+        assert!(wrpc_client.is_connected(), "the client should still be connected after stop()");
+        let ctl = wrpc_client.ctl_multiplexer().channel();
+        let weak = Arc::downgrade(wrpc_client.rpc_client());
+        drop(wrpc_client);
+        (ctl, weak)
+    };
+    let event = tokio::time::timeout(Duration::from_secs(10), ctl.recv())
+        .await
+        .expect("no ctl event after dropping a stopped client")
+        .unwrap();
+    assert_eq!(format!("{event:?}"), "Disconnect", "the connection should be closed after dropping a stopped client");
+    wait_dropped(weak, "client state should be freed after dropping a stopped client").await;
+
+    // Dropped after stop() and start().
+    let weak = {
+        let wrpc_client = kaspad.new_wrpc_client();
+        wrpc_client.connect(None).await.expect("wRPC client should connect");
+        wrpc_client.stop().await.expect("wRPC client should stop");
+        wrpc_client.start().await.expect("wRPC client should start");
+        let weak = Arc::downgrade(wrpc_client.rpc_client());
+        drop(wrpc_client);
+        weak
+    };
+    wait_dropped(weak, "client state should be freed after dropping a restarted client").await;
+
+    // Connected through connect_as_task(), then dropped.
+    let (ctl, weak) = {
+        let wrpc_client = kaspad.new_wrpc_client();
+        wrpc_client.connect_as_task().expect("wRPC client should start connecting");
+        async fn connected(client: &kaspa_wrpc_client::KaspaRpcClient) -> bool {
+            client.is_connected()
+        }
+        let probe = &wrpc_client;
+        wait_for(50, 200, move || Box::pin(connected(probe)), "the client should connect").await;
+        let ctl = wrpc_client.ctl_multiplexer().channel();
+        let weak = Arc::downgrade(wrpc_client.rpc_client());
+        drop(wrpc_client);
+        (ctl, weak)
+    };
+    let event = tokio::time::timeout(Duration::from_secs(10), ctl.recv())
+        .await
+        .expect("no ctl event after dropping a client connected as a task")
+        .unwrap();
+    assert_eq!(format!("{event:?}"), "Disconnect", "the connection should be closed after dropping a client connected as a task");
+    wait_dropped(weak, "client state should be freed after dropping a client connected as a task").await;
+
+    kaspad.shutdown();
+}
+
+/// Dropping a connected `KaspaRpcClient` outside of an async runtime neither panics nor leaks the
+/// client state.
+#[test]
+fn wrpc_client_drop_outside_runtime_test() {
+    init_allocator_with_default_settings();
+
+    let daemon_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (mut kaspad, _grpc_client) = daemon_runtime.block_on(async {
+        let mut kaspad = Daemon::new_random(10);
+        let grpc_client = kaspad.start().await;
+        (kaspad, grpc_client)
+    });
+
+    // Connected on a runtime that is dropped before the client.
+    let weak = {
+        let client_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let wrpc_client = client_runtime.block_on(async {
+            let wrpc_client = kaspad.new_wrpc_client();
+            wrpc_client.connect(None).await.expect("wRPC client should connect");
+            wrpc_client
+        });
+        let weak = Arc::downgrade(wrpc_client.rpc_client());
+        drop(client_runtime);
+        drop(wrpc_client);
+        weak
+    };
+    assert_eq!(weak.strong_count(), 0, "client state should be freed when dropped outside of a runtime");
+
+    kaspad.shutdown();
+}
+
+/// A wRPC client reconnects once the server is back and signals the reconnect. Subscribing again on
+/// the reconnected client, as applications do on the connect signal, resumes block notifications.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_wrpc_client_reconnect_test() {
+    use crate::common::utils::{expect_block_added, mine_block_alone, mine_until_block_added, wait_for};
+    use kaspa_notify::{
+        connection::{ChannelConnection, ChannelType},
+        scope::Scope,
+    };
+
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("info,kaspa_wrpc_client=trace");
+
+    let args = Args { simnet: true, enable_unsynced_mining: true, disable_upnp: true, ..Default::default() };
+    let mut kaspad = Daemon::new_random_with_args(args, 10);
+    let submitter = kaspad.start().await;
+    let pay_address = Address::new(kaspad.network.into(), kaspa_addresses::Version::PubKey, &[0; 32]);
+    let wrpc_client = kaspad.new_wrpc_client();
+    wrpc_client.connect(None).await.expect("wRPC client should connect");
+    let (sender, block_added) = async_channel::unbounded();
+    let connection = ChannelConnection::new("reconnect", sender, ChannelType::Closable);
+    let listener_id = wrpc_client.register_new_listener(connection);
+    wrpc_client.start_notify(listener_id, Scope::BlockAdded(BlockAddedScope {})).await.expect("should subscribe");
+    let ctl = wrpc_client.ctl_multiplexer().channel();
+
+    async fn connected(client: &kaspa_wrpc_client::KaspaRpcClient) -> bool {
+        client.is_connected()
+    }
+    async fn disconnected(client: &kaspa_wrpc_client::KaspaRpcClient) -> bool {
+        !client.is_connected()
+    }
+
+    mine_until_block_added(pay_address.clone(), &submitter, &block_added).await;
+    expect_block_added(mine_block_alone(pay_address.clone(), &submitter).await, &block_added).await;
+
+    // Restart the daemon on the same ports.
+    let client_manager = kaspad.client_manager();
+    kaspad.shutdown();
+    drop(kaspad);
+    let probe = &wrpc_client;
+    wait_for(50, 200, move || Box::pin(disconnected(probe)), "the client should notice the shutdown").await;
+    let mut kaspad = Daemon::with_manager(client_manager, 10);
+    let submitter = kaspad.start().await;
+    let probe = &wrpc_client;
+    wait_for(50, 400, move || Box::pin(connected(probe)), "the client should reconnect").await;
+
+    // The lost connection is signalled, then the reconnect.
+    loop {
+        let event =
+            tokio::time::timeout(Duration::from_secs(10), ctl.recv()).await.expect("the reconnect should be signalled").unwrap();
+        if format!("{event:?}") == "Connect" {
+            break;
+        }
+        assert_eq!(format!("{event:?}"), "Disconnect", "unexpected ctl event before the reconnect");
+    }
+    assert!(wrpc_client.rpc_ctl().is_connected(), "the reconnect should be signalled on the rpc ctl");
+
+    // The wRPC client does not renew subscriptions by itself. Applications drop the listener of the
+    // lost connection and subscribe again with a new one, as the notifier only forwards to the server
+    // the scope compounded over all of its listeners.
+    wrpc_client.unregister_listener(listener_id).await.expect("should unregister the listener of the lost connection");
+    let (sender, block_added) = async_channel::unbounded();
+    let connection = ChannelConnection::new("resubscribe", sender, ChannelType::Closable);
+    let listener_id = wrpc_client.register_new_listener(connection);
+    wrpc_client.start_notify(listener_id, Scope::BlockAdded(BlockAddedScope {})).await.expect("should resubscribe");
+    mine_until_block_added(pay_address.clone(), &submitter, &block_added).await;
+    expect_block_added(mine_block_alone(pay_address.clone(), &submitter).await, &block_added).await;
+
+    wrpc_client.disconnect().await.expect("wRPC client should disconnect");
+    kaspad.shutdown();
 }

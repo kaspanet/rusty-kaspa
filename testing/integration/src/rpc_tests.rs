@@ -1181,3 +1181,204 @@ fn verify_lane_proof_locally(header: &Header, lane_key: Hash, response: &GetSeqC
     )
     .expect("verify_smt_metadata");
 }
+
+/// Connects a client to the daemon. The client state is the sole owner of its connection counters, so
+/// the returned future completes once the state is dropped.
+async fn drop_test_grpc_client(
+    daemon: &Daemon,
+    notification_mode: kaspa_rpc_core::notify::mode::NotificationMode,
+    reconnect: bool,
+    panic_message: &'static str,
+) -> (kaspa_grpc_client::GrpcClient, impl std::future::Future<Output = ()> + use<>) {
+    let counters = Default::default();
+    let weak = Arc::downgrade(&counters);
+    let client = kaspa_grpc_client::GrpcClient::connect_with_args(
+        notification_mode,
+        format!("grpc://localhost:{}", daemon.rpc_port),
+        Some(daemon.context.clone()),
+        reconnect,
+        None,
+        false,
+        Some(500_000),
+        counters,
+    )
+    .await
+    .unwrap();
+    (client, crate::common::utils::wait_dropped(weak, panic_message))
+}
+
+/// Dropping the last `GrpcClient` handle frees the client state: while still connected, in both
+/// notification modes, after `disconnect()` with or without `join()`, and with automatic
+/// reconnection enabled once the connection was lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn grpc_client_drop_test() {
+    use kaspa_rpc_core::notify::mode::NotificationMode;
+
+    kaspa_alloc::init_allocator_with_default_settings();
+
+    let mut daemon = Daemon::new_random(fd_budget::test_limit());
+    let _keep_alive = daemon.start().await;
+
+    for (notification_mode, started, disconnected, joined, panic_message) in [
+        (
+            NotificationMode::MultiListeners,
+            true,
+            false,
+            false,
+            "client state should be freed after dropping a started multi-listener client",
+        ),
+        (
+            NotificationMode::MultiListeners,
+            true,
+            true,
+            false,
+            "client state should be freed after dropping a multi-listener client after disconnect() without join()",
+        ),
+        (
+            NotificationMode::MultiListeners,
+            true,
+            true,
+            true,
+            "client state should be freed after dropping a multi-listener client after disconnect() and join()",
+        ),
+        (NotificationMode::Direct, false, false, false, "client state should be freed after dropping a connected direct-mode client"),
+        (
+            NotificationMode::Direct,
+            false,
+            true,
+            false,
+            "client state should be freed after dropping a direct-mode client after disconnect()",
+        ),
+    ] {
+        let (client, freed) = drop_test_grpc_client(&daemon, notification_mode, false, panic_message).await;
+        if started {
+            client.start(None).await;
+        }
+        if disconnected {
+            client.disconnect().await.unwrap();
+        }
+        if joined {
+            client.join().await.unwrap();
+        }
+        drop(client);
+        freed.await;
+    }
+
+    // Multi-listener mode with reconnection, dropped after the connection was lost.
+    let (client, freed) = drop_test_grpc_client(
+        &daemon,
+        NotificationMode::MultiListeners,
+        true,
+        "client state should be freed after dropping a reconnecting client",
+    )
+    .await;
+    client.start(None).await;
+    daemon.shutdown();
+    async fn disconnected(client: &kaspa_grpc_client::GrpcClient) -> bool {
+        !client.is_connected()
+    }
+    let probe = &client;
+    crate::common::utils::wait_for(50, 200, move || Box::pin(disconnected(probe)), "the client should notice the lost connection")
+        .await;
+    drop(client);
+    freed.await;
+}
+
+/// Dropping a started `GrpcClient` outside of an async runtime neither panics nor leaks the client state.
+#[test]
+fn grpc_client_drop_outside_runtime_test() {
+    use kaspa_rpc_core::notify::mode::NotificationMode;
+
+    kaspa_alloc::init_allocator_with_default_settings();
+
+    let daemon_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let (mut daemon, _keep_alive) = daemon_runtime.block_on(async {
+        let mut daemon = Daemon::new_random(fd_budget::test_limit());
+        let keep_alive = daemon.start().await;
+        (daemon, keep_alive)
+    });
+
+    // Started on a runtime that is dropped before the client.
+    let (client, freed) = {
+        let client_runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let (client, freed) = client_runtime.block_on(async {
+            let (client, freed) = drop_test_grpc_client(
+                &daemon,
+                NotificationMode::MultiListeners,
+                false,
+                "client state should be freed when dropped outside of a runtime",
+            )
+            .await;
+            client.start(None).await;
+            (client, freed)
+        });
+        drop(client_runtime);
+        (client, freed)
+    };
+    drop(client);
+    daemon_runtime.block_on(freed);
+
+    daemon.shutdown();
+}
+
+/// A gRPC client with automatic reconnection reconnects once the server is back, and its
+/// subscriptions are renewed: block notifications resume without subscribing again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn grpc_client_reconnect_test() {
+    use crate::common::utils::{expect_block_added, mine_block_alone, mine_until_block_added, wait_for};
+    use kaspa_rpc_core::notify::mode::NotificationMode;
+
+    kaspa_alloc::init_allocator_with_default_settings();
+
+    let args = Args { simnet: true, enable_unsynced_mining: true, disable_upnp: true, ..Default::default() };
+    let fd_total_budget = fd_budget::test_limit();
+    let mut daemon = Daemon::new_random_with_args(args, fd_total_budget);
+    let submitter = daemon.start().await;
+    let pay_address = Address::new(daemon.network.into(), Version::PubKey, &[0; 32]);
+    let client = kaspa_grpc_client::GrpcClient::connect_with_args(
+        NotificationMode::MultiListeners,
+        format!("grpc://localhost:{}", daemon.rpc_port),
+        Some(daemon.context.clone()),
+        true,
+        None,
+        false,
+        Some(500_000),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    client.start(None).await;
+    let (sender, block_added) = async_channel::unbounded();
+    let connection = ChannelConnection::new("reconnect", sender, ChannelType::Closable);
+    let listener_id = client.register_new_listener(connection);
+    client.start_notify(listener_id, Scope::BlockAdded(BlockAddedScope {})).await.unwrap();
+
+    async fn connected(client: &kaspa_grpc_client::GrpcClient) -> bool {
+        client.is_connected()
+    }
+    async fn disconnected(client: &kaspa_grpc_client::GrpcClient) -> bool {
+        !client.is_connected()
+    }
+
+    mine_until_block_added(pay_address.clone(), &submitter, &block_added).await;
+    expect_block_added(mine_block_alone(pay_address.clone(), &submitter).await, &block_added).await;
+
+    // Restart the daemon on the same ports.
+    let client_manager = daemon.client_manager();
+    daemon.shutdown();
+    drop(daemon);
+    let probe = &client;
+    wait_for(50, 200, move || Box::pin(disconnected(probe)), "the client should notice the shutdown").await;
+    let mut daemon = Daemon::with_manager(client_manager, fd_total_budget);
+    let submitter = daemon.start().await;
+    let probe = &client;
+    wait_for(50, 400, move || Box::pin(connected(probe)), "the client should reconnect").await;
+
+    // Subscribed again by the reconnect: no new start_notify() call.
+    mine_until_block_added(pay_address.clone(), &submitter, &block_added).await;
+    expect_block_added(mine_block_alone(pay_address.clone(), &submitter).await, &block_added).await;
+
+    client.disconnect().await.unwrap();
+    client.join().await.unwrap();
+    daemon.shutdown();
+}
