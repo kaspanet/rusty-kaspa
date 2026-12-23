@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../..",
+    "crate_root": "src/lib.rs",
+    "crate_name": "kaspa_field_math",
+    "crate_type": "lib",
+    "panic": "unwind",
+    "overflow_checks": false,
+    "edition": "2024",
+    "target": "x86_64-unknown-linux-gnu",
+    "cfg": [],
+    "env": {},
+    "source_files": [
+      "src/lib.rs"
+    ]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": [
+      "reduction_index"
+    ]
+  },
+  "proof": {
+    "source_root": ".",
+    "specification": "Spec.specs",
+    "theorem": "Proof.verify",
+    "sources": [
+      {
+        "module": "Proof",
+        "path": "Proof.lean",
+        "role": "proof"
+      },
+      {
+        "module": "Spec",
+        "path": "Spec.lean",
+        "role": "specification"
+      }
+    ]
+  }
+}
