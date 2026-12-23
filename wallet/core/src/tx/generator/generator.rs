@@ -889,13 +889,14 @@ impl Generator {
         // TODO: Use exact consensus storage mass for the finalized candidate before deciding
         // whether to retry with another UTXO or reject the transaction.
         let MassDisposition { transaction_mass, storage_mass, transaction_fees, absorb_change_to_fees } =
-            match self.calculate_mass(stage, data, final_transaction.value_with_priority_fee) {
+            match self.calculate_mass(stage, data, final_transaction.value_with_priority_fee, false) {
                 Ok(mass_disposition) => mass_disposition,
                 Err(err @ Error::StorageMassExceedsMaximumTransactionMass { .. }) => {
                     if self.has_utxo_entries(context, stage) {
                         return Ok(None);
                     }
-                    return Err(err);
+                    // no more inputs to add to the change, retry with a tiny change absorbed to fees
+                    self.calculate_mass(stage, data, final_transaction.value_with_priority_fee, true).map_err(|_| err)?
                 }
                 Err(err) => return Err(err),
             };
@@ -976,7 +977,18 @@ impl Generator {
         }
     }
 
-    fn calculate_mass(&self, stage: &Stage, data: &Data, transaction_target_value: u64) -> Result<MassDisposition> {
+    /// Calculates the mass and fees of the candidate transaction and decides whether its change is kept or absorbed to fees.
+    ///
+    /// With `absorb_tiny_change`, sender-paid change above the dust threshold is also absorbed if the storage mass of
+    /// the change output alone exceeds the standard limit (below 0.02 KAS). Larger change must never be absorbed by this
+    /// rule, otherwise a transaction that is too heavy because of its other outputs would burn it as fees.
+    fn calculate_mass(
+        &self,
+        stage: &Stage,
+        data: &Data,
+        transaction_target_value: u64,
+        absorb_tiny_change: bool,
+    ) -> Result<MassDisposition> {
         let calc = &self.inner.mass_calculator;
 
         let mut absorb_change_to_fees = false;
@@ -1021,7 +1033,11 @@ impl Generator {
             // calculate for final transaction boundaries
             let change_value = data.aggregate_input_value - transaction_target_value;
 
-            if self.inner.mass_calculator.is_dust(change_value) {
+            if calc.is_dust(change_value)
+                || (absorb_tiny_change
+                    && self.inner.final_transaction_priority_fee.sender_pays()
+                    && calc.calc_storage_mass_output_harmonic_single(change_value) > MAXIMUM_STANDARD_TRANSACTION_MASS)
+            {
                 absorb_change_to_fees = true;
                 self.calc_storage_mass(data, self.inner.final_transaction_outputs_harmonic)
             } else {
