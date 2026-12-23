@@ -53,7 +53,7 @@ fn modulus_byte_len(p: &[u8]) -> Option<usize> {
 /// Arithmetic with large numbers needs more time than arithmetic with small numbers.
 /// Therefore, the price must increase with the size of the modulus. Given that we operate
 /// on limbs, it makes sense to define the price based on the number of limbs of the modulus.
-/// 
+///
 /// This function defines a pricing model derived empirically with roughly a 10% error.
 fn price(numbers: [u64; 3], limbs: u64) -> u128 {
     let l = limbs as u128;
@@ -153,7 +153,7 @@ trait Base {
 }
 
 /// The arithmetic in Z_p. `Uint<N>` is the integer size.
-/// crypto-bigint does the arithmetic in Montgomery form. 
+/// crypto-bigint does the arithmetic in Montgomery form.
 struct Mont<const N: usize> {
     params: DynResidueParams<N>,
     width: usize,
@@ -337,6 +337,14 @@ impl<B: Base> Tower<B> {
         let ((ta, da), (tb, db)) = (self.level(a.len())?, self.level(b.len())?);
         let (t, n) = (ta.max(tb), da.max(db));
         let (mut x, mut y) = (self.decode(a)?, self.decode(b)?);
+        if matches!(op, FieldOp::Mul) && t != 0 && ta.min(tb) == 0 {
+            // A base scalar multiplies each coefficient without polynomial reduction.
+            let (scalar, extension) = if ta == 0 { (&x[0], &mut y) } else { (&y[0], &mut x) };
+            for coefficient in extension.iter_mut() {
+                *coefficient = self.base.mul(coefficient, scalar);
+            }
+            return Ok(self.encode(extension));
+        }
         // [HAC 2.210], [HAC 2.211] The higher level contains the lower level. An element of the lower level is a
         // constant polynomial. Thus, set its other coefficients to 0. Stwo does the same for M31:
         // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/mod.rs:404-408.
@@ -500,6 +508,37 @@ mod tests {
         assert!(f.apply(FieldOp::Add, &[0u8; 12], &enc(&[1])).is_err());
         assert!(Field::define(&[1], &[]).is_err());
         assert!(Field::define(&P.to_le_bytes(), &[2, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn mixed_scalar_mul_matches_padded_operands() {
+        let f = m31_tower();
+        let mul = |a: &[u8], b: &[u8]| f.apply(FieldOp::Mul, a, b).unwrap();
+        let coefficients = [1 << 30, P - 1, 0, 2];
+        for degree in [2, 4] {
+            let extension = enc(&coefficients[..degree]);
+            for value in [0, 1, 3, P - 1] {
+                let scalar = enc(&[value]);
+                let mut padded = scalar.clone();
+                padded.resize(extension.len(), 0);
+                assert_eq!(mul(&scalar, &extension), mul(&padded, &extension));
+                assert_eq!(mul(&extension, &scalar), mul(&extension, &padded));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_scalar_mul_rejects_invalid_operands() {
+        let f = m31_tower();
+        for (scalar, extension, reason) in [
+            (enc(&[P]), enc(&[1, 2]), "field element is not canonical"),
+            (enc(&[0]), enc(&[1, 2, 3, P]), "field element is not canonical"),
+            (enc(&[P]), enc(&[1, 2, 3]), "operand width does not match the defined field"),
+        ] {
+            let expected = Err(TxScriptError::InvalidState(reason.to_string()));
+            assert_eq!(f.apply(FieldOp::Mul, &scalar, &extension), expected);
+            assert_eq!(f.apply(FieldOp::Mul, &extension, &scalar), expected);
+        }
     }
 
     fn width_of(p: &BigUint) -> usize {
