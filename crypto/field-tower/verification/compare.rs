@@ -51,7 +51,7 @@ impl<'a> TowerPair<'a> {
         Self { descriptor, original, concrete }
     }
 
-    fn compare_mul(&self, a: &[u8], b: &[u8]) {
+    fn compare_mul(&mut self, a: &[u8], b: &[u8]) {
         let descriptor = self.descriptor;
         let original = self
             .original
@@ -73,7 +73,7 @@ fn quadratic_comparisons() -> [u64; 3] {
     for r0 in 0..17 {
         for r1 in 0..17 {
             let descriptor = [2, r0, r1];
-            let towers = TowerPair::new(&descriptor);
+            let mut towers = TowerPair::new(&descriptor);
             let nonzero_terms = usize::from(r0 != 0) + usize::from(r1 != 0);
             for a in &operands {
                 for b in &operands {
@@ -107,7 +107,7 @@ fn tower_comparisons() -> u64 {
     let mut state = 0x6479_f195_8b0e_2119;
     let mut comparisons = 0;
     for &(descriptor, widths) in towers {
-        let tower = TowerPair::new(descriptor);
+        let mut tower = TowerPair::new(descriptor);
         for &left_width in widths {
             for &right_width in widths {
                 tower.compare_mul(&vec![0; left_width], &vec![16; right_width]);

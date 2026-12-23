@@ -114,7 +114,7 @@ const CHAIN_UNITS_PER_BLOCK: [u64; 4] = [1200, 900, 800, 1100];
 
 fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
     let [a, b] = vm.dstack.pop_raw()?;
-    let field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
+    let mut field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
     vm.consume_script_units(ScriptUnits(field.units(op, a.len().max(b.len()))?))?;
     let out = field.apply(op, &a, &b)?;
     vm.field = Some(field);

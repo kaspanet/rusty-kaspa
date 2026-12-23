@@ -25,7 +25,6 @@ ark-serialize.workspace = true
 ark-snark.workspace = true
 blake2.workspace = true
 blake2b_simd.workspace = true
-crypto-bigint.workspace = true
 blake3.workspace = true
 borsh.workspace = true
 cfg-if.workspace = true
@@ -48,6 +47,7 @@ risc0-binfmt.workspace = true
 kaspa-r0-recursion-legacy.workspace = true
 risc0-core.workspace = true
 risc0-zkp.workspace = true
+ruint.workspace = true
 secp256k1 = { workspace = true, features = ["std", "global-context", "rand-std", "serde"] }
 serde-wasm-bindgen.workspace = true
 serde.workspace = true
