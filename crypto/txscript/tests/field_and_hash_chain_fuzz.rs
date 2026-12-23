@@ -210,37 +210,60 @@ fn run(script: &[u8], limit: u64) -> (Result<(), TxScriptError>, u64) {
 
 #[test]
 fn field_definition_charges_before_validation() {
-    let mut script = vec![];
-    push(&mut script, &[3, 0]);
-    push(&mut script, &[2, 0, 0, 0, 0]);
-    script.push(OpFieldDefine);
+    let mut padded = vec![0; 17];
+    padded[0] = 3;
+    for (modulus, expected) in
+        [(vec![], 5 * 500), (vec![3, 0], 6_000 + 3 * 525), (padded, 96_000 + 900), (vec![0xff; 513], 25_350_000 + 106_125)]
+    {
+        let mut script = vec![];
+        push(&mut script, &modulus);
+        push(&mut script, &[2, 0, 0, 0, 0]);
+        script.push(OpFieldDefine);
 
-    let expected = 6_000 + 3 * 525;
-    let (result, used) = run(&script, expected);
-    assert!(matches!(result, Err(TxScriptError::InvalidState(_))));
-    assert_eq!(used, expected);
-    assert_eq!(run(&script, expected - 1).0, Err(TxScriptError::ExceededCommittedScriptUnits { used: expected, limit: expected - 1 }));
+        let (result, used) = run(&script, expected);
+        assert!(matches!(result, Err(TxScriptError::InvalidState(_))), "width {}", modulus.len());
+        assert_eq!(used, expected, "width {}", modulus.len());
+        assert_eq!(
+            run(&script, expected - 1).0,
+            Err(TxScriptError::ExceededCommittedScriptUnits { used: expected, limit: expected - 1 })
+        );
+    }
 }
 
 #[test]
-fn field_arithmetic_charges_actual_modulus_width() {
-    // p = 2^128. Coefficients use 17 bytes, and the price uses 3 limbs.
-    let mut modulus = [0; 17];
-    modulus[16] = 1;
-    let mut largest = [0xff; 17];
-    largest[16] = 0;
-    let mut script = vec![];
-    push(&mut script, &modulus);
-    push(&mut script, &[]);
-    script.push(OpFieldDefine);
-    push(&mut script, &largest);
-    push(&mut script, &largest);
-    script.push(OpFieldMul);
+fn field_arithmetic_charges_backend_limbs_at_width_boundaries() {
+    for (min_width, max_width, define_units, mul_units) in [
+        (1, 8, 6_000, 1_827),
+        (9, 16, 24_000, 2_182),
+        (17, 32, 96_000, 3_372),
+        (33, 64, 384_000, 7_672),
+        (65, 128, 1_536_000, 23_952),
+        (129, 256, 6_144_000, 87_232),
+        (257, 512, 24_576_000, 336_672),
+    ] {
+        for width in [min_width, max_width] {
+            let mut modulus = vec![0; width];
+            modulus[width - 1] = 2;
+            let mut largest = vec![0xff; width];
+            largest[width - 1] = 1;
+            let mut script = vec![];
+            push(&mut script, &modulus);
+            push(&mut script, &[]);
+            script.push(OpFieldDefine);
+            push(&mut script, &largest);
+            push(&mut script, &largest);
+            script.push(OpFieldMul);
 
-    // In addition to the opcode fees, the VM charges for the 17-byte result.
-    let expected = 54_000 + 2_697 + 17;
-    assert_eq!(run(&script, expected), (Ok(()), expected));
-    assert_eq!(run(&script, expected - 1).0, Err(TxScriptError::ExceededCommittedScriptUnits { used: expected, limit: expected - 1 }));
+            // The VM separately charges for the output using the encoded coefficient width.
+            let expected = define_units + mul_units + width as u64;
+            assert_eq!(run(&script, expected), (Ok(()), expected), "width {width}");
+            assert_eq!(
+                run(&script, expected - 1).0,
+                Err(TxScriptError::ExceededCommittedScriptUnits { used: expected, limit: expected - 1 }),
+                "width {width}"
+            );
+        }
+    }
 }
 
 #[test]

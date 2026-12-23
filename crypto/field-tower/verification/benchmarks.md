@@ -1,6 +1,6 @@
 # Field tower performance on the 70-query STWO proof
 
-This report records the port before the opcode rules changed. See the [backend pricing measurements](pricing.md) for the current rules and the comparison with Ori’s charges.
+This report records the port before the opcode rules changed. See the [backend pricing measurements](pricing.md) for the current rules and the STWO replay’s script budget.
 
 The standalone Rust port took **37.9% less time for the single script** and **37.3% less for the 17-transaction replay** than the previous optimized Rust baseline. The port combines [Ori Newman’s multiply-accumulate approach](https://github.com/someone235/rusty-kaspa/blob/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src/field.rs#L220-L262) with the [standalone tower kernel](../src/lib.rs). Recursive calls accumulate `out += x * y` directly into the destination. Only high powers need scratch storage during reduction.
 

@@ -102,15 +102,16 @@ fn case(width: usize, degree: usize, odd: bool, preflight: bool) {
         descriptor.extend(random.element(width, 1 << level, top));
     }
 
-    let limbs = width.div_ceil(8) as u64;
+    let limbs = width.div_ceil(8).next_power_of_two() as u64;
     let square = limbs * limbs;
     let definition = 6_000 * square + descriptor.len().div_ceil(width) as u64 * (500 + 25 * square);
     // Each dense quadratic level schedules 4 convolution and 2 reduction products.
     let products = 6u64.pow(degree.ilog2());
     let multiplication = 1_020 + degree as u64 * (540 + 92 * limbs + 55 * square) + products * (72 + 23 * limbs + 25 * square);
     let output_bytes = (width * degree) as u64;
-    let iterations = ((LIMIT - 1 - definition) / (multiplication + output_bytes)).min(2_048);
-    assert!(iterations > 0);
+    // Over-budget rows are single-multiplication VM diagnostics with their full measured units in the CSV.
+    let remaining = (LIMIT - 1).saturating_sub(definition);
+    let iterations = (remaining / (multiplication + output_bytes)).clamp(1, 2_048);
     let push_units = output_bytes * iterations;
     let total_units = definition + multiplication * iterations + push_units;
     let mut script = Vec::new();

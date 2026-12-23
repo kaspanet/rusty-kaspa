@@ -15,7 +15,7 @@ use coefficients::Residues;
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // The prices were calibrated on the former Montgomery implementation using twice the measured operation time
 // at the rate established by one signature check.
-// L is the modulus byte width rounded up to 64-bit limbs. A price with [a, b, c] is a + b * L + c * L^2.
+// L is the number of 64-bit limbs in the selected backend. A price with [a, b, c] is a + b * L + c * L^2.
 
 // The price to prepare the modulus is this number times L^2.
 const DEFINE_UNITS_PER_SQUARE_LIMB: u64 = 6_000;
@@ -35,11 +35,7 @@ fn fail<T>(reason: &str) -> Result<T, TxScriptError> {
     Err(TxScriptError::InvalidState(reason.to_string()))
 }
 
-/// Arithmetic with large numbers needs more time than arithmetic with small numbers.
-/// Therefore, the price must increase with the size of the modulus. Given that we operate
-/// on limbs, it makes sense to define the price based on the number of limbs of the modulus.
-///
-/// The coefficients retain the former Montgomery calibration and apply it to the actual modulus width.
+/// Evaluates the inherited pricing polynomial at the backend's fixed limb count.
 fn price(numbers: [u64; 3], limbs: u64) -> u128 {
     let [constant, linear, quadratic] = numbers.map(u128::from);
     let l = u128::from(limbs);
@@ -48,6 +44,8 @@ fn price(numbers: [u64; 3], limbs: u64) -> u128 {
 
 macro_rules! sizes {
     ($($size:ident: $uint:ty),+) => {
+        const BACKEND_BYTE_WIDTHS: &[usize] = &[$((<$uint>::BITS as usize) / 8),+];
+
         enum Inner {
             $($size(Box<Tower<Residues<$uint>>>),)+
         }
@@ -87,10 +85,19 @@ macro_rules! sizes {
 
 sizes!(B64: u64, B128: U128, B256: U256, B512: U512, B1024: U1024, B2048: U2048, B4096: U4096);
 
+fn pricing_limbs(width: usize) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    // Widths above the largest backend are still charged using their encoded length.
+    let backend_width = BACKEND_BYTE_WIDTHS.iter().copied().find(|&limit| width <= limit).unwrap_or(width);
+    backend_width.div_ceil(8) as u64
+}
+
 impl Field {
     /// Computes the definition charge from the encoded lengths before validation.
     pub fn define_units(p: &[u8], levels_len: usize) -> u64 {
-        let limbs = p.len().div_ceil(8) as u64;
+        let limbs = pricing_limbs(p.len());
         let coefficients = levels_len.div_ceil(p.len().max(1)) as u128;
         let units = price([0, 0, DEFINE_UNITS_PER_SQUARE_LIMB], limbs)
             .saturating_add(coefficients.saturating_mul(price(COEFFICIENT_UNITS, limbs)));
@@ -105,7 +112,7 @@ struct Tower<B: ArithmeticBase> {
 
 impl<B: ArithmeticBase> Tower<B> {
     fn new(base: B, desc: &[u8]) -> Result<Self, TxScriptError> {
-        let limbs = base.width().div_ceil(8) as u64;
+        let limbs = pricing_limbs(base.width());
         let math = FieldTower::new(base, desc).map_err(field_error)?;
         Ok(Self { math, limbs })
     }
@@ -425,7 +432,7 @@ mod tests {
             }
             let bytes = p.to_bytes_le();
             let (mut field, mut big) = (Field::define(&bytes, &levels).unwrap(), Tower::new(BigBase(p.clone()), &levels).unwrap());
-            let limbs = p.bits().div_ceil(64);
+            let limbs = p.bits().div_ceil(64).next_power_of_two();
             assert_eq!(Field::define_units(&bytes, 0), DEFINE_UNITS_PER_SQUARE_LIMB * limbs * limbs, "p {p}");
             let edges = [BigUint::ZERO, one.clone(), p - 1u8];
             let pairs: &[(usize, usize)] = if small { &[(1, 1), (2, 2), (6, 6), (1, 6), (6, 2)] } else { &[(1, 1), (2, 2), (1, 2)] };
@@ -466,6 +473,7 @@ mod tests {
         assert_eq!(Field::define_units(&[], 5), 5 * 500);
         assert_eq!(Field::define_units(&[1], 5), 6_000 + 5 * 525);
         assert_eq!(Field::define_units(&[3, 0], 5), 6_000 + 3 * 525);
+        assert_eq!(Field::define_units(&[0; 17], 18), 96_000 + 2 * 900);
         assert_eq!(Field::define_units(&[0xff; 513], 514), 25_350_000 + 2 * 106_125);
         let saturated = (usize::MAX as u128 * 525 + 6_000).min(u64::MAX as u128) as u64;
         assert_eq!(Field::define_units(&[2], usize::MAX), saturated);
@@ -480,11 +488,11 @@ mod tests {
             (BigUint::from(P), 1_612, 1_827, 6_000),
             (two.pow(64) - 1u8, 1_612, 1_827, 6_000),
             (two.pow(64), 1_847, 2_182, 24_000),
-            (two.pow(128), 2_200, 2_697, 54_000),
+            (two.pow(128), 2_671, 3_372, 96_000),
             (two.pow(255) - 19u8, 2_671, 3_372, 96_000),
-            (BigUint::parse_bytes(BLS12_381_P, 16).unwrap(), 3_967, 5_202, 216_000),
-            (two.pow(385) + 1u8, 4_792, 6_357, 294_000),
-            (two.pow(768) + 1u8, 12_220, 16_647, 1_014_000),
+            (BigUint::parse_bytes(BLS12_381_P, 16).unwrap(), 5_735, 7_672, 384_000),
+            (two.pow(385) + 1u8, 5_735, 7_672, 384_000),
+            (two.pow(768) + 1u8, 17_527, 23_952, 1_536_000),
             (two.pow(4096) - 1u8, 246_871, 336_672, 24_576_000),
         ];
         for (p, add, mul, define) in cases {

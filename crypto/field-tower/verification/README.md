@@ -18,7 +18,7 @@ The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies
 
 The [Rust port](../src/lib.rs) adapts [Ori Newman’s implementation](https://github.com/someone235/rusty-kaspa/tree/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src).
 
-The opcode accepts minimally encoded little-endian moduli from 2 through $2^{4096}-1$, including even and composite values. Each base coefficient occupies the full byte width of the modulus. For $p=2$ each coefficient still takes one byte. The [pricing measurements](pricing.md) compare the charge based on the actual number of 64-bit limbs with the cost of each backend. See also the [70-query STWO benchmarks](benchmarks.md).
+The opcode accepts minimally encoded little-endian moduli from 2 through $2^{4096}-1$, including even and composite values. Each base coefficient occupies the full byte width of the modulus. For $p=2$ each coefficient still takes one byte. The [pricing measurements](pricing.md) compare charges based on the selected backend’s capacity in 64-bit limbs with the measured cost of execution. See also the [70-query STWO benchmarks](benchmarks.md).
 
 `Tower::apply` reuses coefficient buffers. For a mixed-width product, the narrower operand scales each matching block of the wider operand. For example, CM31 × QM31 takes two CM31 products. An equal-width call to `Tower::add_product` adds the product to the current output, so recursive calls can accumulate directly into their destination. At the top level, `apply` zeroes the destination first.
 
