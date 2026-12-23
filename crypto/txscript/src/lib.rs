@@ -2072,6 +2072,8 @@ mod tests {
 
     #[test]
     fn test_sphincs_plus_spends_p2sh_using_sighash_opcode() -> ScriptBuilderResult<()> {
+        let opcode_cost = ScriptUnits(385_000);
+        let compute_budget = ComputeBudget::checked_covering_script_units(opcode_cost + ScriptUnits(32 + 1)).unwrap();
         let signing_key = SigningKey::<Sha2_128s>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
         let public_key = signing_key.as_ref().to_bytes();
         let redeem_script = ScriptBuilder::new()
@@ -2089,7 +2091,7 @@ mod tests {
                 previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::default(), index: 0 },
                 signature_script: vec![],
                 sequence: 0,
-                compute_commit: ComputeBudget(20).into(),
+                compute_commit: compute_budget.into(),
             }],
             vec![TransactionOutput::new(10, spk.clone())],
             0,
@@ -2117,7 +2119,10 @@ mod tests {
         let budget = tx.inputs[0].compute_commit.allowed_script_units();
         assert_eq!(verify(&mut tx, &signature, budget)?, Ok(()));
         assert_eq!(p2sh_sig_scanner(&tx.inputs[0].signature_script, &spk), 1);
-        assert_match!(verify(&mut tx, &signature, ScriptUnits(199_999))?, Err(TxScriptError::ExceededCommittedScriptUnits { .. }));
+        assert_match!(
+            verify(&mut tx, &signature, opcode_cost - ScriptUnits(1))?,
+            Err(TxScriptError::ExceededCommittedScriptUnits { .. })
+        );
         signature[0] ^= 1;
         assert_eq!(verify(&mut tx, &signature, budget)?, Err(TxScriptError::EvalFalse));
         assert_eq!(verify(&mut tx, &signature[..signature.len() - 1], budget)?, Err(TxScriptError::InvalidSphincsPlusSignature));
@@ -2131,18 +2136,18 @@ mod tests {
         let cache = Cache::new(0);
         let reused_values = SigHashReusedValuesUnsync::new();
         for (parameter_set, cost) in [
-            (Sha2_128s, 200_000),
-            (Shake128s, 746_002),
-            (Sha2_128f, 563_535),
-            (Shake128f, 2_265_927),
-            (Sha2_192s, 350_030),
-            (Shake192s, 1_118_731),
-            (Sha2_192f, 920_159),
-            (Shake192f, 3_456_490),
-            (Sha2_256s, 492_072),
-            (Shake256s, 1_641_632),
-            (Sha2_256f, 986_094),
-            (Shake256f, 3_415_591),
+            (Sha2_128s, 385_000),
+            (Shake128s, 1_436_054),
+            (Sha2_128f, 1_084_805),
+            (Shake128f, 4_361_910),
+            (Sha2_192s, 673_808),
+            (Shake192s, 2_153_558),
+            (Sha2_192f, 1_771_307),
+            (Shake192f, 6_653_744),
+            (Sha2_256s, 947_239),
+            (Shake256s, 3_160_142),
+            (Sha2_256f, 1_898_231),
+            (Shake256f, 6_575_013),
         ] {
             let script = ScriptBuilder::new()
                 .add_data(&[])?

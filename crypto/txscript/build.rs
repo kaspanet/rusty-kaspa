@@ -11,6 +11,13 @@ fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/opcodes/wots_c_params.rs");
 
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    if matches!(target_os.as_str(), "linux" | "macos" | "windows") {
+        let version = env::var("DEP_OPENSSL_VERSION_NUMBER").expect("SLH-DSA verification requires OpenSSL");
+        let version = u64::from_str_radix(&version, 16).expect("openssl-sys must report a hexadecimal OpenSSL version");
+        assert!(version >= 0x3050_0000, "SLH-DSA verification requires OpenSSL 3.5 or newer");
+    }
+
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let mut output = BufWriter::new(File::create(out_dir.join("wots_c_hashers.rs"))?);
 
