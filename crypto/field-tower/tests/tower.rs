@@ -69,7 +69,7 @@ fn reuses_buffers_across_widths_and_decode_errors() {
 }
 
 #[test]
-fn accepts_a_tower_with_total_degree_above_one_byte() {
+fn accepts_degree_256_from_mixed_layers() {
     let mut descriptor = vec![2, 3, 0, 128];
     descriptor.extend([0; 256]);
     let mut tower = Tower::new(Mod17, &descriptor).unwrap();
@@ -77,4 +77,53 @@ fn accepts_a_tower_with_total_degree_above_one_byte() {
     let wide = [9; 256];
     assert_eq!(tower.operation_counts(FieldOp::Mul, wide.len()), Ok((256, 81_920)));
     assert_eq!(tower.apply(FieldOp::Mul, &[2], &wide).unwrap(), [1; 256]);
+}
+
+#[test]
+fn accepts_degree_255_in_one_layer() {
+    // x^255 = 1.
+    let mut descriptor = vec![255, 1];
+    descriptor.extend([0; 254]);
+    let mut tower = Tower::new(Mod17, &descriptor).unwrap();
+
+    let mut x = [0; 255];
+    x[1] = 1;
+    let mut highest = [0; 255];
+    highest[254] = 1;
+    let mut one = [0; 255];
+    one[0] = 1;
+    assert_eq!(tower.apply(FieldOp::Mul, &x, &highest).unwrap(), one);
+}
+
+#[test]
+fn accepts_eight_quadratic_layers_and_rejects_nine() {
+    // x_0² = 1 and x_i² = x_(i-1). The top generator x_7 satisfies x_7^256 = 1.
+    let mut descriptor = vec![];
+    for stride in [1, 2, 4, 8, 16, 32, 64, 128] {
+        descriptor.push(2);
+        let start = descriptor.len();
+        descriptor.resize(start + 2 * stride, 0);
+        descriptor[start + stride / 2] = 1;
+    }
+    let mut tower = Tower::new(Mod17, &descriptor).unwrap();
+
+    let mut generator = [0; 256];
+    generator[128] = 1;
+    let mut highest = [0; 256];
+    highest[255] = 1;
+    let mut one = [0; 256];
+    one[0] = 1;
+    assert_eq!(tower.operation_counts(FieldOp::Mul, 256), Ok((256, 5u128.pow(8))));
+    assert_eq!(tower.apply(FieldOp::Mul, &generator, &highest).unwrap(), one);
+
+    descriptor.push(2);
+    descriptor.extend([0; 512]);
+    assert!(matches!(Tower::new(Mod17, &descriptor), Err(TowerError::DegreeOverflow)));
+}
+
+#[test]
+fn rejects_degree_258_from_two_layers() {
+    let mut descriptor = vec![3, 0, 0, 0, 86];
+    descriptor.extend([0; 258]);
+    assert!(matches!(Tower::new(Mod17, &descriptor), Err(TowerError::DegreeOverflow)));
 }

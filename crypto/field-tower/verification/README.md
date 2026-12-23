@@ -16,7 +16,9 @@ The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies
 
 ## How the optimized kernel works
 
-The [Rust port](../src/lib.rs) adapts [Ori Newman’s implementation](https://github.com/someone235/rusty-kaspa/tree/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src). It preserves the previous opcode rules for odd moduli, redundant high zero bytes, degree limits and pricing. The cost constants still come from the original Montgomery implementation. See [the 70-query proof and field benchmarks](benchmarks.md) for measured performance. Validating the pricing schedule across the full input range remains separate work.
+The [Rust port](../src/lib.rs) adapts [Ori Newman’s implementation](https://github.com/someone235/rusty-kaspa/tree/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src).
+
+The opcode accepts minimally encoded little-endian moduli from 2 through $2^{4096}-1$, including even and composite values. Each base coefficient occupies the full byte width of the modulus. For $p=2$ each coefficient still takes one byte. The [pricing measurements](pricing.md) compare the charge based on the actual number of 64-bit limbs with the cost of each backend. See also the [70-query STWO benchmarks](benchmarks.md).
 
 `Tower::apply` reuses coefficient buffers. For a mixed-width product, the narrower operand scales each matching block of the wider operand. For example, CM31 × QM31 takes two CM31 products. An equal-width call to `Tower::add_product` adds the product to the current output, so recursive calls can accumulate directly into their destination. At the top level, `apply` zeroes the destination first.
 
@@ -60,7 +62,7 @@ For example, the [QM31 fixture](../../txscript/src/field.rs) uses $p = 2^{31}-1$
 
 Lean [derives both equations from the decoded descriptor](TowerExamples.lean). At the top level, `[a,b,c,d]` denotes $(a+bi)+(c+di)u$. Promoting `[a,b]` to `[a,b,0,0]` preserves its value.
 
-- [Shape](TowerShape.lean) tracks the degree range 2 through 255, proves width grows at least as $2^{\mathrm{depth}}$ and shows that operand width identifies at most one level of a valid tower.
+- [Shape](TowerShape.lean) tracks the per-level degree range 2 through 255, proves width grows at least as $2^{\mathrm{depth}}$ and shows that operand width identifies at most one level of a valid tower. Rust additionally caps the product of the degrees at 256, so at most eight quadratic levels fit. The Lean model also covers larger towers.
 - [Blocks](TowerBlocks.lean) and [descriptors](TowerDescriptor.lean) prove that flat, low-first coefficients round-trip through a valid tower. [Sparse storage](TowerSparse.lean) keeps strictly increasing, in-range indices and recovers every omitted zero block.
 - [Evaluation](TowerModel.lean) interprets each layer over an arbitrary commutative target ring satisfying all the relations. Padding with zeros preserves evaluation across any number of levels.
 - [The quotient](TowerQuotient.lean) identifies two expressions when they agree in every such model. This includes models in extension rings, so the generators need not be roots in the base ring. [Encoding](TowerEncoding.lean) connects flat vectors to expressions in this quotient.
@@ -95,7 +97,7 @@ The mathematical algorithm uses dense coefficient lists and unbounded natural nu
 
 For the [selected Rust helper](index/request.json), Anneal generates a Lean representation of the captured Rust code and the claim to check. The repository supplies the [specification](index/Spec.lean) and [proof](index/Proof.lean). Connecting the full Rust implementation to the mathematical product theorem is a separate proof obligation.
 
-The selected proof shows that the actual Rust `reduction_index` returns the natural number `m - k + i`, strictly below `m`, under the stated bounds. The selected run verified one of 21 Rust bodies and replayed 3,116 declarations with no proof placeholders. It relies on Anneal’s pinned compiler capture and experimental MIR semantics.
+The selected proof shows that the actual Rust `reduction_index` returns the natural number `m - k + i`, strictly below `m`, under the stated bounds. The selected run verified one of 23 Rust bodies and replayed 3,116 declarations with no proof placeholders. It relies on Anneal’s pinned compiler capture and experimental MIR semantics.
 
 The [request](index/request.json) uses the scalar profile with runtime overflow checks **off**. The workspace release profile enables them. Lean separately proves both intermediate values fit in 64 bits under the same bounds. Verifying the checked build and showing that every call supplies valid inputs remain open.
 

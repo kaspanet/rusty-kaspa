@@ -91,5 +91,10 @@ name = "pricing"
 path = "benches/pricing.rs"
 harness = false
 
+[[bench]]
+name = "field_pricing"
+path = "benches/field_pricing.rs"
+harness = false
+
 [lints]
 workspace = true

@@ -43,9 +43,13 @@ pub trait Base {
     }
 }
 
+/// Maximum total degree of a tower over its base ring.
+pub const MAX_DEGREE: usize = 256;
+
 /// Errors in a tower descriptor or encoded operands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TowerError {
+    /// The product of the extension degrees exceeds [`MAX_DEGREE`].
     DegreeOverflow,
     MalformedExtension,
     NonCanonicalElement,
@@ -81,6 +85,7 @@ pub struct Tower<B, E> {
 impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
     /// Defines a tower from a descriptor. Each level starts with a one-byte degree followed by
     /// the coefficients of its reduction polynomial, in increasing order of power.
+    /// The product of the level degrees must be at most [`MAX_DEGREE`].
     pub fn new(base: B, mut desc: &[u8]) -> Result<Self, TowerError> {
         let mut levels = vec![];
         let mut index = vec![];
@@ -96,7 +101,7 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
             // [HAC 2.207] The degree of the new level over Z_p is `degree` * k.
             // r(x) has the same byte length as an element of the new level.
             let k = *k as usize;
-            let next = degree.checked_mul(k).ok_or(TowerError::DegreeOverflow)?;
+            let next = degree.checked_mul(k).filter(|&degree| degree <= MAX_DEGREE).ok_or(TowerError::DegreeOverflow)?;
             let len = next.saturating_mul(width);
             // [HAC §2.6.3] The degree k must be 2 or more. If k = 1, the new level is equal to the previous level.
             if k < 2 || rest.len() < len {

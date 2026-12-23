@@ -6,7 +6,7 @@
 
 use crate::TxScriptError;
 pub use kaspa_field_tower::FieldOp;
-use kaspa_field_tower::{Base as ArithmeticBase, Tower as FieldTower, TowerError};
+use kaspa_field_tower::{Base as ArithmeticBase, MAX_DEGREE, Tower as FieldTower, TowerError};
 use ruint::aliases::{U128, U256, U512, U1024, U2048, U4096};
 
 mod coefficients;
@@ -15,7 +15,7 @@ use coefficients::Residues;
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // The prices were calibrated on the former Montgomery implementation using twice the measured operation time
 // at the rate established by one signature check.
-// L is the integer size in 64-bit limbs. A price with the numbers [a, b, c] is a + b * L + c * L^2.
+// L is the modulus byte width rounded up to 64-bit limbs. A price with [a, b, c] is a + b * L + c * L^2.
 
 // The price to prepare the modulus is this number times L^2.
 const DEFINE_UNITS_PER_SQUARE_LIMB: u64 = 6_000;
@@ -35,21 +35,15 @@ fn fail<T>(reason: &str) -> Result<T, TxScriptError> {
     Err(TxScriptError::InvalidState(reason.to_string()))
 }
 
-/// [HAC 2.113] Z_p is the set of the integers 0 to p-1 with arithmetic modulo p. The modulus p can be composite.
-/// Keep the field opcode requirement that p be odd and greater than 1.
-fn modulus_byte_len(p: &[u8]) -> Option<usize> {
-    let len = p.iter().rposition(|b| *b != 0)? + 1; // Compute the byte length of the modulus p
-    (p[0] & 1 == 1 && (len > 1 || p[0] > 1)).then_some(len) // p must be odd and greater than 1
-}
-
 /// Arithmetic with large numbers needs more time than arithmetic with small numbers.
 /// Therefore, the price must increase with the size of the modulus. Given that we operate
 /// on limbs, it makes sense to define the price based on the number of limbs of the modulus.
 ///
-/// The current backend uses the existing consensus pricing model calibrated on the former Montgomery implementation.
+/// The coefficients retain the former Montgomery calibration and apply it to the actual modulus width.
 fn price(numbers: [u64; 3], limbs: u64) -> u128 {
-    let l = limbs as u128;
-    numbers[0] as u128 + numbers[1] as u128 * l + numbers[2] as u128 * l * l
+    let [constant, linear, quadratic] = numbers.map(u128::from);
+    let l = u128::from(limbs);
+    constant.saturating_add(linear.saturating_mul(l)).saturating_add(quadratic.saturating_mul(l).saturating_mul(l))
 }
 
 macro_rules! sizes {
@@ -60,14 +54,16 @@ macro_rules! sizes {
 
         impl Field {
             pub fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
-                // validate the modulus
-                let Some(len) = modulus_byte_len(p) else { return fail("field modulus must be odd and 3 or more") };
+                const INVALID_MODULUS: &str = "expected a minimally encoded modulus between 2 and 2^4096 - 1";
+                if p.is_empty() || p.last() == Some(&0) || p == [1] {
+                    return fail(INVALID_MODULUS);
+                }
 
                 // Select the smallest backend representation that holds the modulus.
-                $(if len <= (<$uint>::BITS as usize) / 8 {
-                    return Ok(Self(Inner::$size(Box::new(Tower::new(Residues::<$uint>::new(&p[..len]), levels)?))));
+                $(if p.len() <= (<$uint>::BITS as usize) / 8 {
+                    return Ok(Self(Inner::$size(Box::new(Tower::new(Residues::<$uint>::new(p), levels)?))));
                 })+
-                fail("field modulus is too large")
+                fail(INVALID_MODULUS)
             }
 
 
@@ -85,44 +81,19 @@ macro_rules! sizes {
                 }
             }
 
-            #[cfg(test)]
-            /// Returns the bit size used for pricing.
-            fn size(&self) -> usize {
-                match &self.0 {
-                    $(Inner::$size(t) => t.limbs as usize * 64,)+
-                }
-            }
         }
     };
 }
 
 sizes!(B64: u64, B128: U128, B256: U256, B512: U512, B1024: U1024, B2048: U2048, B4096: U4096);
 
-// Consensus pricing uses these size buckets independently of the backend representation.
-const SIZES: &[usize] = &[64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 3072, 3584, 4096];
-
-fn field_size(width: usize) -> Option<usize> {
-    SIZES.iter().copied().find(|size| width <= size / 8)
-}
-
 impl Field {
-    /// Computes the price for defining a field with the given modulus and tower extension levels.
+    /// Computes the definition charge from the encoded lengths before validation.
     pub fn define_units(p: &[u8], levels_len: usize) -> u64 {
-        let Some(len) = modulus_byte_len(p) else { return 0 }; // Return 0 if the modulus is invalid.
-        let Some(size) = field_size(len) else { return 0 }; // Return 0 if no suitable size is found.
-        // Compute the number of 64-bit limbs
-        let limbs = (size / 64) as u64;
-
-        // because the byte size of a coefficient is equivalent to the bytes size of the modulus
-        // we can use it here, and because the levels_len is the full description
-        // of the extension tower, this gives us an upper bound on the number of coefficients.
-        let coefficients = levels_len.div_ceil(len) as u128;
-
-        // Now we can compute a price based on the number of limbs and coefficients.
-        // The first cost is the cost of preparing the modulus in memory, which depends on the number of limbs.
-        // The second cost is the cost of handling the coefficients, which depends on both the number of coefficients and the number of limbs.
-        // These figures were derived empirically.
-        let units = price([0, 0, DEFINE_UNITS_PER_SQUARE_LIMB], limbs) + coefficients * price(COEFFICIENT_UNITS, limbs);
+        let limbs = p.len().div_ceil(8) as u64;
+        let coefficients = levels_len.div_ceil(p.len().max(1)) as u128;
+        let units = price([0, 0, DEFINE_UNITS_PER_SQUARE_LIMB], limbs)
+            .saturating_add(coefficients.saturating_mul(price(COEFFICIENT_UNITS, limbs)));
         u64::try_from(units).unwrap_or(u64::MAX)
     }
 }
@@ -134,7 +105,7 @@ struct Tower<B: ArithmeticBase> {
 
 impl<B: ArithmeticBase> Tower<B> {
     fn new(base: B, desc: &[u8]) -> Result<Self, TxScriptError> {
-        let limbs = (field_size(base.width()).expect("coefficient fits a supported field size") / 64) as u64;
+        let limbs = base.width().div_ceil(8) as u64;
         let math = FieldTower::new(base, desc).map_err(field_error)?;
         Ok(Self { math, limbs })
     }
@@ -160,12 +131,12 @@ impl<B: ArithmeticBase> Tower<B> {
 
 fn field_error(error: TowerError) -> TxScriptError {
     let reason = match error {
-        TowerError::DegreeOverflow => "field degree overflows",
-        TowerError::MalformedExtension => "malformed field extension level",
-        TowerError::NonCanonicalElement => "field element is not canonical",
-        TowerError::InvalidOperandWidth => "operand width does not match the defined field",
+        TowerError::DegreeOverflow => format!("field extension degree exceeds {MAX_DEGREE}"),
+        TowerError::MalformedExtension => "malformed field extension level".to_string(),
+        TowerError::NonCanonicalElement => "field element is not canonical".to_string(),
+        TowerError::InvalidOperandWidth => "operand width does not match the defined field".to_string(),
     };
-    TxScriptError::InvalidState(reason.to_string())
+    TxScriptError::InvalidState(reason)
 }
 
 #[cfg(test)]
@@ -282,7 +253,7 @@ mod tests {
     }
 
     fn width_of(p: &BigUint) -> usize {
-        ((p - 1u8).bits() as usize).div_ceil(8).max(1)
+        (p.bits() as usize).div_ceil(8)
     }
 
     fn limb(v: &BigUint, w: usize) -> Vec<u8> {
@@ -306,11 +277,19 @@ mod tests {
     #[test]
     fn random_towers_obey_ring_laws() {
         let two = BigUint::from(2u8);
-        let moduli: Vec<BigUint> = [3u64, 15, 251, 65537, (1 << 31) - 1, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001, u64::MAX - 58]
-            .into_iter()
-            .map(BigUint::from)
-            .chain([two.pow(64) + 1u8, two.pow(127) - 1u8, two.pow(255) - 19u8, two.pow(100) + 277u32, two.pow(521) - 1u8])
-            .collect();
+        let moduli: Vec<BigUint> =
+            [2u64, 3, 6, 15, 251, 256, 65537, (1 << 31) - 1, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001, u64::MAX - 58]
+                .into_iter()
+                .map(BigUint::from)
+                .chain([
+                    two.pow(64),
+                    two.pow(64) + 1u8,
+                    two.pow(127) - 1u8,
+                    two.pow(255) - 19u8,
+                    two.pow(100) + 277u32,
+                    two.pow(521) - 1u8,
+                ])
+                .collect();
         let mut rng = StdRng::seed_from_u64(42);
         for p in &moduli {
             for _ in 0..12 {
@@ -425,14 +404,14 @@ mod tests {
         let (one, two) = (BigUint::from(1u8), BigUint::from(2u8));
         let mut rng = StdRng::seed_from_u64(13);
         let mut moduli: Vec<BigUint> =
-            [3, P as u64, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
+            [2, 3, 6, 256, P as u64, 1 << 32, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
         moduli.extend([two.pow(255) - 19u8, BigUint::parse_bytes(BLS12_381_P, 16).unwrap()]);
-        // For each size: the smallest modulus that uses it, and the modulus with all bits set.
-        let mut previous = 1u32;
-        for &size in SIZES {
-            moduli.extend([two.pow(previous) + 1u8, two.pow(size as u32) - 1u8]);
-            previous = size as u32;
+        // Exercise both sides of each 64-bit limb boundary, including the first even modulus above it.
+        for bits in (64..4096).step_by(64) {
+            let boundary = two.pow(bits);
+            moduli.extend([&boundary - 1u8, boundary]);
         }
+        moduli.push(two.pow(4096) - 1u8);
         for bits in [65u32, 100, 191, 254, 321, 383, 500, 700, 1000] {
             let v = BigUint::from_bytes_le(&(0..128).map(|_| rng.r#gen::<u8>()).collect::<Vec<_>>());
             moduli.push((v % two.pow(bits - 1)) | two.pow(bits - 1) | &one);
@@ -446,10 +425,7 @@ mod tests {
             }
             let bytes = p.to_bytes_le();
             let (mut field, mut big) = (Field::define(&bytes, &levels).unwrap(), Tower::new(BigBase(p.clone()), &levels).unwrap());
-            // The modulus uses the first size that is not smaller than the modulus. The price to define Z_p uses this size.
-            let size = *SIZES.iter().find(|size| p.bits() as usize <= **size).unwrap();
-            assert_eq!(field.size(), size, "p {p}");
-            let limbs = (size / 64) as u64;
+            let limbs = p.bits().div_ceil(64);
             assert_eq!(Field::define_units(&bytes, 0), DEFINE_UNITS_PER_SQUARE_LIMB * limbs * limbs, "p {p}");
             let edges = [BigUint::ZERO, one.clone(), p - 1u8];
             let pairs: &[(usize, usize)] = if small { &[(1, 1), (2, 2), (6, 6), (1, 6), (6, 2)] } else { &[(1, 1), (2, 2), (1, 2)] };
@@ -472,34 +448,27 @@ mod tests {
                 assert!(big.apply(FieldOp::Add, &not_canonical, &limb(&one, w)).is_err(), "p {p}");
             }
         }
-        assert!(SIZES.windows(2).all(|pair| pair[0] < pair[1]) && SIZES.iter().all(|size| size % 64 == 0));
-        assert_eq!((SIZES[0], SIZES[SIZES.len() - 1]), (64, 4096));
     }
 
     #[test]
     fn rejects_an_unsupported_modulus() {
         let two = BigUint::from(2u8);
-        let rejected = [
-            BigUint::ZERO,
-            BigUint::from(1u8),
-            two.clone(),
-            BigUint::from(4u8),
-            BigUint::from(1u64 << 32),
-            two.pow(64),
-            two.pow(80) * 3u8,
-            two.pow(300) * 6u8,
-            two.pow(4096) + 1u8,
-            two.pow(8192) - 1u8,
-        ];
-        for p in &rejected {
-            assert!(Field::define(&p.to_bytes_le(), &[]).is_err(), "p {p}");
-            assert_eq!(Field::define_units(&p.to_bytes_le(), 26), 0, "p {p}");
+        for p in [&[][..], &[0], &[1], &[3, 0], &[2, 0], &[0, 0]] {
+            assert!(Field::define(p, &[]).is_err(), "p {p:?}");
         }
-        assert!(Field::define(&[], &[]).is_err());
-        // Zero bytes after the most significant byte do not change the modulus.
-        let mut padded = Field::define(&[3, 0, 0], &[]).unwrap();
-        assert_eq!(padded.apply(FieldOp::Add, &[2], &[2]).unwrap(), [1]);
-        assert_eq!(Field::define_units(&[3, 0, 0], 0), Field::define_units(&[3], 0));
+        for p in [two.pow(4096), two.pow(4096) + 1u8, two.pow(8192) - 1u8] {
+            assert!(Field::define(&p.to_bytes_le(), &[]).is_err(), "p {p}");
+        }
+    }
+
+    #[test]
+    fn definition_prices_use_encoded_lengths_even_for_invalid_moduli() {
+        assert_eq!(Field::define_units(&[], 5), 5 * 500);
+        assert_eq!(Field::define_units(&[1], 5), 6_000 + 5 * 525);
+        assert_eq!(Field::define_units(&[3, 0], 5), 6_000 + 3 * 525);
+        assert_eq!(Field::define_units(&[0xff; 513], 514), 25_350_000 + 2 * 106_125);
+        let saturated = (usize::MAX as u128 * 525 + 6_000).min(u64::MAX as u128) as u64;
+        assert_eq!(Field::define_units(&[2], usize::MAX), saturated);
     }
 
     #[test]
@@ -507,13 +476,15 @@ mod tests {
         let two = BigUint::from(2u8);
         // The modulus, then the prices of an addition, of a multiplication and of the definition of Z_p.
         let cases = [
-            (BigUint::from(3u8), 1_612, 1_827, 6_000),
+            (BigUint::from(2u8), 1_612, 1_827, 6_000),
             (BigUint::from(P), 1_612, 1_827, 6_000),
             (two.pow(64) - 1u8, 1_612, 1_827, 6_000),
-            (two.pow(64) + 1u8, 1_847, 2_182, 24_000),
+            (two.pow(64), 1_847, 2_182, 24_000),
+            (two.pow(128), 2_200, 2_697, 54_000),
             (two.pow(255) - 19u8, 2_671, 3_372, 96_000),
             (BigUint::parse_bytes(BLS12_381_P, 16).unwrap(), 3_967, 5_202, 216_000),
             (two.pow(385) + 1u8, 4_792, 6_357, 294_000),
+            (two.pow(768) + 1u8, 12_220, 16_647, 1_014_000),
             (two.pow(4096) - 1u8, 246_871, 336_672, 24_576_000),
         ];
         for (p, add, mul, define) in cases {
@@ -649,3 +620,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pricing;

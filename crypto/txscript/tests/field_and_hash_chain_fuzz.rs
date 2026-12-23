@@ -2,6 +2,7 @@
 
 use kaspa_consensus_core::{hashing::sighash::SigHashReusedValuesUnsync, mass::ScriptUnits, tx::PopulatedTransaction};
 use kaspa_txscript::{TxScriptEngine, caches::Cache, opcodes::codes::*};
+use kaspa_txscript_errors::TxScriptError;
 use num_bigint::BigUint;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -44,16 +45,16 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
         0 => BigUint::from((1u64 << 31) - 1),
         1 => BigUint::from(15u64 * (1 << 27) + 1),
         2 => BigUint::from(0xffff_ffff_0000_0001u64),
-        3 => BigUint::from(rng.gen_range(2u64..300) | 1),
+        3 => BigUint::from(rng.gen_range(2u64..300)),
         4 => two.pow(127) - 1u8,
         5 => two.pow(255) - 19u8,
         6 => two.pow(64) + rng.gen_range(0u8..5),
-        7 => BigUint::from(rng.gen_range(2u64..u64::MAX) | 1),
+        7 => BigUint::from(rng.gen_range(2u64..u64::MAX)),
         8 => {
             let n = rng.gen_range(9..70);
-            BigUint::from_bytes_le(&bytes(rng, n)) | BigUint::from(1u8)
+            BigUint::from_bytes_le(&bytes(rng, n))
         }
-        9 => BigUint::from(1u8 << rng.gen_range(1..8)),
+        9 => two.pow(rng.gen_range(1..=65)),
         10 => BigUint::from(u64::MAX),
         11 => two.pow(4096) + 1u8,
         _ => {
@@ -61,14 +62,18 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
             BigUint::from_bytes_le(&bytes(rng, n))
         }
     };
-    push(s, &p.to_bytes_le());
-    // OpFieldDefine accepts an odd modulus from 3 to 4096 bits.
-    if !p.bit(0) || p < BigUint::from(3u8) || p.bits() > 4096 {
+    let mut modulus = p.to_bytes_le();
+    let padded = rng.gen_bool(0.1);
+    if padded {
+        modulus.push(0);
+    }
+    push(s, &modulus);
+    if padded || p < two || p.bits() > 4096 {
         push(s, &[]);
         s.push(OpFieldDefine);
         return None;
     }
-    let w = ((&p - 1u8).bits() as usize).div_ceil(8).max(1);
+    let w = modulus.len();
     let mut f = Defined { p, w, degrees: vec![1] };
     let mut levels = vec![];
     while rng.gen_bool(0.5) {
@@ -189,18 +194,69 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
     s
 }
 
-fn run(script: &[u8]) -> (String, u64) {
+fn run(script: &[u8], limit: u64) -> (Result<(), TxScriptError>, u64) {
     let cache = Cache::new(10);
     let reused = SigHashReusedValuesUnsync::new();
     let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::from_script_with_script_units_limit(
         script,
         &reused,
         &cache,
-        ScriptUnits(200_000_000),
+        ScriptUnits(limit),
         Default::default(),
     );
     let result = vm.execute();
-    (format!("{result:?}"), vm.used_script_units().0)
+    (result, vm.used_script_units().0)
+}
+
+#[test]
+fn field_definition_charges_before_validation() {
+    let mut script = vec![];
+    push(&mut script, &[3, 0]);
+    push(&mut script, &[2, 0, 0, 0, 0]);
+    script.push(OpFieldDefine);
+
+    let expected = 6_000 + 3 * 525;
+    let (result, used) = run(&script, expected);
+    assert!(matches!(result, Err(TxScriptError::InvalidState(_))));
+    assert_eq!(used, expected);
+    assert_eq!(run(&script, expected - 1).0, Err(TxScriptError::ExceededCommittedScriptUnits { used: expected, limit: expected - 1 }));
+}
+
+#[test]
+fn field_arithmetic_charges_actual_modulus_width() {
+    // p = 2^128. Coefficients use 17 bytes, and the price uses 3 limbs.
+    let mut modulus = [0; 17];
+    modulus[16] = 1;
+    let mut largest = [0xff; 17];
+    largest[16] = 0;
+    let mut script = vec![];
+    push(&mut script, &modulus);
+    push(&mut script, &[]);
+    script.push(OpFieldDefine);
+    push(&mut script, &largest);
+    push(&mut script, &largest);
+    script.push(OpFieldMul);
+
+    // In addition to the opcode fees, the VM charges for the 17-byte result.
+    let expected = 54_000 + 2_697 + 17;
+    assert_eq!(run(&script, expected), (Ok(()), expected));
+    assert_eq!(run(&script, expected - 1).0, Err(TxScriptError::ExceededCommittedScriptUnits { used: expected, limit: expected - 1 }));
+}
+
+#[test]
+fn field_definition_caps_total_degree() {
+    let script = |degree| {
+        let mut levels = vec![2, 0, 0, degree];
+        levels.resize(4 + 2 * usize::from(degree), 0);
+        let mut script = vec![];
+        push(&mut script, &[2]);
+        push(&mut script, &levels);
+        script.extend([OpFieldDefine, OpTrue]);
+        script
+    };
+
+    assert!(run(&script(128), 200_000_000).0.is_ok());
+    assert_eq!(run(&script(129), 200_000_000).0, Err(TxScriptError::InvalidState("field extension degree exceeds 256".to_string())));
 }
 
 #[test]
@@ -210,10 +266,10 @@ fn random_field_and_hash_chain_scripts_never_panic_and_are_deterministic() {
     let mut outcomes = std::collections::BTreeMap::<String, usize>::new();
     for _ in 0..iterations {
         let script = random_script(&mut rng);
-        let first = std::panic::catch_unwind(|| run(&script))
+        let first = std::panic::catch_unwind(|| run(&script, 200_000_000))
             .unwrap_or_else(|_| panic!("panic on script {}", faster_hex::hex_string(&script)));
-        assert_eq!(first, run(&script), "non-deterministic script {}", faster_hex::hex_string(&script));
-        let kind = first.0.chars().take(60).collect::<String>();
+        assert_eq!(first, run(&script, 200_000_000), "non-deterministic script {}", faster_hex::hex_string(&script));
+        let kind = format!("{:?}", first.0).chars().take(60).collect::<String>();
         *outcomes.entry(kind).or_default() += 1;
     }
     println!("{iterations} scripts: {outcomes:?}");

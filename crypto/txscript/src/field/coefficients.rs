@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn native_arithmetic_matches_double_width_reference_at_boundaries() {
-        for modulus in [3u64, u64::from(u32::MAX), (1 << 32) + 1, u64::MAX] {
+        for modulus in [2u64, 3, u64::from(u32::MAX), 1 << 32, (1 << 32) + 1, u64::MAX - 1, u64::MAX] {
             let bytes = modulus.to_le_bytes();
             let width = modulus.ilog2() as usize / 8 + 1;
             let base = Residues::<u64>::new(&bytes[..width]);
