@@ -131,17 +131,13 @@ impl Inner {
 
     /// Stops the background services if they are running.
     async fn stop_background_services(&self) -> Result<()> {
-        if self.background_services_running.load(Ordering::SeqCst) {
-            // The rpc ctl service task keeps polling `notification_relay_channel.receiver` and
-            // only exits on the `service_ctl` signal, so closing the intake channel before it has
-            // exited would turn its loop into a busy loop that never yields.
+        if self.background_services_running.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
             self.service_ctl.signal(()).await?;
             self.reset_notification_intake_channel();
             let notifier = self.notifier.lock().unwrap().clone();
             if let Some(notifier) = notifier {
                 notifier.join().await?;
             }
-            self.background_services_running.store(false, Ordering::SeqCst);
         }
 
         Ok(())
@@ -287,6 +283,8 @@ impl ClientGuard {
                 released.await;
                 let active = inner.background_services_running.load(Ordering::SeqCst) || inner.rpc_client.is_connected();
                 let _ = inner.rpc_client.shutdown().await;
+                // Also ends the collector if the stop below finds the services already stopping
+                inner.reset_notification_intake_channel();
                 let _ = inner.stop_background_services().await;
                 if active {
                     log_warn!("KaspaRpcClient dropped without disconnect(). Call disconnect() before dropping for clean shutdown.");
@@ -552,8 +550,9 @@ impl KaspaRpcClient {
     /// process to be initiated from non-async contexts.
     pub fn connect_as_task(&self) -> Result<()> {
         let self_ = self.clone();
+        let options = ConnectOptions { url: self.inner.default_url(), ..Default::default() };
         spawn(async move {
-            let _ = self_.connect(None).await;
+            let _ = self_.connect(Some(options)).await;
         });
         Ok(())
     }
@@ -763,14 +762,21 @@ impl RpcApi for KaspaRpcClient {
 }
 
 #[cfg(test)]
-mod drop_tests {
+mod tests {
     use super::*;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(2);
+
+    fn client() -> KaspaRpcClient {
+        KaspaRpcClient::new(WrpcEncoding::Borsh, Some("ws://127.0.0.1:1"), None, None, None).unwrap()
+    }
 
     #[test]
     fn inner_state_is_freed_when_last_handle_is_dropped_without_connecting() {
         // A freshly constructed client already holds the `Inner -> Notifier -> Subscriber -> Inner`
         // cycle; dropping the last handle must break it so `Inner` is actually freed.
-        let client = KaspaRpcClient::new(WrpcEncoding::Borsh, Some("ws://127.0.0.1:1"), None, None, None).unwrap();
+        let client = client();
         let weak = Arc::downgrade(&client.inner);
         let clone = client.clone();
 
@@ -780,5 +786,68 @@ mod drop_tests {
 
         drop(clone);
         assert_eq!(weak.strong_count(), 0, "client state must be freed once the last handle is dropped");
+    }
+
+    /// Drops a `stop()` that was polled `polls` times without completing, then the last handle,
+    /// and waits for the client state to be freed.
+    async fn assert_freed_after_interrupted_stop(polls: usize) {
+        let client = client();
+        client.start().await.unwrap();
+        let weak = Arc::downgrade(&client.inner);
+
+        {
+            let mut stop = std::pin::pin!(client.stop());
+            for _ in 0..polls {
+                assert!(futures::poll!(stop.as_mut()).is_pending());
+                tokio::task::yield_now().await;
+            }
+        }
+
+        drop(client);
+        tokio::time::timeout(WAIT, async {
+            while weak.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("client state should be freed once the last handle is dropped during a stop");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inner_state_is_freed_when_last_handle_is_dropped_while_a_stop_waits_for_the_ctl_service() {
+        assert_freed_after_interrupted_stop(1).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn inner_state_is_freed_when_last_handle_is_dropped_while_a_stop_joins_the_notifier() {
+        assert_freed_after_interrupted_stop(2).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_stops_both_return() {
+        let client = client();
+        client.start().await.unwrap();
+
+        let (first, second) =
+            tokio::time::timeout(WAIT, async { tokio::join!(client.stop(), client.stop()) }).await.expect("both stops should return");
+        first.unwrap();
+        second.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_as_task_connects_to_the_url_set_with_set_url() {
+        let client = client();
+        client.set_url(Some("ws://127.0.0.1:2")).unwrap();
+
+        client.connect_as_task().unwrap();
+
+        tokio::time::timeout(WAIT, async {
+            while client.url().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the client should start connecting");
+        assert_eq!(client.url().as_deref(), Some("ws://127.0.0.1:2"));
     }
 }

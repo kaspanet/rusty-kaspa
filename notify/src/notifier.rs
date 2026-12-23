@@ -200,7 +200,8 @@ where
 
     /// Closes the notifier: listeners are unregistered and closed, and broadcasters and
     /// subscribers end on their own, without a [`join()`](Self::join). Collectors end once their
-    /// notification source is closed. A closed notifier cannot be restarted.
+    /// notification source is closed. Closing is final: a closed notifier delivers no
+    /// notifications, even after another `start()`.
     pub fn close(&self) {
         self.inner.close_listeners();
         self.inner.notification_channel.sender.close();
