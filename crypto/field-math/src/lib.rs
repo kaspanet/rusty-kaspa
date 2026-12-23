@@ -185,6 +185,7 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
     // This function writes x * y at level t to `out`.
     // [HAC §2.6.3], [HAC 2.196] Step 1: multiply the two polynomials. Step 2: calculate the remainder modulo f(x).
     // [HAC 2.196] is applicable to each field F. Thus, each level uses the same two steps. [FIPS197 §4.2] shows an example.
+    // Explicit loops let Anneal capture this same generic kernel for a concrete coefficient type.
     fn mul_into(&self, t: usize, x: &[E], y: &[E], out: &mut [E], scratch: &mut [E]) {
         // [HAC 2.113] Level 0 is Z_p. Do one multiplication modulo p.
         // Stwo, for p = 2^31 - 1: starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/m31.rs:102-108.
@@ -195,14 +196,18 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
         // f(x) = x^k - r(x). `terms` contains the non-zero coefficients r_i.
         // x is a_0..a_{k-1} and y is b_0..b_{k-1}. Each coefficient has s base elements.
         let (k, terms) = &self.levels[t - 1];
-        if t == 1 && *k == 2 {
+        let k = *k;
+        if t == 1 && k == 2 {
             // Reduce the quadratic term directly using x^2 = r_0 + r_1*x.
             let high = self.base.mul(&x[1], &y[1]);
             out[0] = self.base.mul(&x[0], &y[0]);
             out[1] = self.base.add(&self.base.mul(&x[0], &y[1]), &self.base.mul(&x[1], &y[0]));
-            for (i, coefficient) in terms {
+            let mut term = 0;
+            while term < terms.len() {
+                let (i, coefficient) = &terms[term];
                 let reduced = self.base.mul(&coefficient[0], &high);
                 out[*i] = self.base.add(&out[*i], &reduced);
+                term += 1;
             }
             return;
         }
@@ -210,35 +215,58 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
         // `r` gets the product c_0..c_{2k-2}. `tmp` gets one product from level t-1. Set `r` to 0.
         let (r, rest) = scratch.split_at_mut((2 * k - 1) * s);
         let (tmp, rest) = rest.split_at_mut(s);
-        r.iter_mut().for_each(|v| *v = self.base.zero());
+        let mut index = 0;
+        while index < r.len() {
+            r[index] = self.base.zero();
+            index += 1;
+        }
         // Step 1 [HAC 2.188]: c_m is the sum of all a_i * b_j with i + j = m.
         // Stwo, for k = 2: starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/cm31.rs:48-49 and
         // crates/stwo/src/core/fields/qm31.rs:79-80.
-        for i in 0..*k {
-            for j in 0..*k {
+        let mut i = 0;
+        while i < k {
+            let mut j = 0;
+            while j < k {
                 // tmp = a_i * b_j at level t-1.
                 self.mul_into(t - 1, &x[i * s..(i + 1) * s], &y[j * s..(j + 1) * s], tmp, rest);
                 // c_{i+j} = c_{i+j} + tmp.
-                r[(i + j) * s..(i + j + 1) * s].iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a = self.base.add(a, b));
+                let mut index = 0;
+                while index < s {
+                    let dest = (i + j) * s + index;
+                    r[dest] = self.base.add(&r[dest], &tmp[index]);
+                    index += 1;
+                }
+                j += 1;
             }
+            i += 1;
         }
         // Step 2 [HAC 2.191]: divide by f(x). Start with the highest term. Because x^k = r(x) modulo f(x), replace
         // c_m * x^m with c_m * x^(m-k) * r(x). Thus, add r_i * c_m to c_{m-k+i} for each term r_i.
         // The index m-k+i is less than m. If it is k or more, a subsequent iteration reduces it.
-        for m in (*k..2 * k - 1).rev() {
+        let mut m = 2 * k - 1;
+        while m > k {
+            m -= 1;
             // `high[..s]` is c_m. `low` contains the coefficients with a lower index.
             let (low, high) = r.split_at_mut(m * s);
-            for (i, c) in terms {
+            let mut term = 0;
+            while term < terms.len() {
+                let (i, c) = &terms[term];
                 // tmp = r_i * c_m at level t-1. `c` is r_i.
-                self.mul_into(t - 1, c, &high[..s], tmp, rest);
+                self.mul_into(t - 1, c, &high[0..s], tmp, rest);
                 // c_{m-k+i} = c_{m-k+i} + tmp.
                 // Example for k = 2: the only iteration is m = 2. It adds r_0 * c_2 to c_0, and c_2 = bd.
                 // If r_0 = -1 (p - 1 in Z_p), this is the term `- bd` in
                 // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/cm31.rs:48-49.
                 // If r_0 = 2 + i, this is the term `+ rbd` in crates/stwo/src/core/fields/qm31.rs:79-80 of the same commit.
                 // Line 14 of that file gives r.
-                let index = reduction_index(m, *k, *i);
-                low[index * s..(index + 1) * s].iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a = self.base.add(a, b));
+                let index = reduction_index(m, k, *i);
+                let mut component = 0;
+                while component < s {
+                    let dest = index * s + component;
+                    low[dest] = self.base.add(&low[dest], &tmp[component]);
+                    component += 1;
+                }
+                term += 1;
             }
         }
         // The remainder is c_0..c_{k-1}.
@@ -247,7 +275,12 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
         //   c_1 = a_0*b_1 + a_1*b_0 + r_0*a_2*b_2
         //   c_2 = a_0*b_2 + a_1*b_1 + a_2*b_0
         // arkworks-rs/algebra@d168323a6c7a ff/src/fields/models/cubic_extension.rs:565-575 calculates the same result.
-        out.clone_from_slice(&r[..k * s]);
+        assert!(out.len() == k * s);
+        let mut index = 0;
+        while index < k * s {
+            out[index] = r[index].clone();
+            index += 1;
+        }
     }
 }
 
