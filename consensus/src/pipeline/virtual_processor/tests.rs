@@ -168,10 +168,10 @@ impl TestContext {
 /// MuHash is insensitive to transaction order and a creation and its spend cancel out.
 ///
 /// The final MuHash and sequencing commitments come from upstream `master` at
-/// `eb30fc43`, before QuHash development began. The QuHash pins are the final
-/// cursor commitments from this replay, before QuHash header validation. When
-/// recording them, we also built net events directly from stored acceptance data
-/// and UTXO diffs. Applying those events with `Queue::apply` reproduced every cursor.
+/// `eb30fc43`, before QuHash development began. The QuHash pins come from
+/// an independent FIFO replay of the net events. We matched each digest to
+/// its outpoint in the UTXO diff and checked the replay against the original
+/// commitments before including the bucket bits.
 #[tokio::test]
 async fn muhash_quhash_mergeset_commitments_and_acceptance_test() {
     // Each round adds five blocks, three on the selected chain, and 2 * width + 2 regular transactions.
@@ -181,21 +181,21 @@ async fn muhash_quhash_mergeset_commitments_and_acceptance_test() {
             2,
             "959aba52b97066c707dc1a593f36ff153fa7b1ccae0abd9a7d997fcb95c19cf8",
             "f52ef8f5f2172b4c76382d8e163d10853760f823f8e999898ce6e56e01427b3b",
-            "23a911611e2506ea47147d1eb5683fffdf6b9986e2291ee95eb033a9fc28ab81",
+            "06a468290d82a940080c8fca13506d13051ef293cfb4ed10d4d4f3d1b55e40c6",
         ),
         (
             16,
             7,
             "2a69b81a713a15b9e074a0ea09af04fef67422ec3403dc0c2266f524bbdd588d",
             "92d60a120a716d18f2a25f1be37fdd196750a111398bfd069b3c79fec24fc93c",
-            "53deb60dc10ad53176b7e4a17c730b7dfb7f6a4ab4648ba03a136a1961871469",
+            "4610ce24d14f001347d73dcc5bb3adc266f3bfcdb724e99e528b65e6aa254266",
         ),
         (
             10,
             128,
             "d21d9bcc0f629b6cf88975eb3d818dd2ad52e660827d57374973ace22c8e91c9",
             "148620ca38e77fbf21666de7c04a86507647382d5d2675e2a99f46199b5cca6a",
-            "4722622d95ee1696062c5d29e345413d8f563d99900da4648c4f1c3fb6844467",
+            "c4b05b459e1405757100e10dcd8dd3235157620defb5cd8020b080811396e3e0",
         ),
     ] {
         // Compare every selected-chain block across worker counts. The final pins
@@ -383,8 +383,7 @@ async fn run_muhash_quhash_dag(rounds: u64, width: usize, workers: usize, quhash
 }
 
 fn genesis_queue(funding: &[(TransactionOutpoint, UtxoEntry)]) -> QueueUpdate {
-    let events = funding.iter().map(|(outpoint, entry)| Event::create(hash_utxo(outpoint, entry))).collect::<Vec<_>>();
-    Queue::new(Cursor::initial(), &TestQueueStore::default()).apply(&events).unwrap()
+    QueueUpdate::seeded(funding.iter().map(|(outpoint, entry)| (outpoint.transaction_id, hash_utxo(outpoint, entry))))
 }
 
 fn seed_quhash_genesis(consensus: &TestConsensus, funding: &[(TransactionOutpoint, UtxoEntry)]) {
@@ -404,8 +403,12 @@ fn quhash_genesis_seeds_block_and_virtual_in_funding_order() {
     use kaspa_consensus_core::{config::params::TESTNET14_PARAMS, header::Header};
 
     // Check the initial store layout independently of virtual processing.
-    let funding = [3u64, 1, 2]
-        .map(|id| (TransactionOutpoint::new(id.into(), 0), UtxoEntry::new(id, ScriptPublicKey::default(), 0, false, None)));
+    let funding = [0xfeu8, 1, 0x82].map(|id| {
+        (
+            TransactionOutpoint::new(Hash::from_bytes([id; 32]), 0),
+            UtxoEntry::new(u64::from(id), ScriptPublicKey::default(), 0, false, None),
+        )
+    });
     for funding in [&funding[..0], &funding[..]] {
         let mut config = ConfigBuilder::new(TESTNET14_PARAMS).build();
         let mut commitment = UtxoCommitment::genesis(config.params.block_version());
@@ -436,7 +439,7 @@ fn quhash_genesis_seeds_block_and_virtual_in_funding_order() {
             let tail = storage.active_frame_store.read().active_tail(0).unwrap();
             let frame = storage.frame_data_store.frame(0, tail).unwrap();
             for ((outpoint, entry), event) in funding.iter().zip_eq(frame.events()) {
-                assert_eq!(*event, Event::create(hash_utxo(outpoint, entry)));
+                assert_eq!(*event, Event::create(outpoint.transaction_id, hash_utxo(outpoint, entry)));
                 assert_eq!(*stores.utxo_set.get(outpoint).unwrap(), *entry);
                 assert_eq!(*storage.pruning_meta_stores.read().utxo_set.get(outpoint).unwrap(), *entry);
             }
@@ -1264,7 +1267,7 @@ async fn quhash_double_search_disqualified_test() {
         assert_eq!(active_tails(), original_tails);
         let branch = processor.block_queue_store.block_cursor(root).unwrap();
         let frame = processor.frame_data_store.frame(branch.next_seq - 1, branch.tail_hash).unwrap();
-        assert!(frame.events().contains(&Event::spend(spent)));
+        assert!(frame.events().iter().any(|event| event.kind() == EventKind::Spend && event.digest() == spent));
         assert!(processor.block_queue_store.block_cursor(tip).optional().unwrap().is_none());
         assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
     }

@@ -1,6 +1,7 @@
 use crate::{Cursor, Event, EventKind, Frame, Hash384};
 use alloc::{sync::Arc, vec::Vec};
 use hashbrown::HashSet;
+use kaspa_hashes::Hash;
 
 #[cfg(test)]
 mod tests;
@@ -58,10 +59,10 @@ pub struct QueueUpdate {
 }
 
 impl QueueUpdate {
-    /// Seed the queue with creations in the supplied order. There is no parent to read.
-    pub fn seeded(digests: impl IntoIterator<Item = Hash384>) -> Self {
+    /// Seed the queue with (outpoint transaction ID, record digest) pairs in the supplied order.
+    pub fn seeded(records: impl IntoIterator<Item = (Hash, Hash384)>) -> Self {
         let mut cursor = Cursor::initial();
-        let frame = cursor.append_frame(digests.into_iter().map(Event::create).collect());
+        let frame = cursor.append_frame(records.into_iter().map(|(tx_id, digest)| Event::create(tx_id, digest)).collect());
         Self { cursor, frame, spends: SpendDiff::default() }
     }
 }

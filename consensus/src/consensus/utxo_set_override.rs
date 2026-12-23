@@ -21,7 +21,7 @@ mod utxo_set_override_inner {
     fn genesis_queue(utxos: &UtxoCollection) -> QueueUpdate {
         // The queue commits to order. The funding map has no stable iteration order.
         let ordered = utxos.iter().sorted_unstable_by_key(|(outpoint, _)| (outpoint.transaction_id, outpoint.index));
-        QueueUpdate::seeded(ordered.map(|(outpoint, entry)| hash_utxo(outpoint, entry)))
+        QueueUpdate::seeded(ordered.map(|(outpoint, entry)| (outpoint.transaction_id, hash_utxo(outpoint, entry))))
     }
 
     pub fn set_genesis_utxo_commitment_from_config(config: &mut Config) {

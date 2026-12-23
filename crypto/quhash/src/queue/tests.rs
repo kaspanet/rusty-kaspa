@@ -54,11 +54,11 @@ fn digest(value: u8) -> Hash384 {
 }
 
 fn create(i: u8) -> Event {
-    Event::create(digest(i))
+    Event::create(Hash::from_bytes([i; 32]), digest(i))
 }
 
 fn spend(i: u8) -> Event {
-    Event::spend(digest(i))
+    Event::spend(Hash::from_bytes([i; 32]), digest(i))
 }
 
 #[test]

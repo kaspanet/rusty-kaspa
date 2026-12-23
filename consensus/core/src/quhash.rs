@@ -28,11 +28,11 @@ impl UtxoAccumulator for Vec<HashedEvent> {
     }
 
     fn add_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
-        self.push(HashedEvent { outpoint: *outpoint, event: Event::create(hash_utxo(outpoint, entry)) });
+        self.push(HashedEvent { outpoint: *outpoint, event: Event::create(outpoint.transaction_id, hash_utxo(outpoint, entry)) });
     }
 
     fn remove_utxo(&mut self, outpoint: &TransactionOutpoint, entry: &UtxoEntry) {
-        self.push(HashedEvent { outpoint: *outpoint, event: Event::spend(hash_utxo(outpoint, entry)) });
+        self.push(HashedEvent { outpoint: *outpoint, event: Event::spend(outpoint.transaction_id, hash_utxo(outpoint, entry)) });
     }
 
     fn merge(&mut self, other: Self) {
@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn spends_precede_creations_in_transaction_order() {
-        let a = TransactionOutpoint::new(Hash::from_bytes([1; 32]), 3);
+        let a = TransactionOutpoint::new(Hash::from_bytes([0xab; 32]), 3);
         let b = TransactionOutpoint::new(a.transaction_id, 0);
         let covenant = CovenantBinding::new(0, Hash::from_bytes([2; 32]));
         let mut outputs = vec![output(7), output(8)];
@@ -112,10 +112,10 @@ mod tests {
         assert_eq!(
             net_events(transaction_events(&tx, 42), &diff),
             [
-                Event::spend(hash_utxo(&a, &diff.remove[&a])),
-                Event::spend(hash_utxo(&b, &diff.remove[&b])),
-                Event::create(hash_utxo(&x, &diff.add[&x])),
-                Event::create(hash_utxo(&y, &diff.add[&y])),
+                Event::spend(a.transaction_id, hash_utxo(&a, &diff.remove[&a])),
+                Event::spend(b.transaction_id, hash_utxo(&b, &diff.remove[&b])),
+                Event::create(x.transaction_id, hash_utxo(&x, &diff.add[&x])),
+                Event::create(y.transaction_id, hash_utxo(&y, &diff.add[&y])),
             ]
         );
     }
@@ -128,7 +128,7 @@ mod tests {
         let entry = UtxoEntry::new(50, ScriptPublicKey::default(), 42, true, None);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].outpoint, outpoint);
-        assert_eq!(events[0].event, Event::create(hash_utxo(&outpoint, &entry)));
+        assert_eq!(events[0].event, Event::create(outpoint.transaction_id, hash_utxo(&outpoint, &entry)));
     }
 
     #[test]
@@ -151,12 +151,15 @@ mod tests {
         let x = TransactionOutpoint::new(first.id(), 1);
         let y = TransactionOutpoint::new(second.id(), 0);
         let parent_digest = hash_utxo(&a, &diff.remove[&a]);
-        let expected =
-            [Event::spend(parent_digest), Event::create(hash_utxo(&x, &diff.add[&x])), Event::create(hash_utxo(&y, &diff.add[&y]))];
+        let expected = [
+            Event::spend(a.transaction_id, parent_digest),
+            Event::create(x.transaction_id, hash_utxo(&x, &diff.add[&x])),
+            Event::create(y.transaction_id, hash_utxo(&y, &diff.add[&y])),
+        ];
         let net = net_events(events, &diff);
         assert_eq!(net, expected);
 
-        let seed = Queue::new(Cursor::initial(), &Reader(None)).apply(&[Event::create(parent_digest)]).unwrap();
+        let seed = Queue::new(Cursor::initial(), &Reader(None)).apply(&[Event::create(a.transaction_id, parent_digest)]).unwrap();
         let reader = Reader(seed.frame.map(Arc::new));
         let actual = Queue::new(seed.cursor, &reader).apply(&net).unwrap();
         let reference = Queue::new(seed.cursor, &reader).apply(&expected).unwrap();

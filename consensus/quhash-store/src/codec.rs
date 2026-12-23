@@ -10,7 +10,7 @@ use kaspa_quhash::{Cursor, Event, Frame, Hash384};
 use kaspa_utils::mem_size::MemSizeEstimator;
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 #[cfg(test)]
 mod tests;
@@ -115,9 +115,9 @@ impl DbDecode for StoredFrame {
     fn decode(bytes: &[u8]) -> StoreResult<Self> {
         let (header, payload) =
             FrameHeader::ref_from_prefix(bytes).map_err(|_| StoreError::DataInconsistency("Invalid QuHash frame header".into()))?;
-        // The remaining bytes determine the event count. Validate the tags before treating them as a slice of events.
+        // The remaining bytes determine the event count. All 256 tag values are valid.
         let events =
-            <[Event]>::try_ref_from_bytes(payload).map_err(|_| StoreError::DataInconsistency("Invalid QuHash frame events".into()))?;
+            <[Event]>::ref_from_bytes(payload).map_err(|_| StoreError::DataInconsistency("Invalid QuHash frame events".into()))?;
         let frame = Frame::from_storage(header.prev_tail, header.frame_root, events);
         Ok(Self(Arc::new(frame)))
     }

@@ -7,10 +7,11 @@ fn record(value: u8) -> Hash384 {
     hasher.finalize()
 }
 
+// Keep the original frame and cursor vectors in bucket zero.
 fn events<const N: usize>() -> [Event; N] {
     core::array::from_fn(|i| {
         let digest = record(u8::try_from(i / 2).unwrap());
-        if i.is_multiple_of(2) { Event::create(digest) } else { Event::spend(digest) }
+        if i.is_multiple_of(2) { Event::create(Hash::default(), digest) } else { Event::spend(Hash::default(), digest) }
     })
 }
 
@@ -40,6 +41,24 @@ fn record_and_initial_cursor_vectors() {
     assert_eq!((cursor.length, cursor.frame_count, cursor.skip, cursor.next_seq), (0, 0, 0, 0));
     assert_eq!(EMPTY_QUHASH, Hash::from_bytes(hex!("0501b8c515611cd123ba16b25872250c2c5d7259b64f7fbd4c669fffce5ed133")));
     assert_eq!(cursor.commitment(), EMPTY_QUHASH);
+}
+
+#[test]
+fn event_tag_commits_to_outpoint_prefix_and_kind() {
+    let digest = record(0);
+    for first in 0..=u8::MAX {
+        let mut bytes = [0; 32];
+        bytes[0] = first;
+        let id = Hash::from_bytes(bytes);
+        for (event, kind, sign) in [(Event::create(id, digest), EventKind::Create, 1), (Event::spend(id, digest), EventKind::Spend, 0)]
+        {
+            assert_eq!(event.kind(), kind);
+            assert_eq!(event.bucket(), first >> 1);
+            let mut state = hasher(PAGE);
+            state.write_len(1).update(&[(first & 0xfe) | sign]).update(digest.as_bytes());
+            assert_eq!(page_hash(&[event]), finalize(&state));
+        }
+    }
 }
 
 #[test]

@@ -64,10 +64,10 @@ fn frame_codec_preserves_events_across_page_boundaries() {
 
     // The spend rotates the first six creations. The next page starts in the same event stream.
     let mut expected = [&parent.tail_hash.as_bytes()[..], frame.0.frame_root().as_bytes()].concat();
-    expected.push(0);
+    expected.push(6); // Spend of an outpoint whose transaction ID starts with 7.
     expected.extend([7; Hash384::SIZE]);
     for i in (1..=6).chain(8..=71) {
-        expected.push(1);
+        expected.push(i | 1);
         expected.extend([i; Hash384::SIZE]);
     }
     assert_eq!(frame.encode().unwrap(), expected);
@@ -79,7 +79,7 @@ fn frame_codec_preserves_events_across_page_boundaries() {
 }
 
 #[test]
-fn frame_codec_rejects_invalid_sizes_and_tags() {
+fn frame_codec_rejects_invalid_sizes() {
     let active = ActiveQueue::default();
     let update = Queue::new(Cursor::initial(), &active).apply(&[create(1)]).unwrap();
     let mut bytes = StoredFrame(Arc::new(update.frame.unwrap())).encode().unwrap();
@@ -88,9 +88,6 @@ fn frame_codec_rejects_invalid_sizes_and_tags() {
     assert!(StoredFrame::decode(&bytes[..HEADER_SIZE - 1]).is_err());
     assert!(StoredFrame::decode(&bytes[..FRAME_SIZE - 1]).is_err());
     bytes.push(0);
-    assert!(StoredFrame::decode(&bytes).is_err());
-    bytes.pop();
-    bytes[HEADER_SIZE] = 2;
     assert!(StoredFrame::decode(&bytes).is_err());
 }
 

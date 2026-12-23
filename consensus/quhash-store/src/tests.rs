@@ -10,11 +10,11 @@ pub(super) fn digest(i: u8) -> Hash384 {
 }
 
 pub(super) fn create(i: u8) -> Event {
-    Event::create(digest(i))
+    Event::create(Hash::from_bytes([i; 32]), digest(i))
 }
 
 pub(super) fn spend(i: u8) -> Event {
-    Event::spend(digest(i))
+    Event::spend(Hash::from_bytes([i; 32]), digest(i))
 }
 
 // These transitions start on the published history, with no pending edits.
