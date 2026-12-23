@@ -10,6 +10,8 @@ use crypto_bigint::{
     U4096, Uint,
     modular::runtime_mod::{DynResidue, DynResidueParams},
 };
+pub use kaspa_field_math::FieldOp;
+use kaspa_field_math::{Base as ArithmeticBase, Tower as FieldTower, TowerError};
 
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // Each price is 2 times the measured time of the operation. The time of one signature check gives the rate.
@@ -26,13 +28,6 @@ const ADD_NUMBER_UNITS: [u64; 3] = [435, 58, 59];
 const MUL_CALL_UNITS: u64 = 1_020;
 const MUL_NUMBER_UNITS: [u64; 3] = [540, 92, 55];
 const MUL_PRODUCT_UNITS: [u64; 3] = [72, 23, 25];
-
-#[derive(Clone, Copy)]
-pub enum FieldOp {
-    Add,
-    Sub,
-    Mul,
-}
 
 pub struct Field(Inner);
 
@@ -137,19 +132,9 @@ impl Field {
     }
 }
 
-/// Trait for basic field arithmetic operations.
-/// this is used by the tower field extensions
-trait Base {
-    type E: Clone + PartialEq;
-    fn width(&self) -> usize;
+trait Base: ArithmeticBase {
     // The integer size in 64-bit limbs.
     fn limbs(&self) -> u64;
-    fn decode(&self, bytes: &[u8]) -> Option<Self::E>;
-    fn encode(&self, e: &Self::E, out: &mut Vec<u8>);
-    fn zero(&self) -> Self::E;
-    fn add(&self, a: &Self::E, b: &Self::E) -> Self::E;
-    fn sub(&self, a: &Self::E, b: &Self::E) -> Self::E;
-    fn mul(&self, a: &Self::E, b: &Self::E) -> Self::E;
 }
 
 /// The arithmetic in Z_p. `Uint<N>` is the integer size.
@@ -183,12 +168,18 @@ impl<const N: usize> Base for Mont<N>
 where
     Uint<N>: Encoding,
 {
+    fn limbs(&self) -> u64 {
+        (Uint::<N>::BITS / 64) as u64
+    }
+}
+
+impl<const N: usize> ArithmeticBase for Mont<N>
+where
+    Uint<N>: Encoding,
+{
     type E = DynResidue<N>;
     fn width(&self) -> usize {
         self.width
-    }
-    fn limbs(&self) -> u64 {
-        (Uint::<N>::BITS / 64) as u64
     }
     fn decode(&self, bytes: &[u8]) -> Option<Self::E> {
         // The first byte is the least significant byte. `buf` has the byte size of `Uint<N>` and all its bytes are 0.
@@ -233,209 +224,46 @@ where
     }
 }
 
-// [HAC 2.196] Level t of the tower is F[x]/(f(x)). F is level t-1 and f(x) = x^k - r(x).
-// [HAC 2.198] If f(x) is irreducible, the level is a field.
-// `levels[t - 1]` contains k and `terms`. `terms` contains each non-zero coefficient r_i of r(x) with its index i.
-// [HAC §2.6.3] An element is k coefficients from level t-1. The coefficient of the lowest power is first.
-// Example: p = 2^31 - 1 with r(x) = -1 and then r(x) = 2 + i gives CM31 and QM31. See
-// starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/cm31.rs:13-17 and crates/stwo/src/core/fields/qm31.rs:14-20.
-type Terms<E> = Vec<(usize, Vec<E>)>;
-
 struct Tower<B: Base> {
-    base: B,
-    levels: Vec<(usize, Terms<B::E>)>,
+    math: FieldTower<B, B::E>,
+    limbs: u64,
 }
 
 impl<B: Base> Tower<B> {
-    fn new(base: B, mut desc: &[u8]) -> Result<Self, TxScriptError> {
-        let mut tower = Self { base, levels: vec![] };
-        let mut degree = 1usize;
-        // This crate sets the descriptor format. Each level has 1 byte k and then the k coefficients of r(x).
-        // The coefficient r_0 is first. Each coefficient is an element of the previous level.
-        // [SEC1 §2.1.2] and [FIPS197 (4.3)] also identify a field by its reduction polynomial.
-        while let [k, rest @ ..] = desc {
-            // [HAC 2.207] The degree of the new level over Z_p is `degree` * k.
-            // r(x) has the same byte length as an element of the new level.
-            let next = degree.checked_mul(*k as usize).ok_or(TxScriptError::InvalidState("field degree overflows".to_string()))?;
-            let len = tower.bytes(next);
-            // [HAC §2.6.3] The degree k must be 2 or more. If k = 1, the new level is equal to the previous level.
-            if *k < 2 || rest.len() < len {
-                return fail("malformed field extension level");
-            }
-            // Decode r(x) as an element of the new level. Thus, `decode` rejects a coefficient that is not canonical.
-            let r = tower.decode(&rest[..len])?;
-            // Divide r(x) into k coefficients. Keep each non-zero coefficient with its index i.
-            let terms = r
-                .chunks(degree)
-                .enumerate()
-                .filter(|(_, c)| c.iter().any(|v| *v != tower.base.zero()))
-                .map(|(i, c)| (i, c.to_vec()))
-                .collect();
-            tower.levels.push((*k as usize, terms));
-            degree = next;
-            desc = &rest[len..];
-        }
-        Ok(tower)
-    }
-
-    // This function gives the byte length of an element that has `degree` coefficients in Z_p.
-    // Each coefficient is one base element of `width` bytes.
-    fn bytes(&self, degree: usize) -> usize {
-        degree.saturating_mul(self.base.width())
-    }
-
-    // This function finds the level of an operand from its byte length. If more than one level has this length, it
-    // gives the highest level. This crate sets this rule.
-    fn level(&self, width: usize) -> Result<(usize, usize), TxScriptError> {
-        let (mut degree, mut found) = (1usize, None);
-        for t in 0..=self.levels.len() {
-            if self.bytes(degree) == width {
-                found = Some((t, degree));
-            }
-            degree = degree.saturating_mul(self.levels.get(t).map_or(0, |l| l.0));
-        }
-        found.map_or_else(|| fail("operand width does not match the defined field"), Ok)
+    fn new(base: B, desc: &[u8]) -> Result<Self, TxScriptError> {
+        let limbs = base.limbs();
+        let math = FieldTower::new(base, desc).map_err(field_error)?;
+        Ok(Self { math, limbs })
     }
 
     // This crate sets the prices. A price has a part for the call and a part for each base number in the element.
     // The code converts each base number to Montgomery form and back. A multiplication also has a part for each
-    // base multiplication. `count` is the number of base multiplications in `mul_into`.
-    // Each level multiplies `count` by k^2 + (k - 1) * n, where n is the number of terms in r(x).
+    // base multiplication.
     fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
-        let (t, d) = self.level(width)?;
-        let (d, limbs) = (d as u128, self.base.limbs());
+        let (d, count) = self.math.operation_counts(op, width).map_err(field_error)?;
+        let (d, limbs) = (d as u128, self.limbs);
         let units = match op {
             FieldOp::Add | FieldOp::Sub => (ADD_CALL_UNITS as u128).saturating_add(d.saturating_mul(price(ADD_NUMBER_UNITS, limbs))),
-            FieldOp::Mul => {
-                let count =
-                    self.levels[..t].iter().fold(1u128, |c, (k, terms)| c.saturating_mul((k * k + (k - 1) * terms.len()) as u128));
-                (MUL_CALL_UNITS as u128)
-                    .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
-                    .saturating_add(count.saturating_mul(price(MUL_PRODUCT_UNITS, limbs)))
-            }
+            FieldOp::Mul => (MUL_CALL_UNITS as u128)
+                .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
+                .saturating_add(count.saturating_mul(price(MUL_PRODUCT_UNITS, limbs))),
         };
         Ok(u64::try_from(units).unwrap_or(u64::MAX))
     }
 
-    // [HAC §2.6.3] Each coefficient is one base element. The `decode` function of the base rejects a coefficient
-    // that is not canonical. The coefficient of the lowest power is first. Stwo uses the same order:
-    // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/qm31.rs:42-44.
-    fn decode(&self, bytes: &[u8]) -> Result<Vec<B::E>, TxScriptError> {
-        let coefficients: Option<Vec<B::E>> = bytes.chunks(self.base.width()).map(|c| self.base.decode(c)).collect();
-        coefficients.map_or_else(|| fail("field element is not canonical"), Ok)
-    }
-
-    // Write each coefficient as one base element. The coefficient of the lowest power is first.
-    fn encode(&self, e: &[B::E]) -> Vec<u8> {
-        let mut bytes = vec![];
-        e.iter().for_each(|v| self.base.encode(v, &mut bytes));
-        bytes
-    }
-
     fn apply(&self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
-        // Find the level and the degree of each operand from its byte length. The result has the higher level.
-        let ((ta, da), (tb, db)) = (self.level(a.len())?, self.level(b.len())?);
-        let (t, n) = (ta.max(tb), da.max(db));
-        let (mut x, mut y) = (self.decode(a)?, self.decode(b)?);
-        if matches!(op, FieldOp::Mul) && t != 0 && ta.min(tb) == 0 {
-            // A base scalar multiplies each coefficient without polynomial reduction.
-            let (scalar, extension) = if ta == 0 { (&x[0], &mut y) } else { (&y[0], &mut x) };
-            for coefficient in extension.iter_mut() {
-                *coefficient = self.base.mul(coefficient, scalar);
-            }
-            return Ok(self.encode(extension));
-        }
-        // [HAC 2.210], [HAC 2.211] The higher level contains the lower level. An element of the lower level is a
-        // constant polynomial. Thus, set its other coefficients to 0. Stwo does the same for M31:
-        // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/mod.rs:404-408.
-        x.resize(n, self.base.zero());
-        y.resize(n, self.base.zero());
-        let out = match op {
-            // [HAC §2.6.3] Add each pair of coefficients in Z_p.
-            // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/mod.rs:293-299.
-            FieldOp::Add => x.iter().zip(&y).map(|(a, b)| self.base.add(a, b)).collect(),
-            // Subtract each pair of coefficients in Z_p.
-            // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/mod.rs:309-315.
-            FieldOp::Sub => x.iter().zip(&y).map(|(a, b)| self.base.sub(a, b)).collect(),
-            FieldOp::Mul => self.mul(t, &x, &y),
-        };
-        Ok(self.encode(&out))
+        self.math.apply(op, a, b).map_err(field_error)
     }
+}
 
-    fn mul(&self, t: usize, x: &[B::E], y: &[B::E]) -> Vec<B::E> {
-        let mut out = vec![self.base.zero(); x.len()];
-        // `mul_into` needs temporary memory. Level t uses 2 * x.len() base elements. Each lower level uses a maximum
-        // of half the quantity of the next higher level. Thus, the total is less than 4 * x.len().
-        self.mul_into(t, x, y, &mut out, &mut vec![self.base.zero(); 4 * x.len()]);
-        out
-    }
-
-    // This function writes x * y at level t to `out`.
-    // [HAC §2.6.3], [HAC 2.196] Step 1: multiply the two polynomials. Step 2: calculate the remainder modulo f(x).
-    // [HAC 2.196] is applicable to each field F. Thus, each level uses the same two steps. [FIPS197 §4.2] shows an example.
-    fn mul_into(&self, t: usize, x: &[B::E], y: &[B::E], out: &mut [B::E], scratch: &mut [B::E]) {
-        // [HAC 2.113] Level 0 is Z_p. Do one multiplication modulo p.
-        // Stwo, for p = 2^31 - 1: starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/m31.rs:102-108.
-        if t == 0 {
-            out[0] = self.base.mul(&x[0], &y[0]);
-            return;
-        }
-        // f(x) = x^k - r(x). `terms` contains the non-zero coefficients r_i.
-        // x is a_0..a_{k-1} and y is b_0..b_{k-1}. Each coefficient has s base elements.
-        let (k, terms) = &self.levels[t - 1];
-        if t == 1 && *k == 2 {
-            // Reduce the quadratic term directly using x^2 = r_0 + r_1*x.
-            let high = self.base.mul(&x[1], &y[1]);
-            out[0] = self.base.mul(&x[0], &y[0]);
-            out[1] = self.base.add(&self.base.mul(&x[0], &y[1]), &self.base.mul(&x[1], &y[0]));
-            for (i, coefficient) in terms {
-                let reduced = self.base.mul(&coefficient[0], &high);
-                out[*i] = self.base.add(&out[*i], &reduced);
-            }
-            return;
-        }
-        let s = x.len() / k;
-        // `r` gets the product c_0..c_{2k-2}. `tmp` gets one product from level t-1. Set `r` to 0.
-        let (r, rest) = scratch.split_at_mut((2 * k - 1) * s);
-        let (tmp, rest) = rest.split_at_mut(s);
-        r.iter_mut().for_each(|v| *v = self.base.zero());
-        // Step 1 [HAC 2.188]: c_m is the sum of all a_i * b_j with i + j = m.
-        // Stwo, for k = 2: starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/cm31.rs:48-49 and
-        // crates/stwo/src/core/fields/qm31.rs:79-80.
-        for i in 0..*k {
-            for j in 0..*k {
-                // tmp = a_i * b_j at level t-1.
-                self.mul_into(t - 1, &x[i * s..(i + 1) * s], &y[j * s..(j + 1) * s], tmp, rest);
-                // c_{i+j} = c_{i+j} + tmp.
-                r[(i + j) * s..(i + j + 1) * s].iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a = self.base.add(a, b));
-            }
-        }
-        // Step 2 [HAC 2.191]: divide by f(x). Start with the highest term. Because x^k = r(x) modulo f(x), replace
-        // c_m * x^m with c_m * x^(m-k) * r(x). Thus, add r_i * c_m to c_{m-k+i} for each term r_i.
-        // The index m-k+i is less than m. If it is k or more, a subsequent iteration reduces it.
-        for m in (*k..2 * k - 1).rev() {
-            // `high[..s]` is c_m. `low` contains the coefficients with a lower index.
-            let (low, high) = r.split_at_mut(m * s);
-            for (i, c) in terms {
-                // tmp = r_i * c_m at level t-1. `c` is r_i.
-                self.mul_into(t - 1, c, &high[..s], tmp, rest);
-                // c_{m-k+i} = c_{m-k+i} + tmp.
-                // Example for k = 2: the only iteration is m = 2. It adds r_0 * c_2 to c_0, and c_2 = bd.
-                // If r_0 = -1 (p - 1 in Z_p), this is the term `- bd` in
-                // starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/cm31.rs:48-49.
-                // If r_0 = 2 + i, this is the term `+ rbd` in crates/stwo/src/core/fields/qm31.rs:79-80 of the same commit.
-                // Line 14 of that file gives r.
-                low[(m - k + i) * s..(m - k + i + 1) * s].iter_mut().zip(tmp.iter()).for_each(|(a, b)| *a = self.base.add(a, b));
-            }
-        }
-        // The remainder is c_0..c_{k-1}.
-        // Example for k = 3 and r(x) = r_0:
-        //   c_0 = a_0*b_0 + r_0*(a_1*b_2 + a_2*b_1)
-        //   c_1 = a_0*b_1 + a_1*b_0 + r_0*a_2*b_2
-        //   c_2 = a_0*b_2 + a_1*b_1 + a_2*b_0
-        // arkworks-rs/algebra@d168323a6c7a ff/src/fields/models/cubic_extension.rs:565-575 calculates the same result.
-        out.clone_from_slice(&r[..k * s]);
-    }
+fn field_error(error: TowerError) -> TxScriptError {
+    let reason = match error {
+        TowerError::DegreeOverflow => "field degree overflows",
+        TowerError::MalformedExtension => "malformed field extension level",
+        TowerError::NonCanonicalElement => "field element is not canonical",
+        TowerError::InvalidOperandWidth => "operand width does not match the defined field",
+    };
+    TxScriptError::InvalidState(reason.to_string())
 }
 
 #[cfg(test)]
@@ -445,32 +273,37 @@ mod tests {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
     /// The reference for these tests: Z_p with `num-bigint` arithmetic and without Montgomery form.
-    impl Base for BigUint {
+    struct BigBase(BigUint);
+
+    impl Base for BigBase {
+        fn limbs(&self) -> u64 {
+            (*SIZES.iter().find(|size| self.0.bits() as usize <= **size).unwrap() / 64) as u64
+        }
+    }
+
+    impl ArithmeticBase for BigBase {
         type E = BigUint;
         fn width(&self) -> usize {
-            width_of(self)
-        }
-        fn limbs(&self) -> u64 {
-            (*SIZES.iter().find(|size| self.bits() as usize <= **size).unwrap() / 64) as u64
+            width_of(&self.0)
         }
         fn decode(&self, bytes: &[u8]) -> Option<BigUint> {
             let v = BigUint::from_bytes_le(bytes);
-            (v < *self).then_some(v)
+            (v < self.0).then_some(v)
         }
         fn encode(&self, e: &BigUint, out: &mut Vec<u8>) {
-            out.extend(limb(e, width_of(self)));
+            out.extend(limb(e, width_of(&self.0)));
         }
         fn zero(&self) -> BigUint {
             BigUint::ZERO
         }
         fn add(&self, a: &BigUint, b: &BigUint) -> BigUint {
-            (a + b) % self
+            (a + b) % &self.0
         }
         fn sub(&self, a: &BigUint, b: &BigUint) -> BigUint {
-            (a + self - b) % self
+            (a + &self.0 - b) % &self.0
         }
         fn mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
-            a * b % self
+            a * b % &self.0
         }
     }
 
@@ -712,7 +545,7 @@ mod tests {
                 levels.extend([vec![3u8], random_element(&mut rng, p, 6)].concat());
             }
             let bytes = p.to_bytes_le();
-            let (field, big) = (Field::define(&bytes, &levels).unwrap(), Tower::new(p.clone(), &levels).unwrap());
+            let (field, big) = (Field::define(&bytes, &levels).unwrap(), Tower::new(BigBase(p.clone()), &levels).unwrap());
             // The modulus uses the first size that is not smaller than the modulus. The price to define Z_p uses this size.
             let size = *SIZES.iter().find(|size| p.bits() as usize <= **size).unwrap();
             assert_eq!(field.size(), size, "p {p}");
@@ -810,12 +643,14 @@ mod tests {
         use ark_ff::{BigInt, BigInteger, Field as _, PrimeField};
         struct Ark;
         impl Base for Ark {
+            fn limbs(&self) -> u64 {
+                4
+            }
+        }
+        impl ArithmeticBase for Ark {
             type E = Fq;
             fn width(&self) -> usize {
                 32
-            }
-            fn limbs(&self) -> u64 {
-                4
             }
             fn decode(&self, bytes: &[u8]) -> Option<Fq> {
                 let mut limbs = [0u64; 4];
@@ -845,7 +680,7 @@ mod tests {
         // u^2 = -1, v^3 = 9 + u, w^2 = v
         let levels =
             [vec![2], encode(&p, &[&p - 1u8, BigUint::ZERO]), vec![3], small(&[9, 1], 6), vec![2], small(&[0, 0, 1], 12)].concat();
-        let big = Tower::new(p.clone(), &levels).unwrap();
+        let big = Tower::new(BigBase(p.clone()), &levels).unwrap();
         let mont = Tower::new(Mont::<{ U256::LIMBS }>::new(&p.to_bytes_le()), &levels).unwrap();
         let ark = Tower::new(Ark, &levels).unwrap();
         let native = |op: FieldOp, a: &[u8], b: &[u8]| {

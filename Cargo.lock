@@ -3480,6 +3480,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaspa-field-math"
+version = "2.1.0"
+
+[[package]]
 name = "kaspa-grpc-client"
 version = "2.1.0"
 dependencies = [
@@ -4209,6 +4213,7 @@ dependencies = [
  "kaspa-addresses",
  "kaspa-consensus-core",
  "kaspa-core",
+ "kaspa-field-math",
  "kaspa-hashes",
  "kaspa-r0-recursion-legacy",
  "kaspa-txscript-errors",
