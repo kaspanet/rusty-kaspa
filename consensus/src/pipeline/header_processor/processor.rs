@@ -33,7 +33,7 @@ use crate::{
 use crossbeam_channel::{Receiver, Sender};
 use itertools::Itertools;
 use kaspa_consensus_core::{
-    BlockHashSet, BlockLevel,
+    BlockHashSet, BlockLevel, KType,
     blockhash::{BlockHashes, ORIGIN},
     blockstatus::BlockStatus::{self, StatusHeaderOnly, StatusInvalid},
     config::genesis::GenesisBlock,
@@ -58,6 +58,7 @@ pub struct HeaderProcessingContext {
     pub known_direct_parents: BlockHashes,
 
     // Staging data
+    pub dagknight_ranks: Vec<(Hash, KType)>,
     pub topology_ghostdag_data: Option<Arc<GhostdagData>>,
     pub coloring_ghostdag_data: Option<Arc<GhostdagData>>,
     pub block_window_for_difficulty: Option<Arc<BlockWindowHeap>>,
@@ -81,6 +82,7 @@ impl HeaderProcessingContext {
             block_level,
             pruning_point,
             known_direct_parents,
+            dagknight_ranks: Vec::new(),
             topology_ghostdag_data: None,
             coloring_ghostdag_data: None,
             block_window_for_difficulty: None,
@@ -304,8 +306,6 @@ impl HeaderProcessor {
         let block_level = self.validate_header_in_isolation(header)?;
         self.validate_parent_relations(header)?;
         let mut ctx = self.build_processing_context(header, block_level);
-        // TODO[DK]: This part triggers the inserts to DK store. Aggregate those changes and commit all at once during commit_header.
-        // aggregate it into the context.
         self.ghostdag(&mut ctx);
         self.pre_pow_validation(&mut ctx, header)?;
 
@@ -355,8 +355,9 @@ impl HeaderProcessor {
     fn ghostdag(&self, ctx: &mut HeaderProcessingContext) {
         let coloring_ghostdag_data = self.coloring_ghostdag_store.get_data(ctx.hash).optional().unwrap().unwrap_or_else(|| {
             Arc::new(if self.dagknight_activation.is_active(ctx.header.daa_score) {
-                let DagknightData { selected_parent: dk_sp, .. } =
-                    self.dagknight_executor.dagknight_with_preserved_ranks(ctx.hash, &ctx.known_direct_parents);
+                let DagknightData { selected_parent: dk_sp, winning_ranks, .. } =
+                    self.dagknight_executor.dagknight(&ctx.known_direct_parents);
+                ctx.dagknight_ranks = winning_ranks;
                 self.coloring_ghostdag_manager.incremental_coloring(&ctx.known_direct_parents, dk_sp)
             } else {
                 self.coloring_ghostdag_manager.ghostdag(&ctx.known_direct_parents)
@@ -398,6 +399,8 @@ impl HeaderProcessor {
         self.daa_excluded_store.insert_batch(&mut batch, ctx.hash, Arc::new(ctx.mergeset_non_daa.unwrap())).unwrap();
         self.headers_store.insert_batch(&mut batch, ctx.hash, ctx.header, ctx.block_level).unwrap();
         self.depth_store.insert_batch(&mut batch, ctx.hash, ctx.merge_depth_root.unwrap(), ctx.finality_point.unwrap()).unwrap();
+        // TODO[DK]: Reconsider where this fits within the context of syncing in dagknight
+        self.dagknight_executor.rank_store.insert_ranks_batch(&mut batch, ctx.hash, &ctx.dagknight_ranks).unwrap();
 
         //
         // Reachability and header chain stores
@@ -463,6 +466,7 @@ impl HeaderProcessor {
         // This data might have been already written when applying the pruning proof.
         self.topology_ghostdag_store.insert_batch(&mut batch, ctx.hash, topology_ghostdag_data).idempotent().unwrap();
         self.coloring_ghostdag_store.insert_batch(&mut batch, ctx.hash, coloring_ghostdag_data).idempotent().unwrap();
+        self.dagknight_executor.rank_store.insert_ranks_batch(&mut batch, ctx.hash, &ctx.dagknight_ranks).unwrap();
 
         let mut relations_write = self.relations_store.write();
         relations_write.insert_batch(&mut batch, ctx.hash, ctx.known_direct_parents).idempotent().unwrap();

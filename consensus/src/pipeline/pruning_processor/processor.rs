@@ -9,7 +9,6 @@ use crate::{
         services::reachability::{MTReachabilityService, ReachabilityService},
         stores::{
             conflict_zone_coloring::ConflictZoneColoringStore,
-            dagknight_rank::RankStore,
             ghostdag::{CompactGhostdagData, GhostdagStoreReader},
             headers::HeaderStoreReader,
             past_pruning_points::PastPruningPointsStoreReader,

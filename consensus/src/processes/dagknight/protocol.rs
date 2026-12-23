@@ -16,7 +16,7 @@ use crate::{
         stores::{
             children::ChildrenStore,
             conflict_zone_coloring::{ColoringData, ColoringKind, ConflictZoneColoringStore, ConflictZoneColoringStoreReader},
-            dagknight_rank::RankStore,
+            dagknight_rank::RankStoreReader,
             headers::HeaderStoreReader,
             reachability::{MemoryReachabilityStore, ReachabilityStore, ReachabilityStoreReader},
             relations::{MemoryRelationsStore, RelationsStore, RelationsStoreReader},
@@ -94,7 +94,7 @@ pub struct DagknightExecutor<
     D: RelationsStoreReader + Clone,
     E: UmcCascadeStoreReader + Clone + 'static,
     R: ReachabilityStoreReader + Clone,
-    P: RankStore + 'static,
+    P: RankStoreReader + 'static,
 > {
     pub genesis_hash: Hash,
     pub coloring_store: Arc<C>,
@@ -108,6 +108,8 @@ pub struct DagknightExecutor<
 
 #[derive(Clone)]
 pub struct DagknightData {
+    /// Winning rank for each resolved conflict, in resolution order.
+    pub winning_ranks: Vec<(Hash, KType)>,
     pub selected_parent: Hash,               // The selected parent for this call
     pub conflict_ordered_parents: Vec<Hash>, // The rest of the parents, ordered by conflict hierarchy (parents from latest/topmost conflicts first)
 }
@@ -118,18 +120,10 @@ impl<
     D: RelationsStoreReader + Clone,
     E: UmcCascadeStore + Clone,
     R: ReachabilityStoreReader + Clone,
-    P: RankStore + 'static,
+    P: RankStoreReader + 'static,
 > DagknightExecutor<C, O, D, E, R, P>
 {
     pub fn dagknight(&self, parents: &[Hash]) -> DagknightData {
-        self.resolve_conflicts(parents, None)
-    }
-
-    pub fn dagknight_with_preserved_ranks(&self, block_hash: Hash, parents: &[Hash]) -> DagknightData {
-        self.resolve_conflicts(parents, Some(block_hash))
-    }
-
-    fn resolve_conflicts(&self, parents: &[Hash], block_hash: Option<Hash>) -> DagknightData {
         /*
             input: a set of block parents
             output: the selected parent + incremental metadata
@@ -152,6 +146,7 @@ impl<
         let mut conflict_genesis = self.common_chain_ancestor(parents);
         let mut curr_subgroup = Arc::new(parents.iter().unique().copied().collect_vec());
         let mut conflict_ordered_parents = vec![];
+        let mut winning_ranks = Vec::new();
         debug!("conflict_genesis: {:#?}", conflict_genesis);
 
         while curr_subgroup.len() > 1 {
@@ -200,9 +195,7 @@ impl<
             };
 
             debug!("Dagknight conflict {}: winning rank {}", conflict_genesis, winning_rank);
-            if let Some(block_hash) = block_hash {
-                self.rank_store.insert_rank(block_hash, conflict_genesis, winning_rank).unwrap();
-            }
+            winning_ranks.push((conflict_genesis, winning_rank));
 
             // Add the non-winners to the ordered parents
             agreement_grouping.iter().for_each(|(&nca, subgroup)| {
@@ -222,7 +215,7 @@ impl<
 
         debug!("dk::sp: {} | conflict_ordered_parents: {:?}", curr_subgroup[0], conflict_ordered_parents);
 
-        DagknightData { selected_parent: curr_subgroup[0], conflict_ordered_parents }
+        DagknightData { selected_parent: curr_subgroup[0], conflict_ordered_parents, winning_ranks }
     }
 
     fn common_chain_ancestor(&self, parents: &[Hash]) -> Hash {
