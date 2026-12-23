@@ -16,7 +16,7 @@ The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies
 
 ## How the optimized kernel works
 
-The [Rust port](../src/lib.rs) adapts [Ori Newman’s implementation](https://github.com/someone235/rusty-kaspa/tree/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src). It preserves the previous opcode rules for odd moduli, redundant high zero bytes, degree limits and pricing. The cost constants still come from the original Montgomery implementation. Validating the pricing schedule across the full input range remains separate work.
+The [Rust port](../src/lib.rs) adapts [Ori Newman’s implementation](https://github.com/someone235/rusty-kaspa/tree/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src). It preserves the previous opcode rules for odd moduli, redundant high zero bytes, degree limits and pricing. The cost constants still come from the original Montgomery implementation. See [the 70-query proof and field benchmarks](benchmarks.md) for measured performance. Validating the pricing schedule across the full input range remains separate work.
 
 `Tower::apply` reuses coefficient buffers. For a mixed-width product, the narrower operand scales each matching block of the wider operand. For example, CM31 × QM31 takes two CM31 products. An equal-width call to `Tower::add_product` adds the product to the current output, so recursive calls can accumulate directly into their destination. At the top level, `apply` zeroes the destination first.
 
