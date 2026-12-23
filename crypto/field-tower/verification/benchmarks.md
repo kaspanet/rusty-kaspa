@@ -1,6 +1,6 @@
 # Field tower performance on the 70-query STWO proof
 
-The standalone Rust port preserved the verification speedup. Across six trials it took **17.72 ms** to execute the verifier and **18.69 ms** to replay all 17 transactions. That is 11.7% and 10.3% less time respectively than Ori’s pure Rust version on this machine.
+The standalone Rust port took **37.9% less time for the single script** and **37.3% less for the 17-transaction replay** than the previous optimized Rust baseline. The port combines [Ori Newman’s multiply-accumulate approach](https://github.com/someone235/rusty-kaspa/blob/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src/field.rs#L220-L262) with the [standalone tower kernel](../src/lib.rs). Recursive calls accumulate `out += x * y` directly into the destination. Only high powers need scratch storage during reduction.
 
 | Workload | Previous Rust | FLINT | Ori’s Rust | Port | vs. previous | vs. Ori |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -9,11 +9,13 @@ The standalone Rust port preserved the verification speedup. Across six trials i
 
 The single script uses an unlimited test budget. It consumes 507,303,849 script units for 766,455 script bytes and 880,848 payload bytes. It measures VM execution only. The 17-transaction test times sequential acceptance in the test ledger through the join, including mass checks and UTXO updates. All builds reported 15 definitions, 1,655,687 estimated bytes and 6,058,157 compute mass for that replay. These are local execution times. They exclude proving, transaction construction, propagation and block inclusion.
 
+**Output allocation.** In a separate five-trial check, switching only Ori’s result encoding from `vec![0; len]` to [reserving capacity and appending coefficients](../src/lib.rs#L197-L201) brought the single script from 19.81 to 17.55 ms, close to the port’s 17.66 ms. Disabling glibc’s thread cache narrowed the same gap to 0.33 ms in three trials, so the gain may vary by allocator.
+
 ## Field operations
 
 The port recorded lower medians than previous Rust in **41 of 41** cases. Compared with Ori, the port was faster in **33 of 33** arithmetic cases and **1 of 8** definitions. Arithmetic includes operand decoding and result encoding. Definition includes setup and teardown. All 33 arithmetic batch hashes matched across the four builds.
 
-Setup is a separate tradeoff. Ori stores small buffers inline with `SmallVec`. The port keeps dependency-free `Vec` buffers, a single scratch allocation and a precomputed level index. The single-script verifier defines the field once, then reuses its buffers. This comparison changes several things together, so it does not assign a speedup to any one change.
+Setup is a separate tradeoff. Ori stores small buffers inline with `SmallVec`. The port keeps dependency-free `Vec` buffers, a single scratch allocation and a precomputed level index. The single-script verifier defines the field once, then reuses its buffers.
 
 All times below are nanoseconds per call. Percentages show the change in latency, so negative means faster. Small differences can be noise.
 
