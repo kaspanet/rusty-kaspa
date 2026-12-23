@@ -1,13 +1,14 @@
 # Field tower arithmetic in Lean and Rust
 
-This experiment checks the arithmetic behind [the field opcodes](../../txscript/src/field.rs) in two ways. Lean specifies a complete tower over an arbitrary commutative ring and proves selected laws about it. [Google Anneal](https://github.com/google/anneal/blob/anneal-v0.2.0-alpha.19/docs/alpha.md) connects a proof to the Rust compiler’s intermediate representation (MIR) for **one helper**. The full recursive multiplication routine still needs a proof.
+This experiment checks the arithmetic behind [the field opcodes](../../txscript/src/field.rs) in two ways. Lean proves that a recursive multiplication algorithm returns the correct product for every valid finite tower over a commutative ring. [Google Anneal](https://github.com/google/anneal/blob/anneal-v0.2.0-alpha.19/docs/alpha.md) connects a proof to the Rust compiler’s intermediate representation (MIR) for **one helper**. Connecting Rust’s full `mul_into` to the mathematical algorithm remains open.
 
 | What was checked | Result |
 | --- | --- |
 | [Whole tower](#from-a-descriptor-to-a-tower-element) | Lean checked descriptor round-trips, sparse storage, unique level widths, zero padding and coefficient order. |
-| [Algebra](TowerLaws.lean) | Lean proved both scalar multiplication paths, the degree bound, the quadratic shortcut and one descending reduction step for arbitrary degree. |
+| [Mathematical product](#why-multiplication-works) | Lean proved the convolution coefficients, the complete descending reduction, multiplication at arbitrary depth and the scalar and quadratic shortcuts. |
+| [Normal forms](#why-normal-forms-are-unique) | Every quotient element has exactly one full-width coefficient vector, including over rings with zero divisors. |
 | [Rust reduction index](index/Spec.lean) | Anneal verified termination and the exact result for `i < k ≤ m < 2^64`, with runtime overflow checks off. |
-| [Recursive multiplication](../src/lib.rs) | Anneal captured the actual generic routine instantiated over the [mod-17 test backend](../tests/support/mod17.rs), with overflow checks on. The generated proof obligations remain open. |
+| [Rust multiplication](../src/lib.rs) | Anneal captured the actual generic routine instantiated over the [mod-17 test backend](../tests/support/mod17.rs), with overflow checks on. The generated proof obligations remain open. |
 | [Iterator and indexed implementations](compare.rs) | All 24,163,783 tested products matched. Both versions use the same test backend. |
 
 The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript provides Montgomery arithmetic, coefficient encoding and script pricing. These sit outside the proofs. See the [remaining work](#roadmap-to-a-complete-proof).
@@ -23,7 +24,7 @@ cargo anneal setup
 crypto/field-math/verification/verify.sh
 ```
 
-For the mathematical specification alone, run `crypto/field-math/verification/verify.sh --lean-only` with Lean 4.35.0. This does not need Anneal or Mathlib.
+For the mathematical proofs alone, run `crypto/field-math/verification/verify.sh --lean-only` with Lean 4.35.0. This does not need Anneal or Mathlib.
 
 Run the Rust checks independently.
 
@@ -55,28 +56,48 @@ Lean [derives both equations from the decoded descriptor](TowerExamples.lean). A
 
 The [worked examples](TowerExamples.lean) also use a reducible relation over integers modulo 9. Setting $x=3$ and $y=2$ satisfies $x^2=0$ and $y^2=1+x$. The vector `[1,2,3,4]` evaluates to 1 in that model. Reversing it gives 5. This checks that coefficient order matters even when the base has zero divisors.
 
-The next loop proof has an explicit target, [`Tower.CorrectProduct`](TowerEncoding.lean). Both operands and the output must have exactly the chosen level’s width, and the output must represent their product in the quotient. The theorem `correctProduct_iff_eval` reduces the equality to multiplication in every compatible model. Mixed-width operands enter this statement after padding. For the [modulo-17 Rust fixture](../tests/tower.rs), Lean proves that squaring `[0,0,0,1]` gives `[3,3,0,0]` in the quotient.
+## Why multiplication works
 
-The mathematical model uses unbounded natural numbers for widths. It leaves byte decoding, machine overflow checks, uniqueness of normal forms and correctness of Rust multiplication open. The Lean specification is independent of the Anneal proof about one Rust helper.
+The main theorem is [`Tower.multiply_correct`](TowerProduct.lean). For every valid tower and every pair of [full-width inputs](TowerElements.lean), the recursive Lean algorithm returns a full-width result representing their product in the quotient. This is the [`CorrectProduct` specification](TowerEncoding.lean). Shorter operands are padded before applying this theorem.
 
-## What the proof connects
+1. **Convolution.** At a layer of degree $k$, [`convolution_coeff`](TowerConvolution.lean) proves that coefficient $m$ collects precisely the products with $i+j=m$. The unreduced result has $2k-1$ slots.
+2. **Descending reduction.** The relation $X^k=r(X)$ moves a high term $c_m X^m$ to $c_m X^{m-k}r(X)$. Every destination is below $m$. The [single-step identity](TowerLaws.lean) extends to [the full loop](TowerReduction.lean), which records a quotient $Q$ and returns a remainder $D$ of width $k$. At every evaluation point the identity is $AB=D+Q(X^k-r(X))$.
+3. **Recursion.** Each coefficient at this layer is itself a lower-level element. The induction hypothesis justifies its multiplication. In every model of the tower the modulus term vanishes, so the remainder represents the product.
 
-At one level of the tower the modulus is $X^k-r(X)$. To reduce the term $c_m X^m$ for $m \ge k$, the code adds $r_i c_m$ to each coefficient at index $m-k+i$. The [general reduction theorem](TowerLaws.lean) shows that this changes the polynomial by a multiple of the modulus. If $i < k$, each destination is strictly below $m$, so the loop can proceed from higher powers to lower ones.
+The [shortcut proofs](TowerShortcuts.lean) cover coefficient-wise scaling and direct reduction at the first quadratic level. The [modulo-17 fixture](../tests/tower.rs) also computes `[0,0,0,1]` squared as `[3,3,0,0]` in Lean.
 
-The [Anneal proof](index/Proof.lean) shows that the actual Rust `reduction_index` returns the natural number `m - k + i`, strictly below `m`, under the stated bounds. The selected run verified one of 24 Rust bodies and replayed 3,116 declarations with no proof placeholders. It relies on Anneal’s pinned compiler capture and experimental MIR semantics.
+## Why normal forms are unique
+
+[`Tower.exists_element`](TowerNormalForm.lean) proves that every expression in the quotient has a representative of the stated width. The [bounded remainder lemma](TowerRemainder.lean) shows that two degree-bounded polynomials whose difference is a formal multiple of the monic modulus agree coefficient by coefficient.
+
+Why is the representative unique even over rings with zero divisors? Equality in our quotient means equality in **every** compatible model. To distinguish two coefficient vectors, it suffices to build one model that separates them.
+
+For a monic relation $X^k=r(X)$, take sequences satisfying $u_{n+k}=\sum_{i<k}r_i u_{n+i}$. The [recurrence proof](TowerRecurrence.lean) shows that the first $k$ entries can be chosen freely. The [shift operator](TowerOperators.lean) moves every entry one place and satisfies the same monic relation on these sequences. Applying a polynomial in the shift to a sequence whose initial values have a single 1 picks out one coefficient at position zero.
+
+This gives a [separating extension](TowerExtension.lean) for each layer. [Induction over the tower](TowerUnique.lean) then shows that two full-width vectors representing the same element agree at every position. The proof needs no assumption that nonzero coefficients are invertible.
+
+As a result, [`Tower.correctProduct_iff_eq_multiply`](TowerUnique.lean) characterizes the result uniquely. Both shortcuts return exactly the same coefficient lists as general multiplication.
+
+## What remains between Lean and Rust
+
+The mathematical algorithm uses dense coefficient lists and unbounded natural numbers. The Rust implementation uses sparse updates, slices, scratch storage and machine integers. The `Tower*.lean` files are standalone proofs written for this project. They run without Anneal.
+
+For the [selected Rust helper](index/request.json), Anneal generates a Lean representation of the captured Rust code and the claim to check. The repository supplies the [specification](index/Spec.lean) and [proof](index/Proof.lean). Connecting the full Rust implementation to the mathematical product theorem is a separate proof obligation.
+
+The selected proof shows that the actual Rust `reduction_index` returns the natural number `m - k + i`, strictly below `m`, under the stated bounds. The selected run verified one of 24 Rust bodies and replayed 3,116 declarations with no proof placeholders. It relies on Anneal’s pinned compiler capture and experimental MIR semantics.
 
 The [request](index/request.json) uses the scalar profile with runtime overflow checks **off**. The workspace release profile enables them. Lean separately proves both intermediate values fit in 64 bits under the same bounds. Verifying the checked build and showing that every call supplies valid inputs remain open.
 
 ## Roadmap to a complete proof
 
-The first milestone is a theorem about the entire multiplication routine. The second is an end-to-end claim about the arithmetic opcodes under production build settings. Each box needs evidence that a reviewer can replay.
+The checklist separates the mathematical proof from the link to compiled Rust and the rest of the opcode implementation.
 
 ### 1. Close the multiplication proof
 
 - [ ] **Match the release build.** Replay the [index proof](index/Proof.lean) with Profile v2, overflow checks enabled and the actual target and panic configuration. Show that valid inputs cannot trigger either overflow assertion. Keep the current result labeled separately until then.
 - [x] **Specify a whole tower.** [Model the relations](#from-a-descriptor-to-a-tower-element), coefficient order, padding and sparse reduction terms for arbitrary finite depth. Prove the invariants for decoded descriptors.
-- [ ] **Prove uniqueness of normal forms.** Show that every quotient element has exactly one coefficient vector of the prescribed width. In particular, equality of two encoded vectors of valid width must imply component-wise equality.
-- [ ] **Prove the loops.** Show that convolution accumulates exactly the products with `i + j = m`. Lift the single-step theorem to the entire descending loop by induction. Prove that the result has degree below `k` and is congruent to the product at every tower level.
+- [x] **Prove uniqueness of normal forms.** [Prove that every quotient element has exactly one full-width coefficient vector](#why-normal-forms-are-unique).
+- [x] **Prove the mathematical loops.** [Prove convolution, descending reduction and recursive multiplication](#why-multiplication-works) for arbitrary valid towers.
 - [ ] **Discharge the Rust preconditions.** Derive `i < k ≤ m` from the actual loops and descriptors. Prove recursive calls decrease the level, every offset and slice fits, scratch space suffices, and every output coefficient is initialized. Include the scalar and quadratic shortcuts.
 - [ ] **Connect MIR to the model.** Replace the open Profile v2 goals with a proof that the captured `mul_into` terminates and writes exactly the specified result. Start with Mod17. Include a negative control where changing one destination index makes verification fail.
 
