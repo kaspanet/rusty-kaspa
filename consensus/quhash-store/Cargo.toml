@@ -23,7 +23,13 @@ serde.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
+
+[[bench]]
+name = "spend_set"
+harness = false
 
 [lints]
 workspace = true

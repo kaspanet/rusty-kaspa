@@ -3780,11 +3780,13 @@ dependencies = [
 name = "kaspa-quhash-store"
 version = "2.3.0"
 dependencies = [
+ "criterion",
  "kaspa-database",
  "kaspa-hashes",
  "kaspa-quhash",
  "kaspa-utils",
  "parking_lot",
+ "rand 0.8.6",
  "rocksdb",
  "serde",
  "zerocopy 0.8.42",
