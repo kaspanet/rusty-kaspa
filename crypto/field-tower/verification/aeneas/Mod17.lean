@@ -16,5 +16,6 @@ def mod17 : FieldTower.Base Unit (Fin 17) where
   add _ a b := .ok (a + b)
   sub _ a b := .ok (a - b)
   mul _ a b := .ok (a * b)
+  add_mul _ sum a b := .ok (sum + a * b)
 
 end FieldTowerVerification

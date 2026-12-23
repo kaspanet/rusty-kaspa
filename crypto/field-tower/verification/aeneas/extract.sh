@@ -46,7 +46,7 @@ cd -- "$crate_dir"
 
 # Select the actual generic method and its reachable dependencies from the unmodified crate.
 if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
-    --start-from crate::Tower::mul_into --dest-file "$output_dir/field_tower.llbc" \
+    --start-from crate::Tower::add_product --dest-file "$output_dir/field_tower.llbc" \
     -- src/lib.rs --crate-name=field_tower --crate-type=lib --edition=2024 \
     --target=x86_64-unknown-linux-gnu -C overflow-checks=yes --out-dir "$output_dir/rust" \
     >"$output_dir/charon.log" 2>&1; then
@@ -54,7 +54,7 @@ if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
     exit 1
 fi
 
-# Recursive loop definitions let Lean check mutual recursion between loop bodies and mul_into.
+# Recursive loop definitions let Lean check mutual recursion between loop bodies and add_product.
 if ! "$aeneas" -backend lean -namespace FieldTower -dest "$output_dir" -no-progress-bar \
     -loops-to-rec -warnings-as-errors -emit-json "$output_dir/field_tower.llbc" \
     >"$output_dir/aeneas.log" 2>&1; then
@@ -63,8 +63,8 @@ if ! "$aeneas" -backend lean -namespace FieldTower -dest "$output_dir" -no-progr
 fi
 
 model="$output_dir/FieldTower.lean"
-if ! grep -qx 'namespace FieldTower' "$model" || ! grep -qE '^def Tower\.mul_into([[:space:]]|$)' "$model"; then
-    printf '%s\n' 'The expected FieldTower.Tower.mul_into definition is missing.' >&2
+if ! grep -qx 'namespace FieldTower' "$model" || ! grep -qE '^def Tower\.add_product([[:space:]]|$)' "$model"; then
+    printf '%s\n' 'The expected FieldTower.Tower.add_product definition is missing.' >&2
     exit 1
 fi
 if grep -nE '^[[:space:]]*(axiom|opaque)[[:space:]]|(^|[^[:alnum:]_])(sorry|admit)($|[^[:alnum:]_])' "$model"; then

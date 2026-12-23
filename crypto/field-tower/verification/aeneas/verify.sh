@@ -53,17 +53,18 @@ run_cmd do
     | throwError "Missing FieldTower module"
   let some mod17Id := env.getModuleIdx? `Mod17
     | throwError "Missing Mod17 module"
-  let kernel := `FieldTower.Tower.mul_into
+  let kernel := `FieldTower.Tower.add_product
   unless env.getModuleIdxFor? kernel == some modelId && env.hasExposedBody kernel do
-    throwError "Missing body for FieldTower.Tower.mul_into"
+    throwError "Missing body for FieldTower.Tower.add_product"
   let permitted := #[`propext, `Classical.choice, `Quot.sound]
   let proofs := #[
     (`Proofs, `FieldTowerVerification.reduction_index_spec),
-    (`Proofs, `FieldTowerVerification.mul_into_base_spec),
-    (`Proofs, `FieldTowerVerification.mul_into_base_matches_tower),
-    (`QuadraticLoop, `FieldTowerVerification.mul_into_loop0_spec),
-    (`Quadratic, `FieldTowerVerification.mul_into_quadratic_matches_tower),
-    (`QuadraticWitness, `FieldTowerVerification.mul_into_mod17_quadratic_matches_tower)]
+    (`Proofs, `FieldTowerVerification.add_mul_default_spec),
+    (`Proofs, `FieldTowerVerification.add_product_base_spec),
+    (`Proofs, `FieldTowerVerification.add_product_base_matches_tower),
+    (`QuadraticLoop, `FieldTowerVerification.add_product_loop0_spec),
+    (`Quadratic, `FieldTowerVerification.add_product_quadratic_matches_tower),
+    (`QuadraticWitness, `FieldTowerVerification.add_product_mod17_quadratic_matches_tower)]
   let mut auditedModules := #[modelId, mod17Id]
   for (moduleName, proof) in proofs do
     let some moduleId := env.getModuleIdx? moduleName

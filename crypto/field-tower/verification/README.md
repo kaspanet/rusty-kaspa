@@ -9,10 +9,18 @@ The [field opcodes](../../txscript/src/field.rs) use a [Rust arithmetic kernel](
 | [Normal forms](#why-normal-forms-are-unique) | Every quotient element has exactly one full-width coefficient vector, including over rings with zero divisors. |
 | [Anneal reduction index](index/Spec.lean) | Anneal verified termination and the exact result for `i < k ≤ m < 2^64`, with runtime overflow checks off. |
 | [Anneal multiplication](../src/lib.rs) | Anneal captured the actual generic routine instantiated over the [mod-17 test backend](../tests/support/mod17.rs), with overflow checks on. The generated proof obligations remain open. |
-| [Aeneas multiplication](aeneas/README.md) | Lean proves the checked reduction index, the base case and the [level-one quadratic shortcut](aeneas/README.md#quadratic-shortcut) for arbitrary coefficients, assuming correct base operations. The general recursive proof is open. |
-| [Iterator and indexed implementations](compare.rs) | All 24,163,783 tested products matched. Both versions use the same test backend. |
+| [Aeneas multiplication](aeneas/README.md) | Lean proves the checked reduction index, the base case and the [level-one quadratic shortcut](aeneas/README.md#quadratic-shortcut) for arbitrary coefficients, assuming correct base operations. These proofs allow an arbitrary initial accumulator. The general recursive proof is open. |
+| [Original and accumulating kernels](compare.rs) | All 24,163,783 tested products matched. Both versions use the same test backend. |
 
-The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript provides Montgomery arithmetic, coefficient encoding and script pricing. These sit outside the proofs. See the [remaining work](#roadmap-to-a-complete-proof).
+The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript provides the [native and `ruint` coefficient implementations](../../txscript/src/field/coefficients.rs), encoding and script pricing. These sit outside the proofs. See the [remaining work](#roadmap-to-a-complete-proof).
+
+## How the optimized kernel works
+
+The [Rust port](../src/lib.rs) adapts [Ori Newman’s implementation](https://github.com/someone235/rusty-kaspa/tree/a18a81d4ea86331b7e060428c1a4cd94c16a2fff/crypto/txscript/src). It preserves the previous opcode rules for odd moduli, redundant high zero bytes, degree limits and pricing. The cost constants still come from the original Montgomery implementation. Validating the pricing schedule across the full input range remains separate work.
+
+`Tower::apply` reuses coefficient buffers. For a mixed-width product, the narrower operand scales each matching block of the wider operand. For example, CM31 × QM31 takes two CM31 products. An equal-width call to `Tower::add_product` adds the product to the current output, so recursive calls can accumulate directly into their destination. At the top level, `apply` zeroes the destination first.
+
+Each level of width `n = k*s` stores its high powers in `n-s` slots and leaves `s-1` for its child. One reusable buffer of `n-1` coefficients suffices. The proof target receives the depth explicitly so that Anneal can follow the same descriptor slice through recursive calls. No separate implementation is compiled for verification.
 
 ## Reproduce the results
 
@@ -36,7 +44,7 @@ crypto/field-tower/verification/compare.sh
 cargo test --locked --release -p kaspa-field-tower -p kaspa-txscript --lib --tests
 ```
 
-The [comparison](compare.sh) covers all $17^6 = 24{,}137{,}569$ ordered combinations of two quadratic operands and two reduction coefficients over $\mathbb{F}_{17}$. Another 26,214 deterministic products cover cubic, mixed-level and recursive cases through degree 12. This checks that the [loop rewrite](https://github.com/michaelsutton/rusty-kaspa/commit/340b172bcae089b0c249202cb7bb0975f9000762) preserves the tested behavior. Both versions could share a mistake.
+The [comparison](compare.sh) covers all $17^6 = 24{,}137{,}569$ ordered combinations of two quadratic operands and two reduction coefficients over $\mathbb{F}_{17}$. Another 26,214 deterministic products cover cubic, mixed-level and recursive cases through degree 12. The [comparison script](compare.sh) builds the original iterator-based kernel from Git and compares it with the accumulating kernel in this checkout. Both versions could share a mistake.
 
 ## From a descriptor to a tower element
 
@@ -87,7 +95,7 @@ The mathematical algorithm uses dense coefficient lists and unbounded natural nu
 
 For the [selected Rust helper](index/request.json), Anneal generates a Lean representation of the captured Rust code and the claim to check. The repository supplies the [specification](index/Spec.lean) and [proof](index/Proof.lean). Connecting the full Rust implementation to the mathematical product theorem is a separate proof obligation.
 
-The selected proof shows that the actual Rust `reduction_index` returns the natural number `m - k + i`, strictly below `m`, under the stated bounds. The selected run verified one of 24 Rust bodies and replayed 3,116 declarations with no proof placeholders. It relies on Anneal’s pinned compiler capture and experimental MIR semantics.
+The selected proof shows that the actual Rust `reduction_index` returns the natural number `m - k + i`, strictly below `m`, under the stated bounds. The selected run verified one of 21 Rust bodies and replayed 3,116 declarations with no proof placeholders. It relies on Anneal’s pinned compiler capture and experimental MIR semantics.
 
 The [request](index/request.json) uses the scalar profile with runtime overflow checks **off**. The workspace release profile enables them. Lean separately proves both intermediate values fit in 64 bits under the same bounds. Verifying the checked build and showing that every call supplies valid inputs remain open.
 
@@ -103,18 +111,18 @@ The checklist separates the mathematical proof from the link to compiled Rust an
 - [x] **Prove the mathematical loops.** [Prove convolution, descending reduction and recursive multiplication](#why-multiplication-works) for arbitrary valid towers.
 - [ ] **Discharge the Rust preconditions.** Derive `i < k ≤ m` from the actual loops and descriptors. Prove recursive calls decrease the level, every offset and slice fits, scratch space suffices, and every output coefficient is initialized. Include the scalar and quadratic shortcuts.
 - [ ] **Connect the generic Aeneas translation to the model.** [Prove the remaining branches](aeneas/README.md#remaining-work) against the shared mathematical specification.
-- [ ] **Connect Anneal’s MIR to the model.** Replace the open Profile v2 goals with a proof that the captured `mul_into` terminates and writes exactly the specified result. Start with Mod17. Include a negative control where changing one destination index makes verification fail.
+- [ ] **Connect Anneal’s MIR to the model.** Replace the open Profile v2 goals with a proof that the captured `add_product` terminates and writes exactly the specified result. Start with Mod17. Include a negative control where changing one destination index makes verification fail.
 
 ### 2. Cover the production opcode
 
-- [ ] **Replace the test backend assumption.** State the required laws for `Base` and prove them for the Montgomery adapter at every supported width, or itemize any remaining trusted library assumptions. Show that the generic code uses only those laws. A proof for Mod17 alone cannot establish this.
+- [ ] **Replace the test backend assumption.** State the required laws for `Base` and prove them for the native and `ruint` adapters at every supported width, or itemize any remaining trusted library assumptions. Show that the generic code uses only those laws. A proof for Mod17 alone cannot establish this.
 - [ ] **Cover the public API.** Connect descriptor parsing, canonical encoding, mixed-level promotion, addition, subtraction and multiplication to [txscript](../../txscript/src/field.rs). Check that malformed inputs return the specified errors without panics on every supported target.
 - [ ] **Check resource bounds separately.** Bound allocation, recursion and operation counts for accepted inputs, including sparse and dense descriptors. Compare the bounds with the charged units. Validate the pricing constants with repeatable benchmarks on supported platforms.
 - [ ] **Make the evidence reproducible.** Pin compiler and proof toolchains in CI. Run both scripts, the Rust suite and the STWO fixture from a clean checkout. Record the source revision, target, flags, selected bodies and assumptions with each receipt. Fail on unexpected coverage loss, added assumptions or proof placeholders.
 
 ## Inspect the open multiplication goals
 
-This optional diagnostic appends the test backend to an unchanged copy of the library. It selects `Tower::<Mod17, u8>::mul_into` and keeps runtime overflow checks enabled. **Expect a nonzero exit** after capture because the generated Profile v2 proof template has open goals.
+This optional diagnostic appends the test backend to an unchanged copy of the library. It selects `Tower::<Mod17, u8>::add_product` and keeps runtime overflow checks enabled. **Expect a nonzero exit** after capture because the generated Profile v2 proof template has open goals.
 
 ```sh
 tmp=$(mktemp -d)
@@ -123,8 +131,8 @@ cp crypto/field-tower/Cargo.toml "$tmp/client/"
 cat crypto/field-tower/src/lib.rs crypto/field-tower/tests/support/mod17.rs > "$tmp/client/src/lib.rs"
 cargo anneal init --manifest-path "$tmp/client/Cargo.toml" --profile v2 --proof-dir "$tmp/proof"
 cargo anneal verify --manifest-path "$tmp/client/Cargo.toml" --overflow-checks \
-  --instantiate '{"path":"Tower::<B, E>::mul_into","args":["Mod17","u8"]}' \
+  --instantiate '{"path":"Tower::<B, E>::add_product","args":["Mod17","u8"]}' \
   --proof-dir "$tmp/proof" --artifacts "$tmp/artifacts"
 ```
 
-Inspect `$tmp/artifacts/capture/Captured.lean` for the five internal bodies covering recursion, coefficient addition, multiplication and zero, and the reduction index. No stubs are used. Whole-crate capture still encounters unsupported generic items and closures in this Anneal release.
+Inspect `$tmp/artifacts/capture/Captured.lean` for seven captured bodies. These are the accumulator, destination selection, reduction index and the Mod17 implementations of zero, addition, multiplication and multiply-accumulate. This capture uses the default `add_mul` implementation. It does not cover the native override.

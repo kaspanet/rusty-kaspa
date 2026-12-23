@@ -1,32 +1,33 @@
-# Aeneas verification of field tower multiplication
+# Aeneas verification of field tower accumulation
 
-[Charon](https://github.com/AeneasVerif/charon) reads the [Rust kernel](../../src/lib.rs) with overflow checks enabled. [Aeneas](https://github.com/AeneasVerif/aeneas) turns `Tower::mul_into` and its dependencies into a Lean module called `FieldTower`. The generated function takes the coefficient operations as a parameter. We can state what multiplication must do once, then prove separately that a concrete backend meets those conditions.
+[Charon](https://github.com/AeneasVerif/charon) reads the [Rust kernel](../../src/lib.rs) with overflow checks enabled. [Aeneas](https://github.com/AeneasVerif/aeneas) turns `Tower::add_product` and its dependencies into a Lean module called `FieldTower`. The generated function takes the coefficient operations as a parameter. It accumulates the product of its inputs into the supplied output.
 
 ## What Lean checks
 
-[Proofs.lean](Proofs.lean) connects two parts of the generated code to the same mathematical definitions used by the standalone proofs.
+[Proofs.lean](Proofs.lean) connects the generated code to the same mathematical definitions used by the standalone proofs.
 
 - `reduction_index_spec` uses [the mathematical bounds](../TowerLaws.lean). For machine integers with `i < k ≤ m`, the checked subtraction and addition succeed, and the result is exactly `m - k + i < m`.
-- `mul_into_base_spec` covers level zero. With nonempty input and output slices, Rust reads the first coefficient of each input and updates the first output coefficient. It preserves the output tail and scratch. This assumes the supplied `Base.mul` succeeds and represents multiplication in a commutative ring.
-- `mul_into_base_matches_tower` uses that fact for one-coefficient inputs and output. It proves that the entire represented output equals the result of [`Tower.multiply`](../TowerProduct.lean).
+- `add_mul_default_spec` proves that the generated default computes `sum + a * b` when the supplied multiplication and addition succeed and represent those ring operations.
+- `add_product_base_spec` covers level zero. With nonempty input and output slices, Rust adds the product of the first input coefficients to the first output coefficient. It preserves the output tail and scratch. The proof assumes the supplied `Base.add_mul` succeeds and represents `sum + a * b` in a commutative ring.
+- `add_product_base_matches_tower` uses that fact for one-coefficient inputs and output. The entire represented output equals the initial output plus the product given by [the tower specification](../TowerProduct.lean).
 
 ## Quadratic shortcut
 
-[`mul_into_quadratic_matches_tower`](Quadratic.lean) covers the generated kernel at level 1 with degree 2. For arbitrary inputs $a+bX$ and $c+dX$ and the rule $X^2=r_0+r_1 X$, its two output coefficients are
+[`add_product_quadratic_matches_tower`](Quadratic.lean) covers the generated kernel at level 1 with degree 2. For inputs $a+bX$ and $c+dX$, an initial output $u+vX$, and the rule $X^2=r_0+r_1 X$, the two final coefficients are
 
 $$
-(ac+r_0bd,\; ad+bc+r_1bd).
+(u+ac+r_0bd,\; v+ad+bc+r_1bd).
 $$
 
-The proof applies to any commutative ring with decidable equality. It assumes that the supplied base addition and multiplication succeed and represent the corresponding ring operations. Each input and the output have two coefficients. The output can start with any values, and the kernel leaves the scratch buffer unchanged.
+The proof applies to any commutative ring with decidable equality. It assumes the supplied multiplication and `add_mul` succeed and implement their ring laws. The inputs and output each have two coefficients. The scratch buffer is unchanged, and any higher descriptor levels are irrelevant at this depth.
 
-The [loop proof](QuadraticLoop.lean) checks the terms after decoding. Their indices and represented coefficients must match [the sparse rule](../TowerSparse.lean) for `[[r₀], [r₁]]`. This covers all four layouts, including the rule $X^2=0$ with no stored terms. The [full branch proof](Quadratic.lean) combines the loop with the initial products and uses [the shortcut identity](../TowerUnique.lean) to equate the entire represented output with `Tower.multiply`.
+The [loop proof](QuadraticLoop.lean) uses the checked reduction index to update each retained coefficient at its original position. The decoded indices and coefficients must match [the sparse rule](../TowerSparse.lean) for `[[r₀], [r₁]]`. This covers all four layouts, including the rule $X^2=0$ with no stored terms. The [full branch proof](Quadratic.lean) combines these updates with the initial products and uses [the shortcut identity](../TowerUnique.lean) to equate the represented output with the mathematical accumulator plus `Tower.multiply`.
 
-[The Mod17 corollary](QuadraticWitness.lean) constructs the sparse rule and supplies the arithmetic laws for the [Lean backend over integers modulo 17](Mod17.lean). Its inputs and rule coefficients are universally quantified. The production Montgomery adapter still needs its own proof.
+[The Mod17 corollary](QuadraticWitness.lean) constructs the sparse rule and supplies the arithmetic laws for the [Lean backend over integers modulo 17](Mod17.lean). The inputs, rule coefficients and initial accumulator are universally quantified. The production native and `ruint` implementations still need their own proofs.
 
-[Two execution tests](Examples.lean) run the generated function with a Lean implementation of arithmetic modulo 17. For the [two-level Rust fixture](../../tests/tower.rs), squaring `[0,0,0,1]` gives `[3,3,0,0]`. For the sparse relation $X^3=1+X^2$, squaring $X^2$ gives `[1,1,1]`. These tests exercise recursive calls and descending reduction on specific inputs. The general recursive case remains open.
+[Two execution checks](Examples.lean) run the generated function with the Mod17 backend and nonzero initial output and scratch. For the [two-level Rust fixture](../../tests/tower.rs), adding the square of `[0,0,0,1]` to `[2,4,6,8]` gives `[5,7,6,8]`. For the sparse relation $X^3=1+X^2$, adding the square of $X^2$ to `[16,5,7]` gives `[0,6,8]`. These checks exercise recursive calls and descending reduction on specific inputs. The general recursive case remains open.
 
-The [standalone multiplication theorem](../TowerProduct.lean) covers every valid tower. To connect the remaining Rust branches to it, we must prove that the first of the two returned buffers represents the expected coefficients for any initial scratch contents.
+The [standalone multiplication theorem](../TowerProduct.lean) covers every valid tower. The remaining Rust branches need an equivalence proof for arbitrary initial output and scratch.
 
 ## Reproduce
 
@@ -55,8 +56,8 @@ The pinned release uses `-loops-to-rec`. With the default loop translation, Lean
 
 ## Remaining work
 
-1. Prove the generic convolution loop accumulates exactly the products with `i+j=m`. Show that descending sparse reduction preserves the live prefix of the [dense reference calculation](../TowerReduction.lean). Rust leaves the discarded high coefficients in scratch.
-2. Prove the scratch and slice bounds, termination and output equality by induction on the tower depth. Each nontrivial level of width `n=k*s` reserves `(2*k-1)*s + s = 2*n` slots. The next call needs at most half the current width. This explains the caller’s `4*n` allocation. The checked machine arithmetic still needs justification.
-3. Connect the decoded tower, caller preconditions and production coefficient operations to these hypotheses. The parser, mixed scalar shortcut in `apply`, Montgomery backend and opcode pricing lie outside this extraction.
+1. Prove the generic convolution loop accumulates exactly the products with `i+j=m`. Show that descending sparse reduction preserves the live prefix of the [dense reference calculation](../TowerReduction.lean). Rust accumulates low powers directly in the output and clears the high-power scratch segment before computing the unreduced coefficients.
+2. Prove the scratch and slice bounds, termination and output equality by induction on the tower depth. A recursive level of width `n=k*s` reserves `(k-1)*s` slots for its high powers, and its child of width `s` needs at most `s-1` slots by the same argument. The planned bound is `n-1` slots, which is the caller's allocation. The checked machine arithmetic still needs justification.
+3. Connect the decoded tower, caller preconditions and production coefficient operations to these hypotheses. The parser, mixed-width shortcut in `apply`, native and `ruint` backends and opcode pricing lie outside this extraction.
 
 The proofs rely on Charon’s translation of Rust MIR, Aeneas’s functional translation and its models of Rust library operations. [Anneal](../README.md) checks its own claims separately under its own toolchain.

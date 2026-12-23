@@ -28,78 +28,89 @@ theorem reduction_index_spec (m k i : Usize) (hi : i.val < k.val) (hk : k.val �
   have exactIndex : result.val = m.val - k.val + i.val := hresult.trans (by rw [hoffset.1])
   exact ⟨exactIndex, exactIndex ▸ smaller, exactIndex ▸ indexBound, subtractionBound⟩
 
-
 universe u v w
 
-/-- At level zero, the generated kernel reads the first two coefficients through
-the checked slice model, sets the first output coefficient, and preserves the
-remaining output coefficients and scratch. The sole backend law is its
-successful multiplication as viewed through the coefficient representation. -/
-theorem mul_into_base_spec {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R]
-    (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
-    (x y out scratch : Slice E) (repr : E → R)
-    (hx : 0 < x.val.length) (hy : 0 < y.val.length) (hout : 0 < out.val.length)
-    (hmul : ∀ a b, base.mul self.base a b ⦃ product => repr product = repr a * repr b ⦄) :
-    FieldTower.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
-      0#usize x y out scratch ⦃ result =>
-        ∃ product, result.1.val = product :: out.val.drop 1 ∧ result.2 = scratch ∧
-          repr product = repr (x.val[0]'hx) * repr (y.val[0]'hy) ⦄ := by
-  rw [FieldTower.Tower.mul_into.eq_1, ite_eq_left rfl]
-  apply spec_bind (Slice.index_usize_spec x (0#usize) (by simpa using hx))
-  intro a ha
-  apply spec_bind (Slice.index_usize_spec y (0#usize) (by simpa using hy))
-  intro b hb
+/-- The generated default implementation obeys the fused accumulation law
+when the supplied multiplication and addition obey their coefficient laws. -/
+theorem add_mul_default_spec {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R]
+    (baseInst : FieldTower.Base B E) (base : B) (repr : E → R) (sum a b : E)
+    (hmul : ∀ x y, baseInst.mul base x y ⦃ product => repr product = repr x * repr y ⦄)
+    (hadd : ∀ x y, baseInst.add base x y ⦃ result => repr result = repr x + repr y ⦄) :
+    FieldTower.Base.add_mul.default baseInst base sum a b
+      ⦃ result => repr result = repr sum + repr a * repr b ⦄ := by
+  unfold FieldTower.Base.add_mul.default
   apply spec_bind (hmul a b)
   intro product hproduct
+  simpa only [hproduct] using hadd sum product
+
+/-- At level zero, the generated kernel accumulates into the first
+output coefficient and preserves the remaining output coefficients and scratch. -/
+theorem add_product_base_spec {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R]
+    (baseInst : FieldTower.Base B E) (base : B)
+    (levels : Slice (Usize × alloc.vec.Vec (Usize × alloc.vec.Vec E)))
+    (x y out scratch : Slice E) (repr : E → R)
+    (hx : 0 < x.val.length) (hy : 0 < y.val.length) (hout : 0 < out.val.length)
+    (haddMul : ∀ sum a b, baseInst.add_mul base sum a b
+      ⦃ result => repr result = repr sum + repr a * repr b ⦄) :
+    FieldTower.Tower.add_product baseInst baseInst.corecloneCloneInst baseInst.corecmpPartialEqInst
+      base levels 0#usize x y out scratch ⦃ result =>
+        ∃ coefficient, result.1.val = coefficient :: out.val.drop 1 ∧ result.2 = scratch ∧
+          repr coefficient = repr (out.val[0]'hout) + repr (x.val[0]'hx) * repr (y.val[0]'hy) ⦄ := by
+  rw [FieldTower.Tower.add_product.eq_1, ite_eq_left rfl]
   have outBound : (0#usize).val < out.length := by simpa using hout
   apply spec_bind (Slice.index_mut_usize_spec out (0#usize) outBound)
   rintro ⟨old, setter⟩ hpair
   change old = out.val[(0#usize).val]'outBound ∧ setter = out.set (0#usize) at hpair
-  rw [hpair.1, hpair.2]
-  have unchanged : out.set (0#usize) (out.val[(0#usize).val]'outBound) = out := by
-    apply (Slice.eq_iff _ _).mpr
-    rw [Slice.set_val_eq, List.set_getElem_self]
-  rw [Aeneas.Std.uncurry_apply_pair, unchanged]
-  apply spec_bind (Slice.update_spec out (0#usize) product outBound)
-  intro newOut hnewOut
+  apply spec_bind (Slice.index_usize_spec x (0#usize) (by simpa using hx))
+  intro a ha
+  apply spec_bind (Slice.index_usize_spec y (0#usize) (by simpa using hy))
+  intro b hb
+  apply spec_bind (haddMul old a b)
+  intro coefficient hcoefficient
   apply (spec_ok _).mpr
-  refine ⟨product, ?_, rfl, ?_⟩
-  · rw [hnewOut, Slice.set_val_eq]
-    change out.val.set 0 product = product :: out.val.drop 1
+  refine ⟨coefficient, ?_, rfl, ?_⟩
+  · rw [hpair.2, Slice.set_val_eq]
+    change out.val.set 0 coefficient = coefficient :: out.val.drop 1
     cases hlist : out.val with
     | nil => simp [hlist] at hout
     | cons head tail => simp
-  · change a = x.val[0]'hx at ha
+  · have oldValue : old = out.val[0]'hout := hpair.1
+    change a = x.val[0]'hx at ha
     change b = y.val[0]'hy at hb
-    simpa only [ha, hb] using hproduct
+    simpa only [oldValue, ha, hb] using hcoefficient
 
-/-- On exact-width level-zero slices, the whole output is the coefficient
-vector computed by the tower's mathematical multiplication. -/
-theorem mul_into_base_matches_tower {B : Type u} {E : Type v} {R : Type w}
-    [Lean.Grind.CommRing R] (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
+/-- On exact-width base slices, the represented output is the sum of the
+original accumulator and the coefficient vector of the mathematical product. -/
+theorem add_product_base_matches_tower {B : Type u} {E : Type v} {R : Type w}
+    [Lean.Grind.CommRing R] (baseInst : FieldTower.Base B E) (base : B)
+    (levels : Slice (Usize × alloc.vec.Vec (Usize × alloc.vec.Vec E)))
     (x y out scratch : Slice E) (repr : E → R)
     (hx : x.val.length = 1) (hy : y.val.length = 1) (hout : out.val.length = 1)
-    (hmul : ∀ a b, base.mul self.base a b ⦃ product => repr product = repr a * repr b ⦄) :
-    FieldTower.Tower.mul_into base base.corecloneCloneInst base.corecmpPartialEqInst self
-      0#usize x y out scratch ⦃ result =>
-        result.1.val.map repr = ((TowerSpec.Tower.base : TowerSpec.Tower R).multiply True.intro
-          ⟨x.val.map repr, by simpa only [List.length_map, TowerSpec.Tower.width] using hx⟩
-          ⟨y.val.map repr, by simpa only [List.length_map, TowerSpec.Tower.width] using hy⟩).val ∧
+    (haddMul : ∀ sum a b, baseInst.add_mul base sum a b
+      ⦃ result => repr result = repr sum + repr a * repr b ⦄) :
+    FieldTower.Tower.add_product baseInst baseInst.corecloneCloneInst baseInst.corecmpPartialEqInst
+      base levels 0#usize x y out scratch ⦃ result =>
+        result.1.val.map repr = ((TowerSpec.Tower.base : TowerSpec.Tower R).addElement
+          ⟨out.val.map repr, by simpa only [List.length_map, TowerSpec.Tower.width] using hout⟩
+          ((TowerSpec.Tower.base : TowerSpec.Tower R).multiply True.intro
+            ⟨x.val.map repr, by simpa only [List.length_map, TowerSpec.Tower.width] using hx⟩
+            ⟨y.val.map repr, by simpa only [List.length_map, TowerSpec.Tower.width] using hy⟩)).val ∧
           result.2 = scratch ⦄ := by
-  apply spec_mono (mul_into_base_spec base self x y out scratch repr
-    (by omega) (by omega) (by omega) hmul)
-  rintro result ⟨product, output, scratchSame, productVal⟩
+  apply spec_mono (add_product_base_spec baseInst base levels x y out scratch repr
+    (by omega) (by omega) (by omega) haddMul)
+  rintro result ⟨coefficient, output, scratchSame, coefficientVal⟩
   refine ⟨?_, scratchSame⟩
   rw [output]
-  change (product :: out.val.drop 1).map repr =
-    [(x.val.map repr).headD 0 * (y.val.map repr).headD 0]
+  change (coefficient :: out.val.drop 1).map repr =
+    List.zipWith (· + ·) (out.val.map repr) [(x.val.map repr).headD 0 * (y.val.map repr).headD 0]
   obtain ⟨a, xs⟩ := List.length_eq_one_iff.mp hx
   obtain ⟨b, ys⟩ := List.length_eq_one_iff.mp hy
-  obtain ⟨_, outs⟩ := List.length_eq_one_iff.mp hout
-  simpa [xs, ys, outs] using congrArg (fun coefficient => [coefficient]) productVal
+  obtain ⟨old, outs⟩ := List.length_eq_one_iff.mp hout
+  simpa [xs, ys, outs] using congrArg (fun value => [value]) coefficientVal
 
 #print axioms reduction_index_spec
-#print axioms mul_into_base_spec
-#print axioms mul_into_base_matches_tower
+#print axioms add_mul_default_spec
+#print axioms add_product_base_spec
+#print axioms add_product_base_matches_tower
 
 end FieldTowerVerification
