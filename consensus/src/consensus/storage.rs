@@ -305,8 +305,8 @@ impl ConsensusStorage {
         self._db.iterator_opt(rocksdb::IteratorMode::Start, opts).map(Result::unwrap).count()
     }
 
-    /// Replace the empty genesis cursor when a test starts with a funded UTXO set.
-    #[cfg(test)]
+    /// Replace the empty genesis cursor when a test or devnet starts with a funded UTXO set.
+    #[cfg(any(test, feature = "devnet-prealloc"))]
     pub(crate) fn init_quhash_genesis(&self, genesis: Hash, cursor: kaspa_quhash::Cursor, frame: Option<kaspa_quhash::Frame>) {
         use kaspa_quhash_store::{ActiveFrameStore, BlockQueueStore, FrameDataStore};
 

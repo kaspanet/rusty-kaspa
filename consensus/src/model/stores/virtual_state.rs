@@ -325,12 +325,12 @@ pub struct VirtualStores {
 impl VirtualStores {
     pub fn new(db: Arc<DB>, lkg_virtual_state: LkgVirtualState, utxoset_cache_policy: CachePolicy, block_version: u16) -> Self {
         let quhash = block_version == BLOCK_VERSION_PQ;
-        // TODO(QuHash): Validate the persisted sink cursor before allowing QuHash restart.
+        let state = DbVirtualStateStore::open(db.clone(), lkg_virtual_state, quhash);
         if quhash {
-            assert!(db.get_pinned(tagged_key()).unwrap().is_none(), "QuHash restart requires sink cursor validation");
+            assert!(db.cf_handle(SpendSetStore::CF_NAME).is_some(), "missing QuHash spend set column family");
         }
         Self {
-            state: DbVirtualStateStore::open(db.clone(), lkg_virtual_state, quhash),
+            state,
             utxo_set: DbUtxoSetStore::new(db.clone(), utxoset_cache_policy, DatabaseStorePrefixes::VirtualUtxoset.into()),
             spend_set: SpendSetStore::new(db),
         }
@@ -545,17 +545,6 @@ mod tests {
         let mut key = legacy_row_key();
         key.push(2);
         key
-    }
-
-    #[test]
-    #[should_panic(expected = "QuHash restart requires sink cursor validation")]
-    fn quhash_rejects_restart_until_sink_cursor_validation() {
-        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let mut stores = VirtualStores::new(db.clone(), LkgVirtualState::default(), CachePolicy::Empty, BLOCK_VERSION_PQ);
-        let state = VirtualState { utxo_commitment: UtxoCommitment::genesis(BLOCK_VERSION_PQ), ..Default::default() };
-        stores.state.set(Arc::new(state)).unwrap();
-        drop(stores);
-        VirtualStores::new(db, LkgVirtualState::default(), CachePolicy::Empty, BLOCK_VERSION_PQ);
     }
 
     #[test]

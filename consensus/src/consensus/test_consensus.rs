@@ -85,14 +85,13 @@ impl TestConsensus {
         create_temp_db!(configure_consensus_db(builder, config.block_version(), true))
     }
 
-    // TODO(QuHash): Switch both temporary DB constructors back to Consensus::new with restart support.
     /// Creates a test consensus instance based on `config` with a temp DB and the provided `notification_sender`
     pub fn with_notifier(config: &Config, notification_sender: Sender<Notification>, context: SubscriptionContext) -> Self {
         let (db_lifetime, db) = Self::create_temp_db(config);
         let notification_root = Arc::new(ConsensusNotificationRoot::with_context(notification_sender, context));
         let counters = Default::default();
         let tx_script_cache_counters = Default::default();
-        let consensus = Arc::new(Consensus::new_inner(
+        let consensus = Arc::new(Consensus::new(
             db,
             Arc::new(config.clone()),
             Default::default(),
@@ -114,7 +113,7 @@ impl TestConsensus {
         let notification_root = Arc::new(ConsensusNotificationRoot::new(dummy_notification_sender));
         let counters = Default::default();
         let tx_script_cache_counters = Default::default();
-        let consensus = Arc::new(Consensus::new_inner(
+        let consensus = Arc::new(Consensus::new(
             db,
             Arc::new(config.clone()),
             Default::default(),

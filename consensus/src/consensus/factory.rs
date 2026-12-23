@@ -1,5 +1,7 @@
 #[cfg(feature = "devnet-prealloc")]
-use super::utxo_set_override::{set_genesis_utxo_commitment_from_config, set_initial_utxo_set};
+pub use super::utxo_set_override::set_genesis_utxo_commitment_from_config;
+#[cfg(feature = "devnet-prealloc")]
+use super::utxo_set_override::set_initial_utxo_set;
 use super::{Consensus, ctl::Ctl};
 use crate::{
     model::stores::{U64Key, quhash::SpendSetStore},
@@ -270,7 +272,7 @@ pub struct Factory {
 
 /// A staging DB is new even though it skips genesis. An existing QuHash DB
 /// must already contain the sink's spend set, so never recreate it on reopen.
-pub(super) fn configure_consensus_db<P, S>(
+pub(crate) fn configure_consensus_db<P, S>(
     builder: ConnBuilder<P, false, S, i32>,
     block_version: u16,
     is_new: bool,
@@ -394,7 +396,7 @@ impl ConsensusFactory for Factory {
         let db = self.open_db(dir, true);
 
         let session_lock = SessionLock::new();
-        let consensus = Arc::new(Consensus::new(
+        let consensus = Arc::new(Consensus::new_inner(
             db.clone(),
             Arc::new(self.config.to_builder().skip_adding_genesis().build()),
             session_lock.clone(),
@@ -403,6 +405,7 @@ impl ConsensusFactory for Factory {
             self.tx_script_cache_counters.clone(),
             entry.creation_timestamp,
             self.mining_rules.clone(),
+            true,
         ));
 
         // The default for the body_missing_anticone_set is an empty vector, which corresponds precisely to the state before a consensus commit.
@@ -496,6 +499,40 @@ mod tests {
         drop(db);
         let db = open("new", BLOCK_VERSION_PQ, false).unwrap();
         assert!(db.get_cf(&db.cf_handle(SpendSetStore::CF_NAME).unwrap(), digest).unwrap().is_some());
+    }
+
+    #[test]
+    fn quhash_factory_distinguishes_restart_from_staging() {
+        use super::{ConsensusFactory, ConsensusNotificationRoot, Factory, MiningRules, RocksDbPreset};
+        use kaspa_consensus_core::config::{ConfigBuilder, params::TESTNET14_PARAMS};
+        use std::sync::Arc;
+
+        let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
+        let dir = get_kaspa_tempdir();
+        let (_lifetime, management) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let (tx, _rx) = async_channel::unbounded();
+        let factory = Factory::new(
+            management,
+            &config,
+            dir.path().to_owned(),
+            1,
+            Arc::new(ConsensusNotificationRoot::new(tx)),
+            Default::default(),
+            Default::default(),
+            32,
+            Arc::new(MiningRules::default()),
+            RocksDbPreset::Default,
+            64 * 1024 * 1024,
+            None,
+            None,
+        );
+
+        // Both paths skip genesis. Only the active DB already has a sink cursor.
+        drop(factory.new_active_consensus());
+        let (active, _active_ctl) = factory.new_active_consensus();
+        assert_eq!(active.unguarded_session_blocking().get_sink(), config.genesis.hash);
+        let (staging, _staging_ctl) = factory.new_staging_consensus();
+        assert!(!staging.unguarded_session_blocking().is_pruning_utxoset_stable());
     }
 
     #[test]
