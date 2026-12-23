@@ -19,7 +19,7 @@ fn push(s: &mut Vec<u8>, d: &[u8]) {
 }
 
 fn bytes(rng: &mut StdRng, n: usize) -> Vec<u8> {
-    (0..n).map(|_| rng.r#gen()).collect()
+    (0..n).map(|_| rng.r#gen::<u8>()).collect()
 }
 
 struct Defined {
