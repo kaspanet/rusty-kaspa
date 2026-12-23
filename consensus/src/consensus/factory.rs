@@ -8,7 +8,7 @@ use crate::{
     pipeline::ProcessingCounters,
 };
 use itertools::Itertools;
-use kaspa_consensus_core::{api::ConsensusApi, config::Config, constants::BLOCK_VERSION_PQ, mining_rules::MiningRules};
+use kaspa_consensus_core::{api::ConsensusApi, config::Config, mining_rules::MiningRules};
 use kaspa_consensus_notify::root::ConsensusNotificationRoot;
 use kaspa_consensusmanager::{ConsensusFactory, ConsensusInstance, DynConsensusCtl, SessionLock};
 use kaspa_core::{debug, time::unix_now, warn};
@@ -65,7 +65,7 @@ pub struct MultiConsensusMetadata {
     version: u32,
 }
 
-pub const LATEST_DB_VERSION: u32 = 7;
+pub const LATEST_DB_VERSION: u32 = 8;
 impl Default for MultiConsensusMetadata {
     fn default() -> Self {
         Self {
@@ -270,21 +270,13 @@ pub struct Factory {
     cache_budget: Option<usize>,
 }
 
-/// A staging DB is new even though it skips genesis. An existing QuHash DB
-/// must already contain the sink's spend set, so never recreate it on reopen.
-pub(crate) fn configure_consensus_db<P, S>(
-    builder: ConnBuilder<P, false, S, i32>,
-    block_version: u16,
-    is_new: bool,
-) -> ConnBuilder<P, false, S, i32> {
-    if block_version == BLOCK_VERSION_PQ {
-        builder
-            .with_column_family(SpendSetStore::CF_NAME, SpendSetStore::configure_cf)
-            .with_create_if_missing(is_new)
-            .with_create_missing_column_families(is_new)
-    } else {
-        builder
-    }
+/// Every v8 consensus DB includes SpendSet, even while MuHash is active. A staging
+/// DB is new even though it skips genesis. Never recreate a missing family on restart.
+pub(crate) fn configure_consensus_db<P, S>(builder: ConnBuilder<P, false, S, i32>, is_new: bool) -> ConnBuilder<P, false, S, i32> {
+    builder
+        .with_column_family(SpendSetStore::CF_NAME, SpendSetStore::configure_cf)
+        .with_create_if_missing(is_new)
+        .with_create_missing_column_families(is_new)
 }
 
 impl Factory {
@@ -339,7 +331,7 @@ impl Factory {
             .with_mem_budget(self.rocksdb_mem_budget)
             .with_wal_dir(self.wal_dir.clone())
             .with_cache_budget(self.cache_budget);
-        configure_consensus_db(builder, self.config.block_version(), is_new).build().unwrap()
+        configure_consensus_db(builder, is_new).build().unwrap()
     }
 }
 
@@ -474,30 +466,35 @@ impl ConsensusFactory for Factory {
 #[cfg(test)]
 mod tests {
     use super::{MultiConsensusManagementStore, SpendSetStore, configure_consensus_db};
-    use kaspa_consensus_core::constants::{BLOCK_VERSION, BLOCK_VERSION_PQ};
+    use crate::model::stores::virtual_state::VirtualStores;
     use kaspa_database::{prelude::ConnBuilder, utils::get_kaspa_tempdir};
 
     #[test]
-    fn spend_family_is_created_only_for_new_quhash_databases() {
+    fn spend_family_is_created_only_on_initialization_or_upgrade() {
         let dir = get_kaspa_tempdir();
-        let open = |name: &str, version, is_new| {
-            let builder = ConnBuilder::default().with_db_path(dir.path().join(name)).with_files_limit(10);
-            configure_consensus_db(builder, version, is_new).build()
-        };
-
-        // MuHash uses the default family. A QuHash reopen must fail if either
-        // the database or the spend family is missing.
-        let db = open("legacy", BLOCK_VERSION, true).unwrap();
-        assert!(db.cf_handle(SpendSetStore::CF_NAME).is_none());
+        let builder = |name: &str| ConnBuilder::default().with_db_path(dir.path().join(name)).with_files_limit(10);
+        let open = |name, is_new| configure_consensus_db(builder(name), is_new).build();
+        assert!(open("new", false).is_err());
+        let db = open("new", true).unwrap();
+        assert!(db.cf_handle(SpendSetStore::CF_NAME).is_some());
         drop(db);
-        assert!(open("legacy", BLOCK_VERSION_PQ, false).is_err());
-        assert!(open("new", BLOCK_VERSION_PQ, false).is_err());
 
-        let db = open("new", BLOCK_VERSION_PQ, true).unwrap();
+        // A normal reopen must fail until the explicit upgrade has created the family.
+        drop(builder("legacy").build().unwrap());
+        assert!(open("legacy", false).is_err());
+        let upgrade = || {
+            let db = builder("legacy").with_column_family_discovery().build().unwrap();
+            VirtualStores::upgrade_to_v8(&db).unwrap();
+        };
+        upgrade();
+        let db = open("legacy", false).unwrap();
         let digest = [1; kaspa_quhash::Hash384::SIZE];
         db.put_cf(&db.cf_handle(SpendSetStore::CF_NAME).unwrap(), digest, []).unwrap();
         drop(db);
-        let db = open("new", BLOCK_VERSION_PQ, false).unwrap();
+
+        // Retry after family creation but before the management version was persisted.
+        upgrade();
+        let db = open("legacy", false).unwrap();
         assert!(db.get_cf(&db.cf_handle(SpendSetStore::CF_NAME).unwrap(), digest).unwrap().is_some());
     }
 

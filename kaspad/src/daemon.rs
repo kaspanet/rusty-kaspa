@@ -7,6 +7,7 @@ use kaspa_consensus_core::{
     constants::TRANSIENT_BYTE_TO_MASS_FACTOR,
     errors::config::{ConfigError, ConfigResult},
     mining_rules::MiningRules,
+    network::NetworkType,
 };
 use kaspa_consensus_notify::{root::ConsensusNotificationRoot, service::NotifyService};
 use kaspa_core::{core::Core, debug, info};
@@ -27,7 +28,9 @@ use kaspa_utils_tower::counters::TowerConnectionCounters;
 
 use kaspa_addressmanager::AddressManager;
 use kaspa_consensus::{
-    consensus::factory::MultiConsensusManagementStore, model::stores::headers::DbHeadersStore, pipeline::monitor::ConsensusMonitor,
+    consensus::factory::MultiConsensusManagementStore,
+    model::stores::{headers::DbHeadersStore, virtual_state::VirtualStores},
+    pipeline::monitor::ConsensusMonitor,
 };
 use kaspa_consensus::{
     consensus::factory::{Factory as ConsensusFactory, LATEST_DB_VERSION},
@@ -287,6 +290,15 @@ fn configure_rocksdb(args: &Args) -> (RocksDbPreset, usize, Option<usize>, Optio
 pub fn create_core_with_runtime(runtime: &Runtime, args: &Args, fd_total_budget: i32) -> (Arc<Core>, Arc<RpcCoreService>) {
     let network = args.network();
 
+    // TODO(QuHash): Lift this restriction once migration from an existing MuHash history is supported.
+    match (network.network_type, network.suffix) {
+        (NetworkType::Devnet | NetworkType::Simnet, _) | (NetworkType::Testnet, Some(14)) => {}
+        _ => {
+            println!("This build supports only devnet, simnet and testnet-14 until QuHash migration is available.");
+            exit(1);
+        }
+    }
+
     let mut fd_remaining: u32 = fd_total_budget.try_into().unwrap();
     let utxo_files_limit: i32 = if args.utxoindex {
         let utxo_files_limit = fd_remaining / 10;
@@ -479,6 +491,20 @@ do you confirm? (answer y/n or pass --yes to the Kaspad command line to confirm 
 However, downgrading to an older node version later will require deleting the database.
 Do you confirm? (y/n)";
         get_user_approval_or_exit(msg, args.yes);
+        // A retry can find families created by an interrupted upgrade.
+        let open_for_upgrade = |dir_name: String| {
+            kaspa_database::prelude::ConnBuilder::default()
+                .with_db_path(consensus_db_dir.join(dir_name))
+                .with_files_limit(10)
+                .with_preset(rocksdb_preset)
+                .with_mem_budget(rocksdb_mem_budget)
+                .with_wal_dir(wal_dir.clone())
+                .with_cache_budget(cache_budget)
+                .with_column_family_discovery()
+                .build()
+                .unwrap()
+        };
+
         if version <= 4 {
             mcms.set_version(5).unwrap();
         }
@@ -490,15 +516,7 @@ Do you confirm? (y/n)";
                     // Apply soft upgrade logic: delete relation data from higher levels
                     // and then update DB version to 6
 
-                    let consensus_db = kaspa_database::prelude::ConnBuilder::default()
-                        .with_db_path(consensus_db_dir.clone().join(current_consensus_db))
-                        .with_files_limit(10)
-                        .with_preset(rocksdb_preset)
-                        .with_mem_budget(rocksdb_mem_budget)
-                        .with_wal_dir(wal_dir.clone())
-                        .with_cache_budget(cache_budget)
-                        .build()
-                        .unwrap();
+                    let consensus_db = open_for_upgrade(current_consensus_db);
 
                     let start_level: u8 = 1;
                     let start_level_bytes = start_level.to_le_bytes();
@@ -536,6 +554,16 @@ Do you confirm? (y/n)";
         // no manual migration needed, but internal schema changes
         if version <= 6 {
             mcms.set_version(7).unwrap();
+        }
+        if version <= 7 {
+            if let Some(dir_name) = mcms.active_consensus_dir_name().unwrap() {
+                let consensus_db = open_for_upgrade(dir_name);
+                VirtualStores::upgrade_to_v8(&consensus_db).unwrap();
+            }
+            // Persist the downgrade guard before changing virtual state in the separate consensus DB.
+            // The virtual state store upgrades the row on open, even after a restart at version 8.
+            mcms.set_version(8).unwrap();
+            meta_db.flush_wal(true).unwrap();
         }
         // if we reached here, db should be upgraded fully and we should exit the loop next
         assert_eq!(mcms.version().unwrap(), LATEST_DB_VERSION);

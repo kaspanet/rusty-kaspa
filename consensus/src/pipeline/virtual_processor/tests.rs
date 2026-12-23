@@ -416,7 +416,7 @@ fn quhash_genesis_seeds_block_and_virtual_in_funding_order() {
             config.params.genesis.utxo_commitment = commitment.hash();
             config.params.genesis.hash = Header::from(&config.genesis).hash;
         }
-        let (_lifetime, db) = TestConsensus::create_temp_db(&config);
+        let (_lifetime, db) = TestConsensus::create_temp_db();
         let storage = ConsensusStorage::new(db, Arc::new(config.clone()));
         let mut stores = storage.virtual_stores.write();
         let genesis = &config.genesis;
@@ -678,7 +678,7 @@ fn tn14_rejects_external_db_without_spend_set() {
 #[should_panic(expected = "missing QuHash sink cursor")]
 fn quhash_restart_requires_the_sink_cursor() {
     let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
-    let (_lifetime, db) = TestConsensus::create_temp_db(&config);
+    let (_lifetime, db) = TestConsensus::create_temp_db();
     let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
     let mut batch = rocksdb::WriteBatch::default();
     consensus.storage.block_queue_store.delete_batch(&mut batch, config.genesis.hash).unwrap();
@@ -693,7 +693,7 @@ fn quhash_restart_requires_the_sink_cursor() {
 #[should_panic(expected = "QuHash sink cursor does not match its header")]
 fn quhash_restart_checks_the_sink_commitment() {
     let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
-    let (_lifetime, db) = TestConsensus::create_temp_db(&config);
+    let (_lifetime, db) = TestConsensus::create_temp_db();
     let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
     // Replace the cursor with a valid queue for a different genesis.
     let seed =
@@ -749,7 +749,7 @@ async fn quhash_preallocated_genesis() {
     set_genesis_utxo_commitment_from_config(&mut config);
     assert_eq!(config.genesis.hash, genesis);
 
-    let (_lifetime, db) = TestConsensus::create_temp_db(&config);
+    let (_lifetime, db) = TestConsensus::create_temp_db();
     let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
     assert_eq!(consensus.block_queue_store.block_cursor(genesis).unwrap(), Cursor::initial());
     set_initial_utxo_set(&config.initial_utxo_set, Arc::clone(&consensus), genesis);
@@ -881,7 +881,7 @@ async fn quhash_pruning_follows_the_retention_root() {
     let dir = get_kaspa_tempdir();
     let open = |is_new| {
         let builder = ConnBuilder::default().with_db_path(dir.path().to_owned()).with_files_limit(32);
-        configure_consensus_db(builder, config.block_version(), is_new).build().unwrap()
+        configure_consensus_db(builder, is_new).build().unwrap()
     };
     let start = |consensus: TestConsensus| {
         seed_quhash_genesis(&consensus, &funding);
