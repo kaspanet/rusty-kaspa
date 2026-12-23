@@ -262,7 +262,7 @@ pub enum Opcodes {
     OpHashChain = 0xdf,
     OpFieldDefine = 0xe0,
     OpUnknown225 = 0xe1,
-    OpFieldInv = 0xe2,
+    OpUnknown226 = 0xe2,
     OpUnknown227 = 0xe3,
     OpUnknown228 = 0xe4,
     OpUnknown229 = 0xe5,

@@ -322,6 +322,10 @@ risc0-zkp = "=3.0.6"
 risc0-groth16 = "=3.0.6"
 risc0-zkvm = { version = "=3.1.0", default-features = false }
 risc0-zkvm-platform = "=2.2.3"
+# crypto-bigint does the Montgomery arithmetic for the field opcodes.
+# NCC Group reviewed release 0.5.2 ("Entropy Rust Cryptography Review", v1.0, 2023-08-25). Do not change the version.
+# https://www.nccgroup.com/us/research-blog/public-report-entropyrust-cryptography-review/
+crypto-bigint = { version = "=0.5.2", default-features = false }
 # workflow dependencies that are not a part of core libraries
 
 # workflow-perf-monitor = { path = "../../../workflow-perf-monitor-rs" }

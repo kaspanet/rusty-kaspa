@@ -113,13 +113,7 @@ impl HashOpcodePricing {
 const CHAIN_UNITS_PER_BLOCK: [u64; 4] = [1200, 900, 800, 1100];
 
 fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
-    let (a, b) = match op {
-        FieldOp::Inv => (vm.dstack.pop_raw::<1>()?[0].to_vec(), vec![]),
-        _ => {
-            let [a, b] = vm.dstack.pop_raw()?;
-            (a.to_vec(), b.to_vec())
-        }
-    };
+    let [a, b] = vm.dstack.pop_raw()?;
     let field = vm.field.take().ok_or_else(|| TxScriptError::InvalidState("no field defined".to_string()))?;
     vm.consume_script_units(ScriptUnits(field.units(op, a.len().max(b.len()))?))?;
     let out = field.apply(op, &a, &b)?;
@@ -1609,7 +1603,7 @@ opcode_list! {
     }
 
     opcode OpUnknown225<0xe1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpFieldInv<0xe2, 1>(self, vm) field_op(vm, FieldOp::Inv)
+    opcode OpUnknown226<0xe2, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
 
     opcode OpUnknown227<0xe3, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown228<0xe4, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1777,6 +1771,7 @@ mod test {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
             opcodes::OpUnknown225::empty().expect("Should accept empty"),
+            opcodes::OpUnknown226::empty().expect("Should accept empty"),
             opcodes::OpUnknown227::empty().expect("Should accept empty"),
             opcodes::OpUnknown228::empty().expect("Should accept empty"),
             opcodes::OpUnknown229::empty().expect("Should accept empty"),

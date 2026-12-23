@@ -320,9 +320,22 @@ impl G {
         let w = self.st[n - 1].width.max(self.st[n - 2].width);
         self.op(code, 2, Some(w));
     }
-    fn inv(&mut self) {
+    fn inv(&mut self, at: usize) {
         let w = self.top().width;
-        self.op(OpFieldInv, 1, Some(w));
+        self.read(at, w);
+        self.s.push(OpTuck);
+        self.push(w);
+        self.f(OpFieldMul);
+        self.num(1);
+        self.num(w.min(8) as i64);
+        self.op(OpNum2Bin, 2, Some(w.min(8)));
+        if w > 8 {
+            self.num(0);
+            self.num(w as i64 - 8);
+            self.op(OpNum2Bin, 2, Some(w - 8));
+            self.cat();
+        }
+        self.check("claimed inverse");
     }
     fn cat(&mut self) {
         let n = self.st.len();
@@ -426,8 +439,10 @@ const POW_PREFIX: u32 = 0x12345678;
 struct QueryLayout {
     leaf: [usize; 4],
     path: [usize; 4],
+    deep: usize,
     fri_witness: Vec<usize>,
     fri_path: Vec<usize>,
+    tw: Vec<usize>,
 }
 
 pub struct Built {
@@ -594,6 +609,10 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     let last_layer = qv(&pf.p("fri_last_layer")[0]);
     let last_layer_off = pl.put(&eq_(last_layer));
     let fri_nonce = pl.put(&nonce("fri_pow_nonce"));
+    let logup_hints = pl.put(&logup_terms.iter().flat_map(|q| eq_(*q)).collect::<Vec<_>>());
+    let den_hint = pl.put(&eq_(qmul(qadd(ONE, oods_x), m(minv(2)))));
+    let d_hint = pl.put(&eq_(qinv(groups.iter().fold(ONE, |acc, g| qmul(acc, g.d)))));
+    let ir_hints = pl.put(&ir.iter().filter(|op| op["op"] == "hint").flat_map(|op| eq_(qv(&op["v"]))).collect::<Vec<_>>());
 
     let q_base = pl.b.len();
     let mut layout: Option<QueryLayout> = None;
@@ -622,11 +641,14 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             s_acc[r.group] = qadd(s_acc[r.group], qmul(p, m(pf.sample(r.trace, r.col, k))));
         }
         let mut fri_input = ZERO;
+        let mut deep = vec![];
         for (g, s) in groups.iter().zip(&s_acc) {
             let num = qsub(qadd(qmul(g.a, m(qy)), g.b), qmul(g.d, *s));
-            let den = qsub(qmul(g.d, m(qx)), qadd(qmul(g.e, m(qy)), g.f));
-            fri_input = qadd(fri_input, qmul(num, qinv(den)));
+            let den = qinv(qsub(qmul(g.d, m(qx)), qadd(qmul(g.e, m(qy)), g.f)));
+            fri_input = qadd(fri_input, qmul(num, den));
+            deep.extend(eq_(den));
         }
+        ql.deep = rel(pl.put(&deep));
         assert_eq!(fri_input, fri_input_expected[k], "native DEEP quotient, query {k}");
 
         let mut cur = fri_input;
@@ -655,6 +677,9 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                 }
             }
             let twiddles = fri_twiddles(base, step, l == 0);
+            let skip = if l == 0 { 2 } else { 1 };
+            let hints = twiddles[0].iter().step_by(skip).chain(twiddles[1..].iter().flatten());
+            ql.tw.push(rel(pl.put(&hints.flat_map(|t| e4(*t)).collect::<Vec<_>>())));
             n_doubles = if l == 0 { step - 1 } else { step };
 
             let witness: Vec<Q> = arr(&pf.p("fri_witness")[l][k]).iter().map(qv).collect();
@@ -874,7 +899,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         }
         g.pick("z");
         g.f(OpFieldSub);
-        g.inv();
+        g.inv(logup_hints + 16 * i);
         g.take("sum");
         g.f(OpFieldAdd);
         g.name("sum");
@@ -910,7 +935,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     g.pick("t2");
     g.data(&eq_(ONE));
     g.f(OpFieldAdd);
-    g.inv();
+    g.inv(den_hint);
     g.name("den_inv");
     g.data(&eq_(ONE));
     g.take("t2");
@@ -930,7 +955,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
     mix(&mut g, &mut n_draws);
 
     g.section("transcript, proof-of-work, LogUp, OODS point");
-    emit_ir(&mut g, &ir, &oods_offset, claimed_off);
+    emit_ir(&mut g, &ir, &oods_offset, claimed_off, ir_hints);
 
     g.section("composition check (translated circuit gates)");
     draw_qm31(&mut g, &mut n_draws);
@@ -1068,7 +1093,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         g.pick(&format!("d{gi}"));
         g.f(OpFieldMul);
     }
-    g.inv();
+    g.inv(d_hint);
     g.op(OpDrop, 1, None);
     for n in ["px", "py", "coeff", "z", "alpha"] {
         g.drop_slot(n);
@@ -1196,7 +1221,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
             g.pick(&format!("f{gi}"));
             g.f(OpFieldAdd);
             g.f(OpFieldSub);
-            g.inv();
+            g.inv(qb + ql.deep + 16 * gi);
             g.pick(&format!("a{gi}"));
             g.pick("qy");
             g.f(OpFieldMul);
@@ -1258,7 +1283,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
                 }
             }
             n_doubles = if l == 0 { step - 1 } else { step };
-            emit_twiddles(g, step, l == 0);
+            emit_twiddles(g, step, l == 0, qb + ql.tw[l]);
 
             g.pick("q");
             if shift > 0 {
@@ -1413,6 +1438,7 @@ pub fn build(pf: &Proof, debug: bool) -> Parts {
         ("FRI witness", (1, qb0 + fri_sibling)),
         ("FRI path", (1, qb0 + ql.fri_path[0])),
         ("composition leaf", (1, qb0 + ql.leaf[3])),
+        ("DEEP inverse", (1, qb0 + ql.deep)),
     ]);
     Parts { digest, setup, queries: query_parts, batches, join, accepted, sections, at }
 }
@@ -1482,11 +1508,11 @@ fn half_coset(base: Pt, log_size: u32) -> Vec<Pt> {
     out
 }
 
-fn emit_twiddles(g: &mut G, step: u32, circle: bool) {
+fn emit_twiddles(g: &mut G, step: u32, circle: bool, mut at: usize) {
     if circle && step == 1 {
         g.pick("B");
         g.substr(4, 8);
-        g.inv();
+        g.inv(at);
         g.name("tw0_0");
         return;
     }
@@ -1502,8 +1528,9 @@ fn emit_twiddles(g: &mut G, step: u32, circle: bool) {
         g.name(&format!("hc{i}"));
     }
     let bits = log - 1;
-    let inverse = |g: &mut G, name: &str| {
-        g.inv();
+    let mut inverse = |g: &mut G, name: &str| {
+        g.inv(at);
+        at += 4;
         g.name(name);
     };
     let mut fold = 0;
@@ -1568,7 +1595,7 @@ fn drop_twiddles(g: &mut G) {
     }
 }
 
-fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>, claimed_off: usize) {
+fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>, claimed_off: usize, mut hints: usize) {
     let mut last_use: HashMap<u64, usize> = HashMap::new();
     for (i, op) in ir.iter().enumerate() {
         for side in ["a", "b"] {
@@ -1605,12 +1632,9 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
         match op["op"].as_str().unwrap() {
             "hint" => {
                 let o = &op["o"];
-                let (x, product) = ir[i..]
+                let product = ir[i..]
                     .iter()
-                    .find_map(|m| {
-                        (m["op"] == "mul" && (m["a"]["d"] == *o || m["b"]["d"] == *o))
-                            .then(|| (if m["a"]["d"] == *o { m["b"].clone() } else { m["a"].clone() }, m["o"].clone()))
-                    })
+                    .find_map(|m| (m["op"] == "mul" && (m["a"]["d"] == *o || m["b"]["d"] == *o)).then(|| m["o"].clone()))
                     .expect("hint without its inverse constraint");
                 let one = serde_json::json!({"c": [1, 0, 0, 0]});
                 assert!(
@@ -1618,8 +1642,8 @@ fn emit_ir(g: &mut G, ir: &[Value], oods_offset: &HashMap<(&str, usize), usize>,
                         && ((e["a"]["d"] == product && e["b"] == one) || (e["b"]["d"] == product && e["a"] == one))),
                     "hint {o} is not an inverse"
                 );
-                operand(g, &x, i, true);
-                g.inv();
+                g.read(hints, 16);
+                hints += 16;
                 g.name(&format!("v{o}"));
             }
             "eq" => {
@@ -1915,6 +1939,7 @@ fn stwo_cairo_proof_verifies_across_parallel_transactions() {
         ("FRI witness", "FRI layer 1 root"),
         ("FRI path", "FRI layer 0 root"),
         ("composition leaf", "trace tree 3 root"),
+        ("DEEP inverse", "claimed inverse"),
     ] {
         let (k, at) = dbg.at[what];
         let mut payload = dbg.part(k).payload.clone();

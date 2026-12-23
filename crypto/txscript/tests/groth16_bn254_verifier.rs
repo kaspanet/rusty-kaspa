@@ -63,7 +63,6 @@ enum Ins {
     Const(Vec<u8>),
     Read(usize, usize),
     Op(u8, V, V),
-    Inv(V),
     Substr(V, usize, usize),
     Cat(V, V),
     Bit(V, usize),
@@ -76,7 +75,7 @@ impl Ins {
         match self {
             Ins::Const(_) | Ins::Read(..) => vec![],
             Ins::Op(_, a, b) | Ins::Cat(a, b) | Ins::Check(a, b, _) => vec![*a, *b],
-            Ins::Inv(a) | Ins::Substr(a, ..) | Ins::Bit(a, _) => vec![*a],
+            Ins::Substr(a, ..) | Ins::Bit(a, _) => vec![*a],
             Ins::Checkpoint(a, _) => {
                 if debug {
                     vec![*a]
@@ -139,8 +138,13 @@ impl Prog {
     }
     fn inv(&mut self, a: V) -> V {
         let w = self.val[a].len();
-        let r = decode(&self.val[a]).inverse().expect("inverse of zero");
-        self.emit(Ins::Inv(a), fq12(&r)[..w].to_vec())
+        let at = self.payload.len();
+        self.payload.extend_from_slice(&fq12(&decode(&self.val[a]).inverse().expect("inverse of zero"))[..w]);
+        let h = self.read(at, w);
+        let product = self.mul(a, h);
+        let one = self.c(fq12(&Fq12::one())[..w].to_vec());
+        self.check(product, one, "claimed inverse");
+        h
     }
     fn neg(&mut self, a: V) -> V {
         let zero = self.c(fq(&Fq::zero()));
@@ -286,7 +290,6 @@ fn compile(p: &Prog, debug: bool) -> (Vec<u8>, Vec<String>, usize) {
                 s.push(OpTxPayloadSubstr);
             }
             Ins::Op(code, ..) => s.push(*code),
-            Ins::Inv(_) => s.push(OpFieldInv),
             Ins::Substr(_, from, to) => {
                 push_num(&mut s, *from as i64);
                 push_num(&mut s, *to as i64);
@@ -782,9 +785,10 @@ fn risc0_groth16_vector_verifies_with_field_opcodes() {
     wrong_input[4][0] ^= 1;
     let mut off_curve = p.payload.clone();
     off_curve[128] ^= 1;
+    let hints = &p.payload[super_payload(&proof, &inputs).len()..];
     for (what, payload) in [
-        ("a different valid A", super_payload(&moved, &inputs)),
-        ("a changed public input", super_payload(&proof, &wrong_input)),
+        ("a different valid A", [super_payload(&moved, &inputs), hints.to_vec()].concat()),
+        ("a changed public input", [super_payload(&proof, &wrong_input), hints.to_vec()].concat()),
         ("B off the twist", off_curve),
     ] {
         let (r, _, _) = run(&script, &payload);
@@ -793,7 +797,7 @@ fn risc0_groth16_vector_verifies_with_field_opcodes() {
         println!("{what}: rejected at {}", explain(&labels, &r));
     }
 
-    let field_ops = p.ins.iter().filter(|i| matches!(i, Ins::Op(..) | Ins::Inv(_))).count();
+    let field_ops = p.ins.iter().filter(|i| matches!(i, Ins::Op(..))).count();
     println!("verifier script: {} bytes, {} field operations, peak stack {peak}", script.len(), field_ops);
     let masses = MassCalculator::new_with_consensus_params(&MAINNET_PARAMS).calc_non_contextual_masses(&tx);
     let budget = units.saturating_sub(9_999).div_ceil(10_000);

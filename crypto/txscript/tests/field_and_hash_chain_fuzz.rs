@@ -29,13 +29,6 @@ struct Defined {
 }
 
 fn element(rng: &mut StdRng, f: &Defined, d: usize) -> Vec<u8> {
-    if f.p == BigUint::from(2u8) {
-        let mut b = bytes(rng, d.div_ceil(8));
-        if !d.is_multiple_of(8) {
-            *b.last_mut().unwrap() &= (1u8 << (d % 8)) - 1;
-        }
-        return b;
-    }
     (0..d)
         .flat_map(|_| {
             let mut b = (BigUint::from_bytes_le(&bytes(rng, f.w + 8)) % &f.p).to_bytes_le();
@@ -51,25 +44,26 @@ fn define(rng: &mut StdRng, s: &mut Vec<u8>) -> Option<Defined> {
         0 => BigUint::from((1u64 << 31) - 1),
         1 => BigUint::from(15u64 * (1 << 27) + 1),
         2 => BigUint::from(0xffff_ffff_0000_0001u64),
-        3 => BigUint::from(rng.gen_range(2u64..300)),
+        3 => BigUint::from(rng.gen_range(2u64..300) | 1),
         4 => two.pow(127) - 1u8,
         5 => two.pow(255) - 19u8,
         6 => two.pow(64) + rng.gen_range(0u8..5),
-        7 => BigUint::from(rng.gen_range(2u64..u64::MAX)),
+        7 => BigUint::from(rng.gen_range(2u64..u64::MAX) | 1),
         8 => {
             let n = rng.gen_range(9..70);
-            BigUint::from_bytes_le(&bytes(rng, n))
+            BigUint::from_bytes_le(&bytes(rng, n)) | BigUint::from(1u8)
         }
         9 => BigUint::from(1u8 << rng.gen_range(1..8)),
         10 => BigUint::from(u64::MAX),
-        11 => two.clone(),
+        11 => two.pow(4096) + 1u8,
         _ => {
             let n = rng.gen_range(0..3);
             BigUint::from_bytes_le(&bytes(rng, n))
         }
     };
     push(s, &p.to_bytes_le());
-    if p < two {
+    // OpFieldDefine accepts an odd modulus from 3 to 4096 bits.
+    if !p.bit(0) || p < BigUint::from(3u8) || p.bits() > 4096 {
         push(s, &[]);
         s.push(OpFieldDefine);
         return None;
@@ -119,16 +113,11 @@ fn structured_script(rng: &mut StdRng) -> Vec<u8> {
             s.extend([OpHashChain, OpDrop]);
             continue;
         }
-        let op = [OpFieldAdd, OpFieldSub, OpFieldMul, OpFieldInv][rng.gen_range(0..4)];
-        let d = f.degrees[rng.gen_range(0..f.degrees.len())];
-        let a = element(rng, &f, d);
-        push(&mut s, &a);
-        if op != OpFieldInv {
+        for _ in 0..2 {
             let d = f.degrees[rng.gen_range(0..f.degrees.len())];
-            let b = element(rng, &f, d);
-            push(&mut s, &b);
+            push(&mut s, &element(rng, &f, d));
         }
-        s.push(op);
+        s.push([OpFieldAdd, OpFieldSub, OpFieldMul][rng.gen_range(0..3)]);
         if rng.gen_bool(0.3) {
             s.extend([OpDup, OpFieldMul]);
         }
@@ -164,7 +153,7 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
                 let n: u32 = rng.gen_range(0..1 << 24);
                 push(&mut s, &n.to_le_bytes()[..3]);
             }
-            6..=8 => s.push([OpFieldAdd, OpFieldSub, OpFieldMul, OpFieldInv][rng.gen_range(0..4)]),
+            6..=8 => s.push([OpFieldAdd, OpFieldSub, OpFieldMul][rng.gen_range(0..3)]),
             9 => {
                 let n = rng.gen_range(0..36);
                 let prefix_len = [0, 3, 4, 7, 8, 22, 86, 200][rng.gen_range(0..8)];
