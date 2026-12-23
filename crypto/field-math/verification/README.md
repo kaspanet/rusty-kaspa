@@ -1,21 +1,24 @@
 # Field tower arithmetic in Lean and Rust
 
-This experiment checks the arithmetic behind [the field opcodes](../../txscript/src/field.rs) in two ways. Lean proves that a recursive multiplication algorithm returns the correct product for every valid finite tower over a commutative ring. [Google Anneal](https://github.com/google/anneal/blob/anneal-v0.2.0-alpha.19/docs/alpha.md) connects a proof to the Rust compiler’s intermediate representation (MIR) for **one helper**. Connecting Rust’s full `mul_into` to the mathematical algorithm remains open.
+The [field opcodes](../../txscript/src/field.rs) use a [Rust arithmetic kernel](../src/lib.rs). We share one Lean model of the mathematics between two independent checks of the Rust code. [Anneal](https://github.com/google/anneal/blob/anneal-v0.2.0-alpha.19/docs/alpha.md) works with the compiler’s intermediate representation. [Aeneas](aeneas/README.md) translates the generic kernel into Lean functions. **Equivalence of the full Rust multiplication routine to the mathematical product remains open.**
 
 | What was checked | Result |
 | --- | --- |
 | [Whole tower](#from-a-descriptor-to-a-tower-element) | Lean checked descriptor round-trips, sparse storage, unique level widths, zero padding and coefficient order. |
 | [Mathematical product](#why-multiplication-works) | Lean proved the convolution coefficients, the complete descending reduction, multiplication at arbitrary depth and the scalar and quadratic shortcuts. |
 | [Normal forms](#why-normal-forms-are-unique) | Every quotient element has exactly one full-width coefficient vector, including over rings with zero divisors. |
-| [Rust reduction index](index/Spec.lean) | Anneal verified termination and the exact result for `i < k ≤ m < 2^64`, with runtime overflow checks off. |
-| [Rust multiplication](../src/lib.rs) | Anneal captured the actual generic routine instantiated over the [mod-17 test backend](../tests/support/mod17.rs), with overflow checks on. The generated proof obligations remain open. |
+| [Anneal reduction index](index/Spec.lean) | Anneal verified termination and the exact result for `i < k ≤ m < 2^64`, with runtime overflow checks off. |
+| [Anneal multiplication](../src/lib.rs) | Anneal captured the actual generic routine instantiated over the [mod-17 test backend](../tests/support/mod17.rs), with overflow checks on. The generated proof obligations remain open. |
+| [Aeneas multiplication](aeneas/README.md) | Lean checks the translated generic `mul_into` and proves its level-zero case assuming correct base multiplication. It also proves the checked reduction index. The recursive proof is open. |
 | [Iterator and indexed implementations](compare.rs) | All 24,163,783 tested products matched. Both versions use the same test backend. |
 
 The [crate](../Cargo.toml) uses `core` and `alloc` and has no Cargo dependencies. Txscript provides Montgomery arithmetic, coefficient encoding and script pricing. These sit outside the proofs. See the [remaining work](#roadmap-to-a-complete-proof).
 
 ## Reproduce the results
 
-Run the commands below from the repository root. The comparison needs the [extraction commit](https://github.com/michaelsutton/rusty-kaspa/commit/59f4be37e237abba2cb4adf9c627c1003b469d96) in the local Git history. The proof runner was tested on x86-64 Linux with Lean 4.35.0 and cargo-anneal 0.2.0-alpha.19.
+Run either check independently from the repository root. For Aeneas, see the [setup and replay instructions](aeneas/README.md#reproduce). It uses its own Lean 4.36.0 toolchain.
+
+The comparison needs the [extraction commit](https://github.com/michaelsutton/rusty-kaspa/commit/59f4be37e237abba2cb4adf9c627c1003b469d96) in the local Git history. The Anneal runner was tested on x86-64 Linux with Lean 4.35.0 and cargo-anneal 0.2.0-alpha.19.
 
 ```sh
 cargo install --locked cargo-anneal@0.2.0-alpha.19
@@ -99,7 +102,8 @@ The checklist separates the mathematical proof from the link to compiled Rust an
 - [x] **Prove uniqueness of normal forms.** [Prove that every quotient element has exactly one full-width coefficient vector](#why-normal-forms-are-unique).
 - [x] **Prove the mathematical loops.** [Prove convolution, descending reduction and recursive multiplication](#why-multiplication-works) for arbitrary valid towers.
 - [ ] **Discharge the Rust preconditions.** Derive `i < k ≤ m` from the actual loops and descriptors. Prove recursive calls decrease the level, every offset and slice fits, scratch space suffices, and every output coefficient is initialized. Include the scalar and quadratic shortcuts.
-- [ ] **Connect MIR to the model.** Replace the open Profile v2 goals with a proof that the captured `mul_into` terminates and writes exactly the specified result. Start with Mod17. Include a negative control where changing one destination index makes verification fail.
+- [ ] **Connect the generic Aeneas translation to the model.** [Prove the remaining branches](aeneas/README.md#remaining-work) against the shared mathematical specification.
+- [ ] **Connect Anneal’s MIR to the model.** Replace the open Profile v2 goals with a proof that the captured `mul_into` terminates and writes exactly the specified result. Start with Mod17. Include a negative control where changing one destination index makes verification fail.
 
 ### 2. Cover the production opcode
 
