@@ -498,7 +498,8 @@ impl<
 
         // TODO[DK]: Review this deviation from vanilla DK.
         // When reroute is active, every parent in the zone competes using its free coloring.
-        // TODO: Compute and store missing ranks before evaluating reroute.
+        // TODO[DK]: Compute and store missing ranks before evaluating reroute.
+        // Placeholder strategy currently skips reroute if rank is unavailable.
         if self.rank_store.get_rank(block, self.root).unwrap().is_some_and(|rank| self.k > rank) {
             return free_coloring.clone();
         }
