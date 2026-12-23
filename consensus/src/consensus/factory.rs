@@ -1,16 +1,19 @@
 #[cfg(feature = "devnet-prealloc")]
 use super::utxo_set_override::{set_genesis_utxo_commitment_from_config, set_initial_utxo_set};
 use super::{Consensus, ctl::Ctl};
-use crate::{model::stores::U64Key, pipeline::ProcessingCounters};
+use crate::{
+    model::stores::{U64Key, quhash::SpendSetStore},
+    pipeline::ProcessingCounters,
+};
 use itertools::Itertools;
-use kaspa_consensus_core::{api::ConsensusApi, config::Config, mining_rules::MiningRules};
+use kaspa_consensus_core::{api::ConsensusApi, config::Config, constants::BLOCK_VERSION_PQ, mining_rules::MiningRules};
 use kaspa_consensus_notify::root::ConsensusNotificationRoot;
 use kaspa_consensusmanager::{ConsensusFactory, ConsensusInstance, DynConsensusCtl, SessionLock};
 use kaspa_core::{debug, time::unix_now, warn};
 use kaspa_database::{
     prelude::{
-        BatchDbWriter, CachePolicy, CachedDbAccess, CachedDbItem, DB, DirectDbWriter, RocksDbPreset, StoreError, StoreResult,
-        StoreResultExt,
+        BatchDbWriter, CachePolicy, CachedDbAccess, CachedDbItem, ConnBuilder, DB, DirectDbWriter, RocksDbPreset, StoreError,
+        StoreResult, StoreResultExt,
     },
     registry::DatabaseStorePrefixes,
 };
@@ -265,6 +268,23 @@ pub struct Factory {
     cache_budget: Option<usize>,
 }
 
+/// A staging DB is new even though it skips genesis. An existing QuHash DB
+/// must already contain the sink's spend set, so never recreate it on reopen.
+pub(super) fn configure_consensus_db<P, S>(
+    builder: ConnBuilder<P, false, S, i32>,
+    block_version: u16,
+    is_new: bool,
+) -> ConnBuilder<P, false, S, i32> {
+    if block_version == BLOCK_VERSION_PQ {
+        builder
+            .with_column_family(SpendSetStore::CF_NAME, SpendSetStore::configure_cf)
+            .with_create_if_missing(is_new)
+            .with_create_missing_column_families(is_new)
+    } else {
+        builder
+    }
+}
+
 impl Factory {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -307,6 +327,18 @@ impl Factory {
         factory.delete_inactive_consensus_entries();
         factory
     }
+
+    fn open_db(&self, dir: PathBuf, is_new: bool) -> Arc<DB> {
+        let builder = ConnBuilder::default()
+            .with_db_path(dir)
+            .with_parallelism(self.db_parallelism)
+            .with_files_limit(self.fd_budget / 2) // active and staging consensuses should have equal budgets
+            .with_preset(self.rocksdb_preset)
+            .with_mem_budget(self.rocksdb_mem_budget)
+            .with_wal_dir(self.wal_dir.clone())
+            .with_cache_budget(self.cache_budget);
+        configure_consensus_db(builder, self.config.block_version(), is_new).build().unwrap()
+    }
 }
 
 impl ConsensusFactory for Factory {
@@ -329,16 +361,7 @@ impl ConsensusFactory for Factory {
         };
 
         let dir = self.db_root_dir.join(entry.directory_name.clone());
-        let db = kaspa_database::prelude::ConnBuilder::default()
-            .with_db_path(dir)
-            .with_parallelism(self.db_parallelism)
-            .with_files_limit(self.fd_budget / 2) // active and staging consensuses should have equal budgets
-            .with_preset(self.rocksdb_preset)
-            .with_mem_budget(self.rocksdb_mem_budget)
-            .with_wal_dir(self.wal_dir.clone())
-            .with_cache_budget(self.cache_budget)
-            .build()
-            .unwrap();
+        let db = self.open_db(dir, is_new_consensus);
 
         let session_lock = SessionLock::new();
         let consensus = Arc::new(Consensus::new(
@@ -368,16 +391,7 @@ impl ConsensusFactory for Factory {
 
         let entry = self.management_store.write().new_staging_consensus_entry().unwrap();
         let dir = self.db_root_dir.join(entry.directory_name);
-        let db = kaspa_database::prelude::ConnBuilder::default()
-            .with_db_path(dir)
-            .with_parallelism(self.db_parallelism)
-            .with_files_limit(self.fd_budget / 2) // active and staging consensuses should have equal budgets
-            .with_preset(self.rocksdb_preset)
-            .with_mem_budget(self.rocksdb_mem_budget)
-            .with_wal_dir(self.wal_dir.clone())
-            .with_cache_budget(self.cache_budget)
-            .build()
-            .unwrap();
+        let db = self.open_db(dir, true);
 
         let session_lock = SessionLock::new();
         let consensus = Arc::new(Consensus::new(
@@ -456,8 +470,33 @@ impl ConsensusFactory for Factory {
 
 #[cfg(test)]
 mod tests {
-    use super::MultiConsensusManagementStore;
+    use super::{MultiConsensusManagementStore, SpendSetStore, configure_consensus_db};
+    use kaspa_consensus_core::constants::{BLOCK_VERSION, BLOCK_VERSION_PQ};
     use kaspa_database::{prelude::ConnBuilder, utils::get_kaspa_tempdir};
+
+    #[test]
+    fn spend_family_is_created_only_for_new_quhash_databases() {
+        let dir = get_kaspa_tempdir();
+        let open = |name: &str, version, is_new| {
+            let builder = ConnBuilder::default().with_db_path(dir.path().join(name)).with_files_limit(10);
+            configure_consensus_db(builder, version, is_new).build()
+        };
+
+        // MuHash uses the default family. A QuHash reopen must fail if either
+        // the database or the spend family is missing.
+        let db = open("legacy", BLOCK_VERSION, true).unwrap();
+        assert!(db.cf_handle(SpendSetStore::CF_NAME).is_none());
+        drop(db);
+        assert!(open("legacy", BLOCK_VERSION_PQ, false).is_err());
+        assert!(open("new", BLOCK_VERSION_PQ, false).is_err());
+
+        let db = open("new", BLOCK_VERSION_PQ, true).unwrap();
+        let digest = [1; kaspa_quhash::Hash384::SIZE];
+        db.put_cf(&db.cf_handle(SpendSetStore::CF_NAME).unwrap(), digest, []).unwrap();
+        drop(db);
+        let db = open("new", BLOCK_VERSION_PQ, false).unwrap();
+        assert!(db.get_cf(&db.cf_handle(SpendSetStore::CF_NAME).unwrap(), digest).unwrap().is_some());
+    }
 
     #[test]
     fn archival_node_flag_persists_after_reopen() {

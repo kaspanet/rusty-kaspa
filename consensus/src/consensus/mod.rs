@@ -175,9 +175,8 @@ impl Consensus {
         creation_timestamp: u64,
         mining_rules: Arc<MiningRules>,
     ) -> Self {
-        // Only TestConsensus with a fresh temporary DB can use the in-memory queue.
-        // TODO(QuHash): Remove this guard and merge new_inner back into new once the stores are persistent.
-        assert_eq!(config.block_version(), BLOCK_VERSION, "QuHash requires persistent queue stores");
+        // TODO(QuHash): Merge new_inner back into new once QuHash can reopen an existing database.
+        assert_eq!(config.block_version(), BLOCK_VERSION, "QuHash startup requires restart support");
         Self::new_inner(
             db,
             config,
@@ -205,7 +204,7 @@ impl Consensus {
         let is_consensus_exiting: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
 
         // TODO(QuHash): Allow initialization from a verified pruning-point snapshot.
-        assert!(params.block_version() == BLOCK_VERSION || config.process_genesis, "in-memory QuHash must start from genesis");
+        assert!(params.block_version() == BLOCK_VERSION || config.process_genesis, "QuHash must start from genesis");
 
         //
         // Storage layer
