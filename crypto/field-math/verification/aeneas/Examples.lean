@@ -1,22 +1,9 @@
-import FieldMath
+import Mod17
 
-open Aeneas Aeneas.Std
+open Aeneas Aeneas.Std FieldMathVerification
 open Aeneas.Std.alloc.vec (Vec)
 
 namespace FieldMathExecutionChecks
-
-private def mod17 : FieldMath.Base Unit (Fin 17) where
-  corecloneCloneInst := BuiltinClone _
-  corecmpPartialEqInst := ⟨fun a b => .ok (a == b), fun a b => .ok (a != b)⟩
-  width _ := .ok 1#usize
-  decode _ bytes := .ok (match bytes.val with
-    | [b] => if h : b.val < 17 then some ⟨b.val, h⟩ else none
-    | _ => none)
-  encode _ a bytes := bytes.push (U8.ofNat a.val (by have := a.isLt; scalar_tac))
-  zero _ := .ok 0
-  add _ a b := .ok (a + b)
-  sub _ a b := .ok (a - b)
-  mul _ a b := .ok (a * b)
 
 private def checkSquare (label : String) (tower : FieldMath.Tower Unit (Fin 17))
     (depth : Usize) (input scratch : Slice (Fin 17)) (expected : List (Fin 17)) : IO Unit := do

@@ -34,12 +34,15 @@ export LEAN_PATH="$build_dir/olean:$(<"$tool_home/leanpath")"
         "$lean" -DwarningAsError=true -o "$build_dir/olean/$module.olean" "$module.lean"
     done
 )
-cp -- "$script_dir/Proofs.lean" "$build_dir/Proofs.lean"
 cd -- "$build_dir"
-"$lean" -DwarningAsError=true -o "$build_dir/olean/Proofs.olean" Proofs.lean
+for module in Proofs Mod17 QuadraticLoop Quadratic QuadraticWitness; do
+    cp -- "$script_dir/$module.lean" "$module.lean"
+    "$lean" -DwarningAsError=true -o "$build_dir/olean/$module.olean" "$module.lean"
+done
 
 cat >Audit.lean <<'LEAN'
 import Proofs
+import QuadraticWitness
 import Lean
 
 open Lean Elab Command
@@ -48,25 +51,32 @@ run_cmd do
   let env ← getEnv
   let some modelId := env.getModuleIdx? `FieldMath
     | throwError "Missing FieldMath module"
-  let some proofsId := env.getModuleIdx? `Proofs
-    | throwError "Missing Proofs module"
+  let some mod17Id := env.getModuleIdx? `Mod17
+    | throwError "Missing Mod17 module"
   let kernel := `FieldMath.Tower.mul_into
   unless env.getModuleIdxFor? kernel == some modelId && env.hasExposedBody kernel do
     throwError "Missing body for FieldMath.Tower.mul_into"
   let permitted := #[`propext, `Classical.choice, `Quot.sound]
   let proofs := #[
-    `FieldMathVerification.reduction_index_spec, `FieldMathVerification.mul_into_base_spec,
-    `FieldMathVerification.mul_into_base_matches_tower]
-  for proof in proofs do
-    unless env.getModuleIdxFor? proof == some proofsId do
-      throwError m!"Missing theorem {proof} from Proofs"
+    (`Proofs, `FieldMathVerification.reduction_index_spec),
+    (`Proofs, `FieldMathVerification.mul_into_base_spec),
+    (`Proofs, `FieldMathVerification.mul_into_base_matches_tower),
+    (`QuadraticLoop, `FieldMathVerification.mul_into_loop0_spec),
+    (`Quadratic, `FieldMathVerification.mul_into_quadratic_matches_tower),
+    (`QuadraticWitness, `FieldMathVerification.mul_into_mod17_quadratic_matches_tower)]
+  let mut auditedModules := #[modelId, mod17Id]
+  for (moduleName, proof) in proofs do
+    let some moduleId := env.getModuleIdx? moduleName
+      | throwError m!"Missing module {moduleName}"
+    unless env.getModuleIdxFor? proof == some moduleId do
+      throwError m!"Missing theorem {proof} from {moduleName}"
     let some (.thmInfo _) := env.find? proof | throwError m!"Expected theorem {proof}"
+    auditedModules := auditedModules.push moduleId
   for (decl, info) in env.constants do
-    let source := env.getModuleIdxFor? decl
-    if source == some modelId || source == some proofsId then
+    if (env.getModuleIdxFor? decl).any auditedModules.contains then
       if let .axiomInfo _ := info then
         throwError m!"Unexpected axiom declaration {decl}"
-  for decl in proofs.push kernel do
+  for decl in (proofs.map Prod.snd).push kernel do
     let axioms ← collectAxioms decl
     for ax in axioms do
       unless permitted.contains ax do
