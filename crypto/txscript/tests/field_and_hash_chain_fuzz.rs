@@ -234,8 +234,8 @@ fn field_definition_charges_before_validation() {
 fn field_arithmetic_charges_backend_limbs_at_width_boundaries() {
     for (min_width, max_width, define_units, mul_units) in [
         (1, 8, 6_000, 1_827),
-        (9, 16, 24_000, 2_182),
-        (17, 32, 96_000, 3_372),
+        (9, 16, 24_000, 2_237),
+        (17, 32, 96_000, 3_513),
         (33, 64, 384_000, 7_672),
         (65, 128, 1_536_000, 23_952),
         (129, 256, 6_144_000, 87_232),
@@ -263,6 +263,39 @@ fn field_arithmetic_charges_backend_limbs_at_width_boundaries() {
                 "width {width}"
             );
         }
+    }
+}
+
+#[test]
+fn dense_field_multiplication_rounds_each_product_price_up() {
+    for (width, define_units, coefficient_units, product_units) in
+        [(9, 24_000 + 7 * 600, 944, 273), (17, 96_000 + 7 * 900, 1_788, 705)]
+    {
+        let mut modulus = vec![0; width];
+        modulus[width - 1] = 1;
+        let mut one = vec![0; width];
+        one[0] = 1;
+        let mut levels = vec![2];
+        levels.extend(one.repeat(2));
+        levels.push(2);
+        levels.extend(one.repeat(4));
+        let operand = one.repeat(4);
+        let mut script = vec![];
+        push(&mut script, &modulus);
+        push(&mut script, &levels);
+        script.push(OpFieldDefine);
+        push(&mut script, &operand);
+        push(&mut script, &operand);
+        script.push(OpFieldMul);
+
+        // Each dense quadratic level schedules four convolution products and two reduction products.
+        let expected = define_units + 1_020 + 4 * coefficient_units + 36 * product_units + operand.len() as u64;
+        assert_eq!(run(&script, expected), (Ok(()), expected), "width {width}");
+        assert_eq!(
+            run(&script, expected - 1).0,
+            Err(TxScriptError::ExceededCommittedScriptUnits { used: expected, limit: expected - 1 }),
+            "width {width}"
+        );
     }
 }
 

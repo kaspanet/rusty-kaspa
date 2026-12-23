@@ -107,7 +107,13 @@ fn case(width: usize, degree: usize, odd: bool, preflight: bool) {
     let definition = 6_000 * square + descriptor.len().div_ceil(width) as u64 * (500 + 25 * square);
     // Each dense quadratic level schedules 4 convolution and 2 reduction products.
     let products = 6u64.pow(degree.ilog2());
-    let multiplication = 1_020 + degree as u64 * (540 + 92 * limbs + 55 * square) + products * (72 + 23 * limbs + 25 * square);
+    // The 25% surcharge rounds up per base product on the 2- and 4-limb backends.
+    let product_units = match limbs {
+        2 => 273,
+        4 => 705,
+        _ => 72 + 23 * limbs + 25 * square,
+    };
+    let multiplication = 1_020 + degree as u64 * (540 + 92 * limbs + 55 * square) + products * product_units;
     let output_bytes = (width * degree) as u64;
     // Over-budget rows are single-multiplication VM diagnostics with their full measured units in the CSV.
     let remaining = (LIMIT - 1).saturating_sub(definition);

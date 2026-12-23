@@ -13,7 +13,7 @@ mod coefficients;
 use coefficients::Residues;
 
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
-// The prices were calibrated on the former Montgomery implementation using twice the measured operation time
+// The base prices were calibrated on the former Montgomery implementation using twice the measured operation time
 // at the rate established by one signature check.
 // L is the number of 64-bit limbs in the selected backend. A price with [a, b, c] is a + b * L + c * L^2.
 
@@ -124,9 +124,23 @@ impl<B: ArithmeticBase> Tower<B> {
         let (d, limbs) = (d as u128, self.limbs);
         let units = match op {
             FieldOp::Add | FieldOp::Sub => (ADD_CALL_UNITS as u128).saturating_add(d.saturating_mul(price(ADD_NUMBER_UNITS, limbs))),
-            FieldOp::Mul => (MUL_CALL_UNITS as u128)
-                .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
-                .saturating_add(count.saturating_mul(price(MUL_PRODUCT_UNITS, limbs))),
+            FieldOp::Mul => {
+                let base_product_units = price(MUL_PRODUCT_UNITS, limbs);
+                let product_units = if matches!(limbs, 2 | 4) {
+                    // Dense towers repeat this charge many times. Before the TN14 adjustment, 18 of 168 in-budget
+                    // VM cases fell below the 2x Schnorr target, all on these backends. The lowest margin
+                    // was 1.69x at 9 bytes and degree 32. Adding 25% per product projected a 2.11x minimum
+                    // on those backends. Round up each product before applying the count.
+                    // Lowering a price later preserves committed budgets. Raising it could break existing spends.
+                    // See crypto/field-tower/verification/pricing.md for the measurements and their limits.
+                    base_product_units.saturating_mul(5).div_ceil(4)
+                } else {
+                    base_product_units
+                };
+                (MUL_CALL_UNITS as u128)
+                    .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
+                    .saturating_add(count.saturating_mul(product_units))
+            }
         };
         Ok(u64::try_from(units).unwrap_or(u64::MAX))
     }
@@ -487,9 +501,9 @@ mod tests {
             (BigUint::from(2u8), 1_612, 1_827, 6_000),
             (BigUint::from(P), 1_612, 1_827, 6_000),
             (two.pow(64) - 1u8, 1_612, 1_827, 6_000),
-            (two.pow(64), 1_847, 2_182, 24_000),
-            (two.pow(128), 2_671, 3_372, 96_000),
-            (two.pow(255) - 19u8, 2_671, 3_372, 96_000),
+            (two.pow(64), 1_847, 2_237, 24_000),
+            (two.pow(128), 2_671, 3_513, 96_000),
+            (two.pow(255) - 19u8, 2_671, 3_513, 96_000),
             (BigUint::parse_bytes(BLS12_381_P, 16).unwrap(), 5_735, 7_672, 384_000),
             (two.pow(385) + 1u8, 5_735, 7_672, 384_000),
             (two.pow(768) + 1u8, 17_527, 23_952, 1_536_000),
