@@ -11,9 +11,8 @@ use kaspa_txscript::{p2sh_sig_scanner, script_class::ScriptClass};
 /// MAX_STANDARD_P2SH_SIG_OPS is the maximum number of signature operations
 /// that are considered standard in a pay-to-script-hash script.
 ///
-/// The upper-bound execution limit comes from compute mass: some zk opcodes already cost the equivalent
-/// of roughly 140-250 signature operations. However, for classic Schnorr/ECDSA signature operations, this
-/// standardness limit encourages parallelism across inputs rather than concentrating work in one input.
+/// Compute mass bounds total execution cost. This per-input limit encourages
+/// parallel verification across inputs and applies to both classic and post-quantum signatures.
 const MAX_STANDARD_P2SH_SIG_OPS: u16 = 15;
 
 impl Mempool {
