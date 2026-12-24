@@ -31,7 +31,7 @@ pub trait UtxoSetStore: UtxoSetStoreReader {
 pub const UTXO_KEY_SIZE: usize = kaspa_hashes::HASH_SIZE + size_of::<TransactionIndexType>();
 
 #[derive(Eq, Hash, PartialEq, Debug, Copy, Clone)]
-struct UtxoKey([u8; UTXO_KEY_SIZE]);
+pub(crate) struct UtxoKey([u8; UTXO_KEY_SIZE]);
 
 impl AsRef<[u8]> for UtxoKey {
     fn as_ref(&self) -> &[u8] {
@@ -157,6 +157,19 @@ impl DbUtxoSetStore {
     }
 
     /// Clear the store completely in DB and cache
+    pub(crate) fn clear_batch(&mut self, batch: &mut WriteBatch) -> StoreResult<()> {
+        self.access.delete_all(BatchDbWriter::new(batch))
+    }
+
+    /// Commit verified records and their import checkpoint in the same batch.
+    pub(crate) fn write_many_batch<'a>(
+        &mut self,
+        batch: &mut WriteBatch,
+        records: impl Iterator<Item = &'a (TransactionOutpoint, UtxoEntry)> + Clone,
+    ) -> StoreResult<()> {
+        self.access.write_many(&mut BatchDbWriter::new(batch), &mut records.map(|(o, e)| ((*o).into(), Arc::new(e.clone()))))
+    }
+
     pub fn clear(&mut self) -> Result<(), StoreError> {
         self.access.delete_all(DirectDbWriter::new(&self.db))
     }

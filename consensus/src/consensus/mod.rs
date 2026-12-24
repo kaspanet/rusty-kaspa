@@ -143,6 +143,8 @@ pub struct Consensus {
     // Pruning lock
     pruning_lock: SessionLock,
 
+    quhash_import_lock: Arc<tokio::sync::Mutex<()>>,
+
     // Notification management
     notification_root: Arc<ConsensusNotificationRoot>,
 
@@ -215,7 +217,8 @@ impl Consensus {
             // Staging also skips genesis but has no virtual state until the pruning point is imported.
             if is_staging || config.process_genesis {
                 assert!(!storage.virtual_stores.read().state.is_initialized().unwrap(), "expected a fresh QuHash database");
-            } else {
+            } else if storage.pruning_meta_stores.read().pruning_utxoset_stable_flag() {
+                // During proof sync or catch-up the sink cursor may still be downloading.
                 // The persisted queue belongs to the sink. Virtual already includes its own mergeset.
                 let state = storage.virtual_stores.read().state.get().expect("missing QuHash virtual state");
                 let sink = state.ghostdag_data.selected_parent;
@@ -353,6 +356,7 @@ impl Consensus {
             storage,
             services,
             pruning_lock,
+            quhash_import_lock: Default::default(),
             notification_root,
             counters,
             config,
@@ -1180,23 +1184,18 @@ impl ConsensusApi for Consensus {
         trusted_set: &[TrustedBlock],
         header_only_chain_segment: &[Arc<Header>],
     ) -> PruningImportResult<()> {
-        // TODO(QuHash): Enable proof application when the sync flow supports queue snapshots.
-        if self.config.block_version() != BLOCK_VERSION {
-            return Err(PruningImportError::QuHashImportUnsupported);
-        }
         self.services.pruning_proof_manager.apply_proof(proof, trusted_set, header_only_chain_segment)
     }
 
     fn import_pruning_points(&self, pruning_points: PruningPointsList) -> PruningImportResult<()> {
-        // TODO(QuHash): Enable pruning-point import together with queue snapshot import.
-        if self.config.block_version() != BLOCK_VERSION {
-            return Err(PruningImportError::QuHashImportUnsupported);
-        }
         self.services.pruning_proof_manager.import_pruning_points(&pruning_points)
     }
 
+    fn open_quhash_import(&self, pruning_point: Hash) -> PruningImportResult<Box<dyn kaspa_consensus_core::api::QuHashImport>> {
+        quhash_import::open(self, pruning_point)
+    }
+
     fn append_imported_pruning_point_utxos(&self, utxoset_chunk: &[(TransactionOutpoint, UtxoEntry)], current_multiset: &mut MuHash) {
-        // TODO(QuHash): Match each imported UTXO against the live digests derived from the queue.
         assert_eq!(self.config.block_version(), BLOCK_VERSION, "QuHash pruning-point import requires a queue snapshot");
         let mut pruning_meta_write = self.pruning_meta_stores.write();
         pruning_meta_write.utxo_set.write_many(utxoset_chunk).unwrap();

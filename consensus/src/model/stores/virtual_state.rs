@@ -435,6 +435,13 @@ impl DbVirtualStateStore {
         Self::open(self.db.clone(), self.lkg_virtual_state.clone(), self.quhash)
     }
 
+    /// The pruning point anchors virtual during IBD. Its virtual commitment is calculated
+    /// after the pruning-point UTXO state has been verified and copied into virtual.
+    pub(crate) fn pruning_point_placeholder(&self, pruning_point: Hash, ghostdag_data: GhostdagData) -> Arc<VirtualState> {
+        let utxo_commitment = if self.quhash { UtxoCommitment::QuHash(Hash::default()) } else { UtxoCommitment::default() };
+        Arc::new(VirtualState { parents: vec![pruning_point], ghostdag_data, utxo_commitment, ..VirtualState::default() })
+    }
+
     pub fn is_initialized(&self) -> StoreResult<bool> {
         match self.access.read() {
             Ok(_) => Ok(true),

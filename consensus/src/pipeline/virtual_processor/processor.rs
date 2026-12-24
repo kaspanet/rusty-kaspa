@@ -91,7 +91,7 @@ use crossbeam_channel::{Receiver as CrossbeamReceiver, Sender as CrossbeamSender
 use itertools::Itertools;
 use kaspa_consensus_core::tx::ValidatedTransaction;
 use kaspa_utils::binary_heap::BinaryHeapExtensions;
-use parking_lot::{RwLock, RwLockUpgradableReadGuard};
+use parking_lot::{RwLock, RwLockUpgradableReadGuard, RwLockWriteGuard};
 use rand::{Rng, seq::SliceRandom};
 use rayon::{
     ThreadPool,
@@ -1643,28 +1643,55 @@ impl VirtualStateProcessor {
     }
 
     /// Finalizes the pruning point utxoset state and imports the pruning point utxoset *to* virtual utxoset
-    pub fn import_pruning_point_utxo_set(
+    pub fn import_pruning_point_utxo_set(&self, new_pruning_point: Hash, imported_utxo_multiset: MuHash) -> PruningImportResult<()> {
+        if self.block_version == BLOCK_VERSION_PQ {
+            return Err(PruningImportError::InvalidQuHash("pruning-point import requires a verified queue"));
+        }
+        self.install_pruning_point_utxo_set(new_pruning_point, Some(imported_utxo_multiset))
+    }
+
+    /// The verified queue and its sink indexes must already be in place. The caller
+    /// retains import ownership and publishes stability after virtual is durable.
+    pub(crate) fn import_quhash_pruning_point(&self, new_pruning_point: Hash) -> PruningImportResult<()> {
+        debug_assert_eq!(self.block_version, BLOCK_VERSION_PQ);
+        self.install_pruning_point_utxo_set(new_pruning_point, None)
+    }
+
+    fn install_pruning_point_utxo_set(
         &self,
         new_pruning_point: Hash,
-        mut imported_utxo_multiset: MuHash,
+        mut imported_utxo_multiset: Option<MuHash>,
     ) -> PruningImportResult<()> {
-        // TODO(QuHash): Verify and install the imported queue and spend set before initializing virtual.
-        if self.block_version == BLOCK_VERSION_PQ {
-            return Err(PruningImportError::QuHashImportUnsupported);
-        }
         info!("Importing the UTXO set of the pruning point {}", new_pruning_point);
+        let mut virtual_write = self.virtual_stores.write();
         let consensus_pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
         if new_pruning_point != consensus_pruning_point {
             return Err(PruningImportError::UnexpectedPruningPoint { expected: consensus_pruning_point, actual: new_pruning_point });
         }
         let new_pruning_point_header = self.headers_store.get_header(new_pruning_point).unwrap();
-        let imported_utxo_multiset_hash = imported_utxo_multiset.finalize();
-        if imported_utxo_multiset_hash != new_pruning_point_header.utxo_commitment {
-            return Err(PruningImportError::ImportedMultisetHashMismatch(
-                new_pruning_point_header.utxo_commitment,
-                imported_utxo_multiset_hash,
-            ));
-        }
+        let queue = if let Some(multiset) = &mut imported_utxo_multiset {
+            let imported_utxo_multiset_hash = multiset.finalize();
+            if imported_utxo_multiset_hash != new_pruning_point_header.utxo_commitment {
+                return Err(PruningImportError::ImportedMultisetHashMismatch(
+                    new_pruning_point_header.utxo_commitment,
+                    imported_utxo_multiset_hash,
+                ));
+            }
+            None
+        } else {
+            let meta = self.pruning_meta_stores.read();
+            if meta.pruning_utxoset_stable_flag() || !meta.pruning_smt_stable_flag() {
+                return Err(PruningImportError::InvalidQuHash("virtual installation requires unstable UTXOs and stable SMT"));
+            }
+            let cursor = self
+                .block_queue_store
+                .block_cursor(new_pruning_point)
+                .map_err(|_| PruningImportError::InvalidQuHash("missing pruning-point queue"))?;
+            if cursor.commitment() != new_pruning_point_header.utxo_commitment {
+                return Err(PruningImportError::InvalidQuHash("pruning-point queue does not match its header"));
+            }
+            Some(QueueDiff::new(cursor.next_seq))
+        };
 
         {
             // Set the pruning point utxoset position to the new point we just verified
@@ -1678,15 +1705,13 @@ impl VirtualStateProcessor {
         {
             // Copy the pruning-point UTXO set into virtual's UTXO set
             let pruning_meta_read = self.pruning_meta_stores.read();
-            let mut virtual_write = self.virtual_stores.write();
-
             virtual_write.utxo_set.clear().unwrap();
             for chunk in &pruning_meta_read.utxo_set.iterator().map(|iter_result| iter_result.unwrap()).chunks(1000) {
                 virtual_write.utxo_set.write_from_iterator_without_cache(chunk).unwrap();
             }
         }
 
-        let virtual_read = self.virtual_stores.upgradable_read();
+        let virtual_read = RwLockWriteGuard::downgrade_to_upgradable(virtual_write);
         // Seqcommit validation uses the pruning point's selected parent as context. Post-Toccata chain
         // qualification enforces first parent = selected parent; for genesis imports, use genesis itself.
         let sp = new_pruning_point_header.direct_parents().first().copied().unwrap_or(new_pruning_point);
@@ -1714,9 +1739,11 @@ impl VirtualStateProcessor {
 
         {
             // Submit partial UTXO state for the pruning point.
-            // Note we only have and need the multiset; acceptance data and utxo-diff are irrelevant.
+            // Acceptance data and the UTXO diff are irrelevant at the boundary.
             let mut batch = WriteBatch::default();
-            self.utxo_multisets_store.set_batch(&mut batch, new_pruning_point, imported_utxo_multiset).unwrap();
+            if let Some(multiset) = imported_utxo_multiset {
+                self.utxo_multisets_store.set_batch(&mut batch, new_pruning_point, multiset).unwrap();
+            }
 
             let statuses_write = self.statuses_store.set_batch(&mut batch, new_pruning_point, StatusUTXOValid).unwrap();
             self.db.write(batch).unwrap();
@@ -1731,7 +1758,7 @@ impl VirtualStateProcessor {
             virtual_read,
             virtual_parents,
             virtual_ghostdag_data,
-            &mut VirtualDiff::default(),
+            &mut VirtualDiff { utxos: UtxoDiff::default(), queue },
             &ChainPath::default(),
         )?;
 

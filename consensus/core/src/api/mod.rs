@@ -333,6 +333,10 @@ pub trait ConsensusApi: Send + Sync {
         unimplemented!()
     }
 
+    fn open_quhash_import(&self, pruning_point: Hash) -> PruningImportResult<Box<dyn QuHashImport>> {
+        unimplemented!()
+    }
+
     fn append_imported_pruning_point_utxos(&self, utxoset_chunk: &[(TransactionOutpoint, UtxoEntry)], current_multiset: &mut MuHash) {
         unimplemented!()
     }
@@ -612,3 +616,22 @@ pub trait ConsensusApi: Send + Sync {
 
 #[cfg(feature = "std")]
 pub type DynConsensus = Arc<dyn ConsensusApi>;
+
+/// One pruning-point import. Dropping the handle discards only incomplete work.
+/// Resume by opening another handle for the same validated point.
+pub trait QuHashImport: Send {
+    /// Number of complete frames already persisted, or None once the queue is complete.
+    fn queue_start(&self) -> Option<u64>;
+    /// Check the cursor opening and return the remaining combined stream size in bytes.
+    fn begin_queue(&mut self, metadata: &[u8]) -> PruningImportResult<u64>;
+    fn append_queue(&mut self, chunk: &[u8]) -> PruningImportResult<()>;
+
+    /// Start the UTXO scan, resuming at the first incomplete bucket. The upper bound is exclusive.
+    fn begin_utxo_range(&mut self) -> Option<core::ops::Range<u32>>;
+    fn append_utxos(&mut self, records: &[(TransactionOutpoint, UtxoEntry)]) -> PruningImportResult<()>;
+    fn end_utxo_range(&mut self) -> PruningImportResult<()>;
+
+    /// Install virtual and reset dependent indexes before publishing stability.
+    /// The callback sees the installed state and can run again after a restart.
+    fn finish(self: Box<Self>, reset_indexes: &dyn Fn()) -> PruningImportResult<()>;
+}
