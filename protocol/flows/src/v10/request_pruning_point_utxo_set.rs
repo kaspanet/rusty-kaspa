@@ -1,6 +1,6 @@
 use crate::{flow_context::FlowContext, flow_trait::Flow, ibd::IBD_BATCH_SIZE};
 use itertools::Itertools;
-use kaspa_consensus_core::errors::consensus::ConsensusError;
+use kaspa_consensus_core::{constants::BLOCK_VERSION_PQ, errors::consensus::ConsensusError};
 use kaspa_core::debug;
 use kaspa_hashes::Hash;
 use kaspa_p2p_lib::{
@@ -38,16 +38,38 @@ impl RequestPruningPointUtxoSetFlow {
     async fn start_impl(&mut self) -> Result<(), ProtocolError> {
         loop {
             let expected_pp = dequeue!(self.incoming_route, Payload::RequestPruningPointUtxoSet)?.try_into()?;
-            self.handle_request(expected_pp).await?
+            LegacyUtxoSetSender::new(&self.ctx, &self.router, &mut self.incoming_route).handle_request(expected_pp).await?;
         }
     }
+}
 
-    async fn handle_request(&mut self, expected_pp: Hash) -> Result<(), ProtocolError> {
+pub(crate) struct LegacyUtxoSetSender<'a> {
+    ctx: &'a FlowContext,
+    router: &'a Router,
+    incoming_route: &'a mut IncomingRoute,
+}
+
+impl<'a> LegacyUtxoSetSender<'a> {
+    pub(crate) fn new(ctx: &'a FlowContext, router: &'a Router, incoming_route: &'a mut IncomingRoute) -> Self {
+        Self { ctx, router, incoming_route }
+    }
+
+    pub(crate) async fn handle_request(&mut self, expected_pp: Hash) -> Result<(), ProtocolError> {
         const CHUNK_SIZE: usize = 1000;
         let mut from_outpoint = None;
         let mut chunks_sent = 0;
 
+        if expected_pp == self.ctx.config.genesis.hash {
+            return Err(ProtocolError::Other("cannot request the genesis UTXO set"));
+        }
         let consensus = self.ctx.consensus();
+        let header = consensus.session().await.spawn_blocking(|c| c.get_header(c.pruning_point())).await?;
+        if header.hash != expected_pp {
+            return self.send_unexpected_pruning_point_message().await;
+        }
+        if header.version >= BLOCK_VERSION_PQ {
+            return Err(ProtocolError::Other("a QuHash pruning point requires a UTXO range request"));
+        }
 
         loop {
             // Use a fresh session for each chunk read, which checks the expected pruning point.
