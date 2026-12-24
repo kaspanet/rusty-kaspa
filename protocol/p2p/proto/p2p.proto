@@ -202,11 +202,6 @@ message RequestBlockBodiesMessage{
 message UnexpectedPruningPointMessage{
 }
 
-message IbdBlockLocatorMessage {
-  Hash targetHash = 1;
-  repeated Hash blockLocatorHashes = 2;
-}
-
 message RequestIBDChainBlockLocatorMessage{
   Hash lowHash = 1;
   Hash highHash = 2;
@@ -222,13 +217,6 @@ message RequestAntipastMessage{
   Hash contextHash = 2;
 }
 
-message IbdBlockLocatorHighestHashMessage {
-  Hash highestHash = 1;
-}
-
-message IbdBlockLocatorHighestHashNotFoundMessage {
-}
-
 message BlockHeadersMessage {
   repeated BlockHeader blockHeaders = 1;
 }
@@ -237,20 +225,6 @@ message RequestPruningPointAndItsAnticoneMessage {
 }
 
 message RequestNextPruningPointAndItsAnticoneBlocksMessage{
-}
-
-// TODO: remove once v4 is obsolete
-message BlockWithTrustedDataMessage {
-  BlockMessage block = 1;
-  uint64 daaScore = 2;
-  repeated DaaBlock daaWindow = 3;
-  repeated BlockGhostdagDataHashPair ghostdagData = 4;
-}
-
-// TODO: rename to `TrustedBlock` once v5 is obsolete
-message DaaBlock {
-  BlockMessage block = 3;
-  GhostdagData ghostdagData = 2;
 }
 
 // TODO: rename to `TrustedHeader` once v5 is obsolete

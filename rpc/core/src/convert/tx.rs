@@ -139,7 +139,14 @@ impl TryFrom<RpcTransaction> for Transaction {
                 .collect::<RpcResult<Vec<kaspa_consensus_core::tx::TransactionInput>>>()?,
             item.outputs
                 .into_iter()
-                .map(kaspa_consensus_core::tx::TransactionOutput::try_from)
+                .map(|output| {
+                    if version == 0 && output.covenant.is_some() {
+                        return Err(RpcError::General(
+                            "RpcTransactionOutput.covenant is not allowed in transaction version 0".to_owned(),
+                        ));
+                    }
+                    TransactionOutput::try_from(output)
+                })
                 .collect::<RpcResult<Vec<kaspa_consensus_core::tx::TransactionOutput>>>()?,
             item.lock_time,
             item.subnetwork_id,
@@ -235,7 +242,14 @@ impl TryFrom<RpcOptionalTransaction> for Transaction {
                 .collect::<RpcResult<Vec<kaspa_consensus_core::tx::TransactionInput>>>()?,
             item.outputs
                 .into_iter()
-                .map(kaspa_consensus_core::tx::TransactionOutput::try_from)
+                .map(|output| {
+                    if version == 0 && output.covenant.as_ref().is_some_and(|binding| binding.0.is_some()) {
+                        return Err(RpcError::General(
+                            "RpcOptionalTransactionOutput.covenant is not allowed in transaction version 0".to_owned(),
+                        ));
+                    }
+                    TransactionOutput::try_from(output)
+                })
                 .collect::<RpcResult<Vec<kaspa_consensus_core::tx::TransactionOutput>>>()?,
             item.lock_time.ok_or(RpcError::MissingRpcFieldError("RpcTransaction".to_owned(), "lock_time".to_owned()))?,
             item.subnetwork_id.ok_or(RpcError::MissingRpcFieldError("RpcTransaction".to_owned(), "subnetwork_id".to_owned()))?,
@@ -258,5 +272,75 @@ impl TryFrom<RpcOptionalTransactionOutput> for TransactionOutput {
                 .ok_or(RpcError::MissingRpcFieldError("RpcTransactionOutput".to_owned(), "script_public_key".to_owned()))?,
             item.covenant.and_then(|bind| bind.0.map(Into::into)),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaspa_consensus_core::{
+        subnets::SubnetworkId,
+        tx::{CovenantBinding, ScriptPublicKey, TransactionOutpoint},
+    };
+    use kaspa_hashes::Hash;
+
+    #[test]
+    fn transaction_conversion_rejects_v0_covenant_and_keeps_v1_covenant() {
+        let binding = CovenantBinding::new(0, Hash::from_bytes([7; 32]));
+        let input = TransactionInput::new(TransactionOutpoint::new(Hash::from_u64_word(1), 0), vec![], 0, 2);
+        let output = TransactionOutput::with_covenant(1000, ScriptPublicKey::default(), Some(binding));
+        let tx = Transaction::new(0, vec![input], vec![output], 0, SubnetworkId::default(), 0, vec![]);
+
+        let mut rpc = RpcTransaction::from(&tx);
+        assert_eq!(
+            Transaction::try_from(rpc.clone()).unwrap_err().to_string(),
+            "RpcTransactionOutput.covenant is not allowed in transaction version 0"
+        );
+        rpc.outputs[0].covenant = None;
+        assert!(Transaction::try_from(rpc).unwrap().outputs[0].covenant.is_none());
+
+        let mut optional = RpcOptionalTransaction::from(&tx);
+        assert_eq!(
+            Transaction::try_from(optional.clone()).unwrap_err().to_string(),
+            "RpcOptionalTransactionOutput.covenant is not allowed in transaction version 0"
+        );
+        optional.outputs[0].covenant.as_mut().unwrap().0 = None;
+        assert!(Transaction::try_from(optional.clone()).unwrap().outputs[0].covenant.is_none());
+        optional.outputs[0].covenant = None;
+        assert!(Transaction::try_from(optional).unwrap().outputs[0].covenant.is_none());
+
+        let mut v1 = tx;
+        v1.version = 1;
+        v1.inputs[0].compute_commit = ComputeBudget(10).into();
+        let rpc_v1 = RpcTransaction::from(&v1);
+        assert_eq!(Transaction::try_from(rpc_v1).unwrap().outputs[0].covenant, Some(binding));
+        let optional_v1 = RpcOptionalTransaction::from(&v1);
+        assert_eq!(Transaction::try_from(optional_v1).unwrap().outputs[0].covenant, Some(binding));
+    }
+
+    #[test]
+    fn transaction_conversion_rejects_wrong_version_mass_field() {
+        let input = TransactionInput::new(TransactionOutpoint::new(Hash::from_u64_word(1), 0), vec![], 0, 2);
+        let tx = Transaction::new(0, vec![input], vec![], 0, SubnetworkId::default(), 0, vec![]);
+
+        let mut rpc = RpcTransaction::from(&tx);
+        rpc.inputs[0].compute_budget = 123;
+        assert!(Transaction::try_from(rpc).is_err());
+
+        let mut optional = RpcOptionalTransaction::from(&tx);
+        optional.inputs[0].compute_budget = Some(123);
+        assert!(Transaction::try_from(optional).is_err());
+
+        let mut v1 = tx;
+        v1.version = 1;
+        v1.inputs[0].compute_commit = ComputeBudget(10).into();
+
+        let mut rpc_v1 = RpcTransaction::from(&v1);
+        rpc_v1.inputs[0].sig_op_count = 2;
+        assert!(Transaction::try_from(rpc_v1).is_err());
+
+        let mut optional_v1 = RpcOptionalTransaction::from(&v1);
+        optional_v1.inputs[0].sig_op_count = Some(2);
+        assert!(Transaction::try_from(optional_v1).is_err());
     }
 }

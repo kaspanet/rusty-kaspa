@@ -1,5 +1,9 @@
 #[macro_use]
 mod macros;
+mod sphincs_plus;
+
+pub use sphincs_plus::SphincsPlusParameterSet;
+
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
 use crate::field::{Field, FieldOp};
 use crate::zk_precompiles::{parse_tag, verify_zk};
@@ -9,10 +13,10 @@ use crate::{
     data_stack::{OpcodeData, StackEntry, serialize_i64},
 };
 use blake2b_simd::Params;
-use kaspa_consensus_core::hashing::sighash::SigHashReusedValues;
+use kaspa_consensus_core::hashing::sighash::{SigHashReusedValues, calc_schnorr_signature_hash};
 use kaspa_consensus_core::hashing::sighash_type::SigHashType;
 use kaspa_consensus_core::mass::ScriptUnits;
-use kaspa_consensus_core::tx::VerifiableTransaction;
+use kaspa_consensus_core::tx::{ScriptPublicKey, VerifiableTransaction};
 use kaspa_hashes::Hash;
 use kaspa_hashes::ZERO_HASH;
 use kaspa_utils::hex::FromHex;
@@ -32,6 +36,8 @@ pub const OP_DATA_MIN_VAL: u8 = self::codes::OpData1;
 pub const OP_DATA_MAX_VAL: u8 = self::codes::OpData75;
 /// Minus 1 value
 pub const OP_1_NEGATE_VAL: u8 = 0x81;
+
+const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {
@@ -249,6 +255,28 @@ fn substring(data: &[u8], start: usize, end: usize) -> Result<Vec<u8>, TxScriptE
         return Err(TxScriptError::ElementTooBig(diff, MAX_SCRIPT_ELEMENT_SIZE));
     }
     data.get(start..end).map(<[u8]>::to_vec).ok_or(TxScriptError::OutOfBoundsSubstring(start, end, data.len()))
+}
+
+fn spk_substring(spk: &ScriptPublicKey, start: usize, end: usize) -> Result<Vec<u8>, TxScriptError> {
+    let diff = end.checked_sub(start).ok_or(TxScriptError::InvalidRange { start, end })?;
+    if diff > MAX_SCRIPT_ELEMENT_SIZE {
+        return Err(TxScriptError::ElementTooBig(diff, MAX_SCRIPT_ELEMENT_SIZE));
+    }
+
+    let (version, script) = spk.encoded_parts();
+    let len = version.len() + script.len();
+    if end > len {
+        return Err(TxScriptError::OutOfBoundsSubstring(start, end, len));
+    }
+
+    let mut result = Vec::with_capacity(diff);
+    if start < version.len() {
+        result.extend_from_slice(&version[start..end.min(version.len())]);
+    }
+    if end > version.len() {
+        result.extend_from_slice(&script[start.saturating_sub(version.len())..end - version.len()]);
+    }
+    Ok(result)
 }
 
 pub(crate) fn i32_to_usize(value: i32) -> Result<usize, TxScriptError> {
@@ -487,8 +515,8 @@ opcode_list! {
 
     opcode OpIfDup<0x73, 1>(self, vm) {
         let [result] = vm.dstack.peek_raw()?;
-        if <StackEntry as OpcodeData<bool>>::deserialize(&result)? {
-            vm.dstack.push(result)?;
+        if <StackEntry as OpcodeData<bool>>::deserialize(result)? {
+            vm.dstack.push(result.clone())?;
         }
         Ok(())
     }
@@ -543,9 +571,9 @@ opcode_list! {
     opcode OpCat<0x7e, 1>(self, vm) {
         let b = vm.dstack.pop()?;
         let a = vm.dstack.pop()?;
-        let mut r = a;
+        let mut r = a.into_smallvec();
         r.extend_from_slice(&b);
-        vm.dstack.push(r)
+        vm.dstack.push(r.into())
     }
 
     opcode OpSubstr<0x7f, 1>(self, vm) {
@@ -804,7 +832,20 @@ opcode_list! {
         Ok(())
     }
 
-    // ZK precompile opcodes.
+    /// ZK precompile opcodes are deprecated due to security concerns with the underlying systems.
+    ///
+    /// **BN254 / Groth16 (tag 0x20):**
+    /// - Ethereum Foundation advisory: https://blog.ethereum.org/2026/12/06/bn254-security-warning
+    /// - Independent cryptanalysis: https://x.com/Raullen/status/2130522955893682391
+    /// - Artifacts & verification: https://github.com/raullenchai/open-research
+    ///
+    /// **Native RISC Zero STARK (tag 0x21):**
+    /// - Advisory: https://github.com/risc0/risc0/security/advisories/GHSA-g6qg-9j8p-7j87
+    /// - Kaspa impact: https://medium.com/@michaelsuttonil/what-the-risc-zero-advisory-means-for-kaspas-zk-covenants-e8cb067ea65b
+    ///
+    /// Avoid using this opcode in new scripts. Existing R0 Groth16 covenants were mitigated via SDK updates;
+    /// the native R0 STARK verifier remains unsound.
+    #[deprecated(note = "Avoid using this opcode in new scripts due to BN254 security concerns and the RISC Zero STARK advisory (GHSA-g6qg-9j8p-7j87)")]
     opcode OpZkPrecompile<0xa6, 1>(self, vm) {
         // Parse the ZK Precompile tag
         let tag = parse_tag(&mut vm.dstack)?;
@@ -851,7 +892,7 @@ opcode_list! {
     }
 
     opcode OpCheckSigECDSA<0xab, 1>(self, vm) {
-        let [mut sig, key] = vm.dstack.pop_raw()?;
+        let [mut sig, key] = vm.dstack.pop_raw_bytes()?;
         // Hash type
         match sig.pop() {
             Some(typ) => {
@@ -874,7 +915,7 @@ opcode_list! {
     }
 
     opcode OpCheckSig<0xac, 1>(self, vm) {
-        let [mut sig, key] = vm.dstack.pop_raw()?;
+        let [mut sig, key] = vm.dstack.pop_raw_bytes()?;
         // Hash type
         match sig.pop() {
             Some(typ) => {
@@ -923,7 +964,7 @@ opcode_list! {
     opcode OpCheckLockTimeVerify<0xb0, 1>(self, vm) {
         match vm.script_source {
             ScriptSource::TxInput {input, tx, ..} => {
-                let [mut lock_time_bytes] = vm.dstack.pop_raw()?;
+                let [mut lock_time_bytes] = vm.dstack.pop_raw_bytes()?;
 
                 // Make sure lockTimeBytes is exactly 8 bytes.
                 // If more - return ErrNumberTooBig
@@ -975,7 +1016,7 @@ opcode_list! {
     opcode OpCheckSequenceVerify<0xb1, 1>(self, vm) {
         match vm.script_source {
             ScriptSource::TxInput {input, tx, ..} => {
-                let [mut sequence_bytes] = vm.dstack.pop_raw()?;
+                let [mut sequence_bytes] = vm.dstack.pop_raw_bytes()?;
 
                 // Make sure sequenceBytes is exactly 8 bytes.
                 // If more - return ErrNumberTooBig
@@ -1239,8 +1280,7 @@ opcode_list! {
                 let [idx]: [i32; 1] = vm.dstack.pop_items()?;
                 let idx = i32_to_usize(idx)?;
                 let utxo = tx.utxo(idx).ok_or_else(|| TxScriptError::InvalidInputIndex(idx as i32, tx.inputs().len()))?;
-                // TODO: Consider adding a method to ScriptPublicKey for getting length directly, instead of converting to bytes first.
-                let len = utxo.script_public_key.to_bytes().len() as i64;
+                let len = utxo.script_public_key.encoded_len() as i64;
                 push_number(len, vm)
             },
             _ => Err(TxScriptError::InvalidSource("OpTxInputSpkLen only applies to transaction inputs".to_string()))
@@ -1254,8 +1294,7 @@ opcode_list! {
             ScriptSource::TxInput{tx, ..} => {
                 let [idx, start, end] = i32s_to_usizes(vm.dstack.pop_items()?)?;
                 let utxo = tx.utxo(idx).ok_or_else(|| TxScriptError::InvalidInputIndex(idx as i32, tx.inputs().len()))?;
-                let spk_bytes = utxo.script_public_key.to_bytes();
-                let substr = substring(&spk_bytes, start, end)?;
+                let substr = spk_substring(&utxo.script_public_key, start, end)?;
                 push_data(substr, vm)
             },
             _ => Err(TxScriptError::InvalidSource("OpTxInputSpkSubstr only applies to transaction inputs".to_string()))
@@ -1270,8 +1309,7 @@ opcode_list! {
                 let [idx]: [i32; 1] = vm.dstack.pop_items()?;
                 let idx = i32_to_usize(idx)?;
                 let output = tx.outputs().get(idx).ok_or_else(|| TxScriptError::InvalidOutputIndex(idx as i32, tx.outputs().len()))?;
-                // TODO: Consider adding a method to ScriptPublicKey for getting length directly, instead of converting to bytes first.
-                let len = output.script_public_key.to_bytes().len() as i64;
+                let len = output.script_public_key.encoded_len() as i64;
                 push_number(len, vm)
             },
             _ => Err(TxScriptError::InvalidSource("OpTxOutputSpkLen only applies to transaction inputs".to_string()))
@@ -1285,8 +1323,7 @@ opcode_list! {
             ScriptSource::TxInput{tx, ..} => {
                 let [idx, start, end] = i32s_to_usizes(vm.dstack.pop_items()?)?;
                 let output = tx.outputs().get(idx).ok_or_else(|| TxScriptError::InvalidOutputIndex(idx as i32, tx.outputs().len()))?;
-                let spk_bytes = output.script_public_key.to_bytes();
-                let substr = substring(&spk_bytes, start, end)?;
+                let substr = spk_substring(&output.script_public_key, start, end)?;
                 push_data(substr, vm)
             },
             _ => Err(TxScriptError::InvalidSource("OpTxOutputSpkSubstr only applies to transaction inputs".to_string()))
@@ -1523,19 +1560,77 @@ opcode_list! {
 
     }
 
-    opcode OpBlake2s<0xdb, 1>(self, vm) {
+    // Pop order is tag, public key, 32-byte message hash, signature.
+    // Verify using pure SLH-DSA with an empty context.
+    opcode OpSphincs<0xdb, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let [tag]: [i64; 1] = vm.dstack.pop_items()?;
+        let parameter_set = SphincsPlusParameterSet::try_from(tag)?;
+        let [signature, msg_hash, pubkey] = vm.dstack.pop_raw()?;
+        let msg_hash: &[u8; 32] = msg_hash.as_slice().try_into()
+            .map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
+        vm.consume_script_units(SPHINCS_PLUS_SCRIPT_UNITS)?;
+        let is_valid = parameter_set.verify(&pubkey, msg_hash, &signature)?;
+        vm.dstack.push_item(is_valid)
+    }
+
+    // Consume the raw one-byte flag and push the current input's OpCheckSig digest.
+    opcode OpSigHash<0xdc, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        let ScriptSource::TxInput { tx, idx, .. } = vm.script_source else {
+            return Err(TxScriptError::NotATransactionInput);
+        };
+        let [flag] = vm.dstack.pop_raw()?;
+        let &[flag_byte] = flag.as_slice() else {
+            return Err(TxScriptError::InvalidSigHashTypeLength(flag.len()));
+        };
+        let hash_type = SigHashType::from_u8(flag_byte).map_err(|_| TxScriptError::InvalidSigHashType(flag_byte))?;
+        let hash = calc_schnorr_signature_hash(tx, idx, hash_type, vm.reused_values);
+        vm.dstack.push_item(hash)
+    }
+
+    opcode OpUnknown221<0xdd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpUnknown222<0xde, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpUnknown223<0xdf, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+
+    opcode OpBlake2s<0xe0, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
         let [data] = vm.dstack.pop_raw()?;
         vm.consume_script_units(HashOpcodePricing::Blake2s.script_units_for_data(data.len()))?;
         vm.dstack.push(<blake2::Blake2s256 as blake2::Digest>::digest(&data).as_slice().into())
     }
 
-    opcode OpFieldAdd<0xdc, 1>(self, vm) field_op(vm, FieldOp::Add)
+    opcode OpFieldAdd<0xe1, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        field_op(vm, FieldOp::Add)
+    }
 
-    opcode OpFieldSub<0xdd, 1>(self, vm) field_op(vm, FieldOp::Sub)
+    opcode OpFieldSub<0xe2, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        field_op(vm, FieldOp::Sub)
+    }
 
-    opcode OpFieldMul<0xde, 1>(self, vm) field_op(vm, FieldOp::Mul)
+    opcode OpFieldMul<0xe3, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        field_op(vm, FieldOp::Mul)
+    }
 
-    opcode OpHashChain<0xdf, 1>(self, vm) {
+    opcode OpHashChain<0xe4, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
         let [index, steps, tag]: [i64; 3] = vm.dstack.pop_items()?;
         let [prefix, x, data] = vm.dstack.pop_raw()?;
         let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
@@ -1595,19 +1690,16 @@ opcode_list! {
         }
         vm.dstack.push(x.into())
     }
-    opcode OpFieldDefine<0xe0, 1>(self, vm) {
+    opcode OpFieldDefine<0xe5, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
         let [p, levels] = vm.dstack.pop_raw()?;
         vm.consume_script_units(ScriptUnits(Field::define_units(&p, levels.len())))?;
         vm.field = Some(Field::define(&p, &levels)?);
         Ok(())
     }
 
-    opcode OpUnknown225<0xe1, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown226<0xe2, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-
-    opcode OpUnknown227<0xe3, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown228<0xe4, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-    opcode OpUnknown229<0xe5, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown230<0xe6, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown231<0xe7, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown232<0xe8, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1653,9 +1745,10 @@ pub fn to_small_int<T: VerifiableTransaction, Reused: SigHashReusedValues>(opcod
 mod test {
     use crate::caches::Cache;
     use crate::data_stack::{Stack, StackEntry};
-    use crate::opcodes::{OpCodeExecution, OpCodeImplementation};
+    use crate::opcodes::{OpCodeExecution, OpCodeImplementation, spk_substring, substring};
     use crate::{
-        EngineContext, EngineFlags, LOCK_TIME_THRESHOLD, TxScriptEngine, TxScriptError, opcodes, pay_to_address_script, script_to_str,
+        EngineContext, EngineFlags, LOCK_TIME_THRESHOLD, SpkEncoding, TxScriptEngine, TxScriptError, opcodes, pay_to_address_script,
+        script_to_str,
     };
     use kaspa_addresses::{Address, Prefix, Version};
     use kaspa_consensus_core::constants::{SOMPI_PER_KASPA, TX_VERSION};
@@ -1665,6 +1758,22 @@ mod test {
         PopulatedTransaction, ScriptPublicKey, Transaction, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry,
         VerifiableTransaction,
     };
+
+    #[test]
+    fn spk_substring_matches_encoded_spk() {
+        for script in [vec![], vec![0xab, 0xcd]] {
+            let spk = ScriptPublicKey::new(0x1234, script.into());
+            let encoded = spk.to_bytes();
+            for start in 0..=encoded.len() + 2 {
+                for end in 0..=encoded.len() + 2 {
+                    assert_eq!(spk_substring(&spk, start, end), substring(&encoded, start, end), "range {start}..{end}");
+                }
+            }
+
+            let oversized_end = crate::MAX_SCRIPT_ELEMENT_SIZE + 1;
+            assert_eq!(spk_substring(&spk, 0, oversized_end), substring(&encoded, 0, oversized_end));
+        }
+    }
 
     struct TestCase<'a> {
         init: Vec<Vec<u8>>,
@@ -1770,11 +1879,17 @@ mod test {
     fn test_opcode_invalid() {
         let tests: Vec<Box<dyn OpCodeImplementation<PopulatedTransaction, SigHashReusedValuesUnsync>>> = vec![
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
-            opcodes::OpUnknown225::empty().expect("Should accept empty"),
-            opcodes::OpUnknown226::empty().expect("Should accept empty"),
-            opcodes::OpUnknown227::empty().expect("Should accept empty"),
-            opcodes::OpUnknown228::empty().expect("Should accept empty"),
-            opcodes::OpUnknown229::empty().expect("Should accept empty"),
+            opcodes::OpSphincs::empty().expect("Should accept empty"),
+            opcodes::OpSigHash::empty().expect("Should accept empty"),
+            opcodes::OpUnknown221::empty().expect("Should accept empty"),
+            opcodes::OpUnknown222::empty().expect("Should accept empty"),
+            opcodes::OpUnknown223::empty().expect("Should accept empty"),
+            opcodes::OpBlake2s::empty().expect("Should accept empty"),
+            opcodes::OpFieldAdd::empty().expect("Should accept empty"),
+            opcodes::OpFieldSub::empty().expect("Should accept empty"),
+            opcodes::OpFieldMul::empty().expect("Should accept empty"),
+            opcodes::OpHashChain::empty().expect("Should accept empty"),
+            opcodes::OpFieldDefine::empty().expect("Should accept empty"),
             opcodes::OpUnknown230::empty().expect("Should accept empty"),
             opcodes::OpUnknown231::empty().expect("Should accept empty"),
             opcodes::OpUnknown232::empty().expect("Should accept empty"),
@@ -3331,6 +3446,23 @@ mod test {
     }
 
     #[test]
+    fn opcat_discards_cached_truthiness() {
+        let cache = Cache::new(10_000);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let ctx = EngineContext::new(&cache).with_reused(&reused_values);
+        let mut vm = TxScriptEngine::<PopulatedTransaction<'_>, _>::new(ctx, Default::default());
+        let first = StackEntry::from(&[0, 0x80][..]);
+        assert!(!first.is_truthy());
+        vm.dstack = vec![first, StackEntry::from(&[0][..])].into();
+
+        opcodes::OpCat::empty().unwrap().execute(&mut vm).unwrap();
+
+        let result = vm.dstack.pop().unwrap();
+        assert_eq!(result.as_slice(), &[0, 0x80, 0]);
+        assert!(result.is_truthy());
+    }
+
+    #[test]
     fn test_opsha256() {
         // Some test vectors from https://www.dlitz.net/crypto/shad256-test-vectors/
         run_success_test_cases(vec![
@@ -3721,10 +3853,10 @@ mod test {
 
                             // Check the result matches expectations
                             if let Some(ref expected_spk) = expected_result.expected_spk {
-                                assert_eq!(vm.dstack.inner(), vec![StackEntry::from_vec(expected_spk.clone())]);
+                                assert_eq!(vm.dstack.inner(), vec![StackEntry::from(expected_spk.clone())]);
                             }
                             if let Some(ref expected_amount) = expected_result.expected_amount {
-                                assert_eq!(vm.dstack.inner(), vec![StackEntry::from_vec(expected_amount.clone())]);
+                                assert_eq!(vm.dstack.inner(), vec![StackEntry::from(expected_amount.clone())]);
                             }
                             vm.dstack.clear();
                         }

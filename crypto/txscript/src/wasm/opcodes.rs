@@ -1,3 +1,6 @@
+// wasm-bindgen references deprecated variants in its generated conversions.
+#![allow(deprecated)]
+
 pub use wasm_bindgen::prelude::*;
 
 /// Kaspa Transaction Script Opcodes
@@ -195,8 +198,23 @@ pub enum Opcodes {
     OpMax = 0xa4,
     OpWithin = 0xa5,
 
-    /// Undefined opcodes.
+    /// ZK precompile opcodes are deprecated due to security concerns with the underlying systems.
+    ///
+    /// **BN254 / Groth16 (tag 0x20):**
+    /// - Ethereum Foundation advisory: https://blog.ethereum.org/2026/12/06/bn254-security-warning
+    /// - Independent cryptanalysis: https://x.com/Raullen/status/2130522955893682391
+    /// - Artifacts & verification: https://github.com/raullenchai/open-research
+    ///
+    /// **Native RISC Zero STARK (tag 0x21):**
+    /// - Advisory: https://github.com/risc0/risc0/security/advisories/GHSA-g6qg-9j8p-7j87
+    /// - Kaspa impact: https://medium.com/@michaelsuttonil/what-the-risc-zero-advisory-means-for-kaspas-zk-covenants-e8cb067ea65b
+    ///
+    /// Avoid using this opcode in new scripts. Existing R0 Groth16 covenants were mitigated via SDK updates;
+    /// the native R0 STARK verifier remains unsound.
+    /// @deprecated Avoid using this opcode in new scripts due to concerns about BN254 security.
+    #[deprecated(note = "Avoid using this opcode in new scripts due to concerns about BN254 security")]
     OpZkPrecompile = 0xa6,
+
     OpBlake2bWithKey = 0xa7,
 
     /// Crypto opcodes.
@@ -255,17 +273,17 @@ pub enum Opcodes {
     OpCheckSigFromStackECDSA = 0xd8,
     OpBlake3 = 0xd9,
     OpBlake3WithKey = 0xda,
-    OpBlake2s = 0xdb,
-    OpFieldAdd = 0xdc,
-    OpFieldSub = 0xdd,
-    OpFieldMul = 0xde,
-    OpHashChain = 0xdf,
-    OpFieldDefine = 0xe0,
-    OpUnknown225 = 0xe1,
-    OpUnknown226 = 0xe2,
-    OpUnknown227 = 0xe3,
-    OpUnknown228 = 0xe4,
-    OpUnknown229 = 0xe5,
+    OpSphincs = 0xdb,
+    OpSigHash = 0xdc,
+    OpUnknown221 = 0xdd,
+    OpUnknown222 = 0xde,
+    OpUnknown223 = 0xdf,
+    OpBlake2s = 0xe0,
+    OpFieldAdd = 0xe1,
+    OpFieldSub = 0xe2,
+    OpFieldMul = 0xe3,
+    OpHashChain = 0xe4,
+    OpFieldDefine = 0xe5,
     OpUnknown230 = 0xe6,
     OpUnknown231 = 0xe7,
     OpUnknown232 = 0xe8,

@@ -1850,7 +1850,7 @@ impl Ledger {
         let reused = SigHashReusedValuesUnsync::new();
         let mut units = vec![];
         for (i, (input, entry)) in tx.inputs.iter().zip(&entries).enumerate() {
-            let ctx = EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants);
+            let ctx = EngineCtx::new(&cache).with_reused(&reused).with_covenants_ctx(&covenants).with_pq_opcodes(true);
             let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
                 &verifiable,
                 input,

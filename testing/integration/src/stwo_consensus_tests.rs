@@ -3,7 +3,7 @@ mod stwo;
 
 use kaspa_consensus::config::ConfigBuilder;
 use kaspa_consensus::consensus::test_consensus::TestConsensus;
-use kaspa_consensus::params::DEVNET_PARAMS;
+use kaspa_consensus::params::{DEVNET_PARAMS, ForkActivation};
 use kaspa_consensus_core::api::ConsensusApi;
 use kaspa_consensus_core::api::args::TransactionValidationArgs;
 use kaspa_consensus_core::blockstatus::BlockStatus;
@@ -18,7 +18,13 @@ use kaspa_utils::arc::ArcExtensions;
 
 #[tokio::test]
 async fn stwo_proof_verifies_in_parallel_blocks() {
-    let config = ConfigBuilder::new(DEVNET_PARAMS).skip_proof_of_work().edit_consensus_params(|p| p.coinbase_maturity = 0).build();
+    let config = ConfigBuilder::new(DEVNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| {
+            p.coinbase_maturity = 0;
+            p.pq_activation = ForkActivation::always();
+        })
+        .build();
     let consensus = TestConsensus::new(&config);
     let wait_handles = consensus.init();
     let parts = stwo::build(&stwo::load_proof(), false);
@@ -72,16 +78,17 @@ async fn stwo_proof_verifies_in_parallel_blocks() {
         })
         .collect();
 
-    let overfull = consensus.add_utxo_valid_block_with_parents(id(), vec![start_block], middle[1..4].to_vec()).await;
+    // Each query transaction uses more than half the block's compute-mass limit at current prices.
+    let overfull = consensus.add_utxo_valid_block_with_parents(id(), vec![start_block], middle[1..3].to_vec()).await;
     assert!(
         matches!(overfull, Err(RuleError::ExceedsComputeMassLimit(..) | RuleError::ExceedsTransientMassLimit(..))),
-        "three query transactions must exceed one block's mass limit: {overfull:?}"
+        "two query transactions must exceed one block's mass limit: {overfull:?}"
     );
 
     let mut siblings = vec![];
-    for pair in middle.chunks(2) {
+    for tx in &middle {
         let hash = id();
-        let status = consensus.add_utxo_valid_block_with_parents(hash, vec![start_block], pair.to_vec()).await;
+        let status = consensus.add_utxo_valid_block_with_parents(hash, vec![start_block], vec![tx.clone()]).await;
         assert!(matches!(status, Ok(BlockStatus::StatusUTXOValid)), "parallel block: {status:?}");
         siblings.push(hash);
     }

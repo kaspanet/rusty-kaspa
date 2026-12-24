@@ -725,7 +725,7 @@ fn run(redeem: &[u8], payload: &[u8]) -> (Result<(), TxScriptError>, u64, Transa
         &tx.inputs[0],
         0,
         &utxo,
-        EngineCtx::new(&cache).with_reused(&reused),
+        EngineCtx::new(&cache).with_reused(&reused).with_pq_opcodes(true),
         Default::default(),
         ScriptUnits(u64::MAX),
     );

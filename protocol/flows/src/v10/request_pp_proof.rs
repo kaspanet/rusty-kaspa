@@ -4,7 +4,7 @@ use kaspa_p2p_lib::{
     IncomingRoute, Router,
     common::ProtocolError,
     dequeue_with_request_id, make_response,
-    pb::{PruningPointProofChunkMessage, PruningPointProofChunksEndMessage, PruningPointProofMessage, kaspad_message::Payload},
+    pb::{PruningPointProofChunkMessage, PruningPointProofChunksEndMessage, kaspad_message::Payload},
 };
 use log::debug;
 
@@ -40,33 +40,26 @@ impl RequestPruningPointProofFlow {
     async fn start_impl(&mut self) -> Result<(), ProtocolError> {
         loop {
             let (_, request_id) = dequeue_with_request_id!(self.incoming_route, Payload::RequestPruningPointProof)?;
+            if !self.use_pruning_proof_chunks {
+                return Err(ProtocolError::PruningProofRequiresV11);
+            }
             debug!("Got pruning point proof request");
             let proof = self.ctx.consensus().unguarded_session().async_get_pruning_point_proof().await;
-            if self.use_pruning_proof_chunks {
-                // Send levels from highest to lowest to allow on-the-fly proof validation in the future.
-                for (level, headers) in proof.iter().enumerate().rev() {
-                    for chunk in header_chunks(headers.iter(), HEADERS_CHUNK_SIZE) {
-                        self.router
-                            .enqueue(make_response!(
-                                Payload::PruningPointProofChunk,
-                                PruningPointProofChunkMessage { chunk, level: level as u32 },
-                                request_id
-                            ))
-                            .await?;
-                    }
+            // Send levels from highest to lowest to allow on-the-fly proof validation in the future.
+            for (level, headers) in proof.iter().enumerate().rev() {
+                for chunk in header_chunks(headers.iter(), HEADERS_CHUNK_SIZE) {
+                    self.router
+                        .enqueue(make_response!(
+                            Payload::PruningPointProofChunk,
+                            PruningPointProofChunkMessage { chunk, level: level as u32 },
+                            request_id
+                        ))
+                        .await?;
                 }
-                self.router
-                    .enqueue(make_response!(Payload::PruningPointProofChunksEnd, PruningPointProofChunksEndMessage {}, request_id))
-                    .await?;
-            } else {
-                self.router
-                    .enqueue(make_response!(
-                        Payload::PruningPointProof,
-                        PruningPointProofMessage { headers: proof.iter().map(|headers| headers.into()).collect() },
-                        request_id
-                    ))
-                    .await?;
             }
+            self.router
+                .enqueue(make_response!(Payload::PruningPointProofChunksEnd, PruningPointProofChunksEndMessage {}, request_id))
+                .await?;
             debug!("Sent pruning point proof");
         }
     }

@@ -18,28 +18,12 @@ pub mod zk_precompiles;
 
 pub mod runtime_resource_meter;
 
-/// Consensus-pinned ZK verifier dependencies used by txscript.
-///
-/// Client applications can import these re-exports to use the same verifier
-/// versions and consensus-compatible behavior as the txscript engine.
-pub mod zk_deps {
-    pub use ark_bn254;
-    pub use ark_ec;
-    pub use ark_groth16;
-    pub use ark_relations;
-    pub use ark_serialize;
-    pub use ark_snark;
-    pub use risc0_binfmt;
-    pub use risc0_core;
-    pub use risc0_zkp;
-}
-
 use std::io::Write;
 use std::ops::Deref;
 
 use crate::caches::Cache;
 use crate::covenants::CovenantsContext;
-use crate::data_stack::{Stack, StackEntry};
+use crate::data_stack::Stack;
 use crate::opcodes::{OpCodeImplementation, deserialize_next_opcode};
 use crate::zk_precompiles::compute_zk_cost;
 use crate::zk_precompiles::tags::ZkTag;
@@ -61,7 +45,7 @@ use script_class::ScriptClass;
 pub mod prelude {
     pub use super::standard::*;
 }
-pub use crate::data_stack::{deserialize_i64, serialize_i64};
+pub use crate::data_stack::{StackEntry, deserialize_i64, serialize_i64};
 use crate::runtime_resource_meter::RuntimeResourceMeter;
 pub use crate::seq_commit_accessor::SeqCommitAccessor;
 pub use standard::*;
@@ -365,6 +349,7 @@ pub fn get_zk_script_units_upper_bound<T: VerifiableTransaction, Reused: SigHash
     get_zk_script_units_upper_bound_by_opcodes(&p2sh_ops)
 }
 
+#[allow(deprecated)]
 fn get_zk_script_units_upper_bound_by_opcodes<T: VerifiableTransaction, Reused: SigHashReusedValues>(
     opcodes: &[Result<DynOpcodeImplementation<T, Reused>, TxScriptError>],
 ) -> ScriptUnits {
@@ -491,6 +476,12 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
 
     pub fn with_opcode_execution_log_buffer(mut self, buffer: &'a mut dyn Write) -> Self {
         self.opcode_execution_log_buffer = Some(buffer);
+        self
+    }
+
+    /// Enable the post-quantum opcodes for standalone script execution.
+    pub fn with_pq_opcodes(mut self, enabled: bool) -> Self {
+        self.ctx = self.ctx.with_pq_opcodes(enabled);
         self
     }
 
@@ -626,7 +617,8 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             return;
         };
 
-        let format_stack = |stack: &Stack| stack.iter().map(|element| format!("0x{}", element.to_hex())).collect::<Vec<_>>();
+        let format_stack =
+            |stack: &Stack| stack.iter().map(|element| format!("0x{}", element.as_slice().to_hex())).collect::<Vec<_>>();
 
         writeln!(
             buffer,
@@ -929,12 +921,22 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
 }
 
 trait SpkEncoding {
+    fn encoded_parts(&self) -> ([u8; 2], &[u8]);
     fn to_bytes(&self) -> Vec<u8>;
+    fn encoded_len(&self) -> usize;
 }
 
 impl SpkEncoding for ScriptPublicKey {
+    fn encoded_parts(&self) -> ([u8; 2], &[u8]) {
+        (self.version.to_be_bytes(), self.script())
+    }
+
     fn to_bytes(&self) -> Vec<u8> {
         self.version.to_be_bytes().into_iter().chain(self.script().iter().copied()).collect()
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.version.to_be_bytes().len() + self.script().len()
     }
 }
 
@@ -945,15 +947,16 @@ mod tests {
     use crate::opcodes::codes::{
         OpBlake2b, OpBlake2bWithKey, OpBlake3, OpBlake3WithKey, OpCheckMultiSig, OpCheckSig, OpCheckSigECDSA, OpCheckSigFromStack,
         OpCheckSigFromStackECDSA, OpCheckSigVerify, OpData1, OpData2, OpData32, OpDrop, OpDup, OpEndIf, OpEqual, OpFalse, OpIf, OpNop,
-        OpPushData1, OpSHA256, OpTrue, OpVerify,
+        OpPushData1, OpSHA256, OpSigHash, OpSphincs, OpTrue, OpVerify,
     };
 
     use super::*;
+    use crate::opcodes::SphincsPlusParameterSet;
     use crate::script_builder::{ScriptBuilder, ScriptBuilderResult};
     use kaspa_addresses::{Address, Prefix, Version};
     use kaspa_consensus_core::config::params::MAINNET_PARAMS;
     use kaspa_consensus_core::hashing::sighash::SigHashReusedValuesUnsync;
-    use kaspa_consensus_core::hashing::sighash_type::SIG_HASH_ALL;
+    use kaspa_consensus_core::hashing::sighash_type::{SIG_HASH_ALL, SIG_HASH_ANY_ONE_CAN_PAY, SIG_HASH_NONE, SIG_HASH_SINGLE};
     use kaspa_consensus_core::mass::{
         ComputeBudget, SCRIPT_UNITS_PER_COMPUTE_BUDGET_UNIT, SCRIPT_UNITS_PER_GRAM, ScriptUnits, SigopCount,
     };
@@ -963,6 +966,7 @@ mod tests {
     };
     use kaspa_core::assert_match;
     use kaspa_utils::hex::FromHex;
+    use slh_dsa::{Sha2_128s, SigningKey, signature::Signer};
     use smallvec::SmallVec;
 
     struct ScriptTestCase {
@@ -2173,6 +2177,173 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn test_sighash_opcode_matches_checksig_for_each_flag() -> ScriptBuilderResult<()> {
+        let cache = Cache::new(0);
+        let spk = ScriptPublicKey::new(0, vec![OpSigHash, OpEqual].into());
+        let entries = vec![UtxoEntry::new(50, spk.clone(), 0, false, None), UtxoEntry::new(60, spk, 0, false, None)];
+        let outputs = [10, 20].map(|value| TransactionOutput::new(value, ScriptPublicKey::new(0, vec![OpTrue].into()))).to_vec();
+
+        for (version, compute_commit) in [(0, SigopCount(1).into()), (1, ComputeBudget(0).into())] {
+            let inputs = [0, 1].map(|index| TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::default(), index },
+                signature_script: vec![],
+                sequence: u64::from(index),
+                compute_commit,
+            });
+            let mut tx = Transaction::new(version, inputs.into(), outputs.clone(), 0, Default::default(), 0, vec![]);
+            let reused_values = SigHashReusedValuesUnsync::new();
+            for base_flag in [SIG_HASH_ALL, SIG_HASH_NONE, SIG_HASH_SINGLE] {
+                for flag in [base_flag, base_flag | SIG_HASH_ANY_ONE_CAN_PAY] {
+                    let digest =
+                        calc_schnorr_signature_hash(&PopulatedTransaction::new(&tx, entries.clone()), 1, flag, &reused_values);
+                    tx.inputs[1].signature_script =
+                        ScriptBuilder::new().add_data(digest.as_bytes().as_slice())?.add_data(&[flag.to_u8()])?.drain();
+                    let tx = PopulatedTransaction::new(&tx, entries.clone());
+                    let (input, entry) = tx.populated_input(1);
+                    let execution_cache = SigHashReusedValuesUnsync::new();
+                    let ctx = EngineCtx::new(&cache).with_reused(&execution_cache).with_pq_opcodes(true);
+                    // The 32-byte hash and OpEqual's one-byte result incur ordinary stack charges.
+                    let stack_units = ScriptUnits(32 + 1);
+                    let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(
+                        &tx,
+                        input,
+                        1,
+                        entry,
+                        ctx,
+                        EngineFlags::default(),
+                        stack_units,
+                    );
+                    assert_eq!(vm.execute(), Ok(()), "{flag}");
+                    assert_eq!(vm.used_script_units(), stack_units, "{flag}");
+                }
+            }
+
+            for (flag, error) in [
+                (vec![], TxScriptError::InvalidSigHashTypeLength(0)),
+                (vec![1, 0], TxScriptError::InvalidSigHashTypeLength(2)),
+                (vec![3], TxScriptError::InvalidSigHashType(3)),
+            ] {
+                tx.inputs[1].signature_script = ScriptBuilder::new().add_data(&flag)?.drain();
+                let tx = PopulatedTransaction::new(&tx, entries.clone());
+                let (input, entry) = tx.populated_input(1);
+                let ctx = EngineCtx::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
+                let mut vm = TxScriptEngine::from_transaction_input(&tx, input, 1, entry, ctx, EngineFlags::default());
+                assert_eq!(vm.execute(), Err(error));
+            }
+        }
+
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let mut vm = TxScriptEngine::<VerifiableTransactionMock, _>::from_script(
+            &[OpTrue, OpSigHash],
+            &reused_values,
+            &cache,
+            Default::default(),
+        )
+        .with_pq_opcodes(true);
+        assert_eq!(vm.execute(), Err(TxScriptError::NotATransactionInput));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sphincs_plus_spends_p2sh_using_sighash_opcode() -> ScriptBuilderResult<()> {
+        let signing_key = SigningKey::<Sha2_128s>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
+        let public_key = signing_key.as_ref().to_bytes();
+        let redeem_script = ScriptBuilder::new()
+            .add_op(OpTrue)?
+            .add_op(OpSigHash)?
+            .add_data(&public_key)?
+            .add_i64(SphincsPlusParameterSet::Sha2_128s as i64)?
+            .add_op(OpSphincs)?
+            .drain();
+        let spk = pay_to_script_hash_script(&redeem_script);
+        let entry = UtxoEntry::new(100, spk.clone(), 0, false, None);
+        let mut tx = Transaction::new(
+            1,
+            vec![TransactionInput {
+                previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::default(), index: 0 },
+                signature_script: vec![],
+                sequence: 0,
+                compute_commit: ComputeBudget(20).into(),
+            }],
+            vec![TransactionOutput::new(10, spk.clone())],
+            0,
+            Default::default(),
+            0,
+            vec![],
+        );
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let digest =
+            calc_schnorr_signature_hash(&PopulatedTransaction::new(&tx, vec![entry.clone()]), 0, SIG_HASH_ALL, &reused_values);
+        let mut signature = signing_key.sign(digest.as_bytes().as_slice()).to_bytes();
+        let flags = EngineFlags { sigop_script_units: ScriptUnits(70_000) };
+        let verify = |tx: &mut Transaction, signature: &[u8], limit| -> ScriptBuilderResult<_> {
+            tx.inputs[0].signature_script = ScriptBuilder::new().add_data(signature)?.add_data(&redeem_script)?.drain();
+            let cache = Cache::new(0);
+            let ctx = EngineCtx::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
+            let tx = PopulatedTransaction::new(tx, vec![entry.clone()]);
+            let (input, entry) = tx.populated_input(0);
+            let mut vm = TxScriptEngine::from_transaction_input_with_script_units_limit(&tx, input, 0, entry, ctx, flags, limit);
+            let result = vm.execute();
+            assert_eq!(vm.used_sig_ops(), 0);
+            Ok(result)
+        };
+
+        let budget = tx.inputs[0].compute_commit.allowed_script_units();
+        assert_eq!(verify(&mut tx, &signature, budget)?, Ok(()));
+        assert_eq!(
+            get_sig_op_count_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&tx.inputs[0].signature_script, &spk),
+            0
+        );
+        assert_match!(verify(&mut tx, &signature, ScriptUnits(199_999))?, Err(TxScriptError::ExceededCommittedScriptUnits { .. }));
+        signature[0] ^= 1;
+        assert_eq!(verify(&mut tx, &signature, budget)?, Err(TxScriptError::EvalFalse));
+        assert_eq!(verify(&mut tx, &signature[..signature.len() - 1], budget)?, Err(TxScriptError::InvalidSphincsPlusSignature));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sphincs_plus_requires_parameter_set_on_top_of_stack() -> ScriptBuilderResult<()> {
+        use slh_dsa::Shake128f;
+
+        let signing_key = SigningKey::<Shake128f>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
+        let msg_hash = [42; 32];
+        let signature = signing_key.sign(&msg_hash).to_bytes();
+        let pubkey = signing_key.as_ref().to_bytes();
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let verify = |tag: Option<i64>, msg_hash: &[u8], signature: &[u8]| -> ScriptBuilderResult<_> {
+            let mut builder = ScriptBuilder::new();
+            builder.add_data(signature)?.add_data(msg_hash)?.add_data(&pubkey)?;
+            if let Some(tag) = tag {
+                builder.add_i64(tag)?;
+            }
+            let script = builder.add_op(OpSphincs)?.drain();
+            let mut vm =
+                TxScriptEngine::<VerifiableTransactionMock, _>::from_script(&script, &reused_values, &cache, Default::default())
+                    .with_pq_opcodes(true);
+            Ok(vm.execute())
+        };
+
+        let shake128f = Some(0x03);
+        assert_eq!(verify(shake128f, &msg_hash, &signature)?, Ok(()));
+        assert_eq!(verify(shake128f, &msg_hash, &signature[1..])?, Err(TxScriptError::InvalidSphincsPlusSignature));
+        assert_eq!(
+            verify(shake128f, &msg_hash[1..], &signature)?,
+            Err(TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))
+        );
+        assert_eq!(verify(Some(SphincsPlusParameterSet::Sha2_128f as i64), &msg_hash, &signature)?, Err(TxScriptError::EvalFalse));
+        assert_eq!(
+            verify(Some(SphincsPlusParameterSet::Shake192f as i64), &msg_hash, &signature)?,
+            Err(TxScriptError::InvalidSphincsPlusPublicKey)
+        );
+        for tag in [-1, 0x0c, 0x103] {
+            assert_eq!(verify(Some(tag), &msg_hash, &signature)?, Err(TxScriptError::InvalidSphincsPlusParameterSet(tag)));
+        }
+        assert_match!(verify(None, &msg_hash, &signature)?, Err(TxScriptError::NumberTooBig(_)));
+        Ok(())
+    }
+
     // This test checks that valid signatures for OpCheckSig are also valid signatures for OpCheckSigFromStack
     #[test]
     fn test_checksig_and_checksigfromstack_match_for_schnorr() -> ScriptBuilderResult<()> {
@@ -2470,17 +2641,17 @@ mod bitcoind_tests {
     impl JsonTestRow {
         fn test_row(&self, flags: EngineFlags) -> Result<(), TestError> {
             // Parse test to objects
-            let (sig_script, script_pub_key, expected_result) = match self.clone() {
-                JsonTestRow::Test(sig_script, sig_pub_key, _, expected_result) => (sig_script, sig_pub_key, expected_result),
-                JsonTestRow::TestWithComment(sig_script, sig_pub_key, _, expected_result, _) => {
-                    (sig_script, sig_pub_key, expected_result)
+            let (sig_script, script_pub_key, test_flags, expected_result) = match self.clone() {
+                JsonTestRow::Test(sig_script, sig_pub_key, test_flags, expected_result)
+                | JsonTestRow::TestWithComment(sig_script, sig_pub_key, test_flags, expected_result, _) => {
+                    (sig_script, sig_pub_key, test_flags, expected_result)
                 }
                 JsonTestRow::Comment(_) => {
                     return Ok(());
                 }
             };
 
-            let result = Self::run_test(sig_script, script_pub_key, flags);
+            let result = Self::run_test(sig_script, script_pub_key, flags, test_flags == "PQ");
 
             match Self::result_name(result.clone()).contains(&expected_result.as_str()) {
                 true => Ok(()),
@@ -2488,7 +2659,12 @@ mod bitcoind_tests {
             }
         }
 
-        fn run_test(sig_script: String, script_pub_key: String, flags: EngineFlags) -> Result<(), UnifiedError> {
+        fn run_test(
+            sig_script: String,
+            script_pub_key: String,
+            flags: EngineFlags,
+            pq_opcodes_enabled: bool,
+        ) -> Result<(), UnifiedError> {
             let script_sig = opcodes::parse_short_form_with_flags(sig_script, flags).map_err(UnifiedError::ScriptBuilderError)?;
             let script_pub_key = ScriptPublicKey::from_vec(
                 0,
@@ -2541,7 +2717,10 @@ mod bitcoind_tests {
                 &populated_tx.tx().inputs[0],
                 0,
                 &populated_tx.entries[0],
-                EngineCtx::new(&sig_cache).with_reused(&reused_values).with_seq_commit_accessor_opt(Some(&MockSeqCommitAccessor)),
+                EngineCtx::new(&sig_cache)
+                    .with_reused(&reused_values)
+                    .with_seq_commit_accessor_opt(Some(&MockSeqCommitAccessor))
+                    .with_pq_opcodes(pq_opcodes_enabled),
                 flags,
             );
             vm.execute().map_err(UnifiedError::TxScriptError)

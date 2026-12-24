@@ -203,7 +203,8 @@ fn run(script: &[u8], limit: u64) -> (Result<(), TxScriptError>, u64) {
         &cache,
         ScriptUnits(limit),
         Default::default(),
-    );
+    )
+    .with_pq_opcodes(true);
     let result = vm.execute();
     (result, vm.used_script_units().0)
 }

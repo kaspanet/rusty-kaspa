@@ -62,7 +62,8 @@ fn execute(script: &[u8], units: u64) -> u64 {
         &cache,
         ScriptUnits(units),
         Default::default(),
-    );
+    )
+    .with_pq_opcodes(true);
     vm.execute().unwrap();
     vm.used_script_units().0
 }

@@ -53,6 +53,7 @@ serde-wasm-bindgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+slh-dsa.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 wasm-bindgen.workspace = true
@@ -87,13 +88,13 @@ path = "benches/zk_precompiles.rs"
 harness = false
 
 [[bench]]
-name = "pricing"
-path = "benches/pricing.rs"
+name = "field_pricing"
+path = "benches/field_pricing.rs"
 harness = false
 
 [[bench]]
-name = "field_pricing"
-path = "benches/field_pricing.rs"
+name = "pricing"
+path = "benches/pricing.rs"
 harness = false
 
 [lints]

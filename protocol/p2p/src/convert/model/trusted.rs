@@ -4,7 +4,7 @@
 //!
 
 use kaspa_consensus_core::{
-    BlockHashMap, BlockHashSet, HashMapCustomHasher,
+    BlockHashMap, HashMapCustomHasher,
     block::Block,
     blockhash::ORIGIN,
     trusted::{TrustedBlock, TrustedGhostdagData, TrustedHeader},
@@ -29,7 +29,7 @@ impl TrustedDataPackage {
     /// the pruning point
     pub fn build_trusted_subdag(self, entries: Vec<TrustedDataEntry>) -> Result<Vec<TrustedBlock>, ProtocolError> {
         let mut blocks = Vec::with_capacity(entries.len());
-        let mut set = BlockHashSet::new();
+        let mut blue_work_by_hash = BlockHashMap::new();
         let mut map = BlockHashMap::new();
 
         for th in self.ghostdag_window.iter() {
@@ -42,8 +42,9 @@ impl TrustedDataPackage {
 
         for entry in entries {
             let block = entry.block;
-            if set.insert(block.hash()) {
+            if !blue_work_by_hash.contains_key(&block.hash()) {
                 if let Some(ghostdag) = map.get(&block.hash()) {
+                    blue_work_by_hash.insert(block.hash(), ghostdag.blue_work);
                     blocks.push(TrustedBlock::new(block, ghostdag.clone()));
                 } else {
                     return Err(ProtocolError::Other("missing ghostdag data for some trusted entries"));
@@ -52,7 +53,8 @@ impl TrustedDataPackage {
         }
 
         for th in self.daa_window.iter() {
-            if set.insert(th.header.hash) {
+            if !blue_work_by_hash.contains_key(&th.header.hash) {
+                blue_work_by_hash.insert(th.header.hash, th.ghostdag.blue_work);
                 blocks.push(TrustedBlock::new(Block::from_header_arc(th.header.clone()), th.ghostdag.clone()));
             }
         }
@@ -60,10 +62,15 @@ impl TrustedDataPackage {
         // Prune all missing ghostdag mergeset blocks. If due to this prune data becomes insufficient, future
         // IBD blocks will not validate correctly which will lead to a rule error and peer disconnection
         for tb in blocks.iter_mut() {
-            tb.ghostdag.mergeset_blues.retain(|h| set.contains(h));
-            tb.ghostdag.mergeset_reds.retain(|h| set.contains(h));
-            tb.ghostdag.blues_anticone_sizes.retain(|k, _| set.contains(k));
-            if !set.contains(&tb.ghostdag.selected_parent) {
+            tb.ghostdag.mergeset_blues.retain(|h| blue_work_by_hash.contains_key(h));
+            tb.ghostdag.mergeset_reds.retain(|h| blue_work_by_hash.contains_key(h));
+            tb.ghostdag.blues_anticone_sizes.retain(|k, _| blue_work_by_hash.contains_key(k));
+            if let Some(parent_blue_work) = blue_work_by_hash.get(&tb.ghostdag.selected_parent) {
+                // A selected-parent chain must strictly decrease in blue work.
+                if *parent_blue_work >= tb.ghostdag.blue_work {
+                    return Err(ProtocolError::Other("trusted GHOSTDAG selected parent does not have lower blue work"));
+                }
+            } else {
                 tb.ghostdag.selected_parent = ORIGIN;
             }
         }
