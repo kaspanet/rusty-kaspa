@@ -218,10 +218,10 @@ pub fn get_sig_op_count<T: VerifiableTransaction>(
     Ok(vm.used_sig_ops())
 }
 
-/// Counts sigops in a p2sh redeem script.
+/// Counts signature checks in a P2SH redeem script.
 ///
-/// This includes from-stack signature opcodes and non-minimal data pushes
-/// used as multisig pubkey counts. Malformed scripts return zero.
+/// From-stack and post-quantum signature checks each count once. Multisig
+/// counts include non-minimal data pushes. Malformed scripts return zero.
 pub fn p2sh_sig_scanner(signature_script: &[u8], spk: &ScriptPublicKey) -> u64 {
     if !ScriptClass::is_pay_to_script_hash(spk.script()) {
         return 0;
@@ -245,12 +245,13 @@ pub fn p2sh_sig_scanner(signature_script: &[u8], spk: &ScriptPublicKey) -> u64 {
         let opcode_value = op.value();
         let multisig_count = prev_opcode_multisig_count.take();
         match opcode_value {
-            // p2sh sigop scanning includes from-stack variants.
             codes::OpCheckSig
             | codes::OpCheckSigVerify
             | codes::OpCheckSigECDSA
             | codes::OpCheckSigFromStack
-            | codes::OpCheckSigFromStackECDSA => sigops = sigops.saturating_add(1),
+            | codes::OpCheckSigFromStackECDSA
+            | codes::OpSphincs
+            | codes::OpWotsC => sigops = sigops.saturating_add(1),
             codes::OpCheckMultiSig | codes::OpCheckMultiSigVerify | codes::OpCheckMultiSigECDSA => {
                 sigops = sigops.saturating_add(multisig_count.unwrap_or(MAX_PUB_KEYS_PER_MUTLTISIG as u64));
             }
@@ -1840,6 +1841,12 @@ mod tests {
                 expected_sig_ops: 2,
             },
             Test {
+                name: "classic and post-quantum signature checks count together".to_string(),
+                redeem_script: vec![OpSigHash, OpWotsC, OpSphincs, OpCheckSig],
+                signature_prefix: vec![],
+                expected_sig_ops: 3,
+            },
+            Test {
                 name: "canonical multisig count".to_string(),
                 redeem_script: ScriptBuilder::new().add_op(codes::Op2).unwrap().add_op(OpCheckMultiSig).unwrap().drain(),
                 signature_prefix: vec![],
@@ -2285,6 +2292,7 @@ mod tests {
 
         let budget = tx.inputs[0].compute_commit.allowed_script_units();
         assert_eq!(verify(&mut tx, &signature, budget)?, Ok(()));
+        assert_eq!(p2sh_sig_scanner(&tx.inputs[0].signature_script, &spk), 1);
         assert_eq!(
             get_sig_op_count_upper_bound::<PopulatedTransaction, SigHashReusedValuesUnsync>(&tx.inputs[0].signature_script, &spk),
             0
