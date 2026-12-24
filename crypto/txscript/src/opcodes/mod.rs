@@ -1599,18 +1599,6 @@ opcode_list! {
     opcode OpInvalidOpCode<0xff, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
 }
 
-// converts an opcode from the list of Op0 to Op16 to its associated value
-#[allow(clippy::borrowed_box)]
-pub fn to_small_int<T: VerifiableTransaction, Reused: SigHashReusedValues>(opcode: &Box<dyn OpCodeImplementation<T, Reused>>) -> u8 {
-    let value = opcode.value();
-    if value == codes::OpFalse {
-        return 0;
-    }
-
-    assert!((codes::OpTrue..codes::Op16).contains(&value), "expected op codes between from the list of Op0 to Op16");
-    value - (codes::OpTrue - 1)
-}
-
 #[cfg(test)]
 mod test {
     use crate::caches::Cache;
