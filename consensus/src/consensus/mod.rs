@@ -1,6 +1,7 @@
 pub mod cache_policy_builder;
 pub mod ctl;
 pub mod factory;
+mod quhash_export;
 pub mod services;
 pub mod storage;
 pub mod test_consensus;
@@ -1360,6 +1361,28 @@ impl ConsensusApi for Consensus {
             .pruning_point_manager
             .are_pruning_points_in_valid_chain(synced_pruning_point, synced_pp_index, syncer_virtual_selected_parent)
             .map_err(|e| ConsensusError::GeneralOwned(format!("past pruning points do not form a valid chain: {}", e)))
+    }
+
+    fn stream_pruning_point_quhash(
+        &self,
+        expected_pruning_point: Hash,
+        start_frame: u64,
+        end_frame: u64,
+        mode: kaspa_consensus_core::api::QuHashExportMode,
+        send_metadata: &mut dyn FnMut([u8; kaspa_quhash::wire::METADATA_SIZE]) -> ConsensusResult<()>,
+        send_chunk: &mut dyn FnMut(Vec<u8>) -> ConsensusResult<()>,
+    ) -> ConsensusResult<()> {
+        self.export_quhash(expected_pruning_point, start_frame, end_frame, mode, send_metadata, send_chunk)
+    }
+
+    fn stream_pruning_point_utxo_range(
+        &self,
+        expected_pruning_point: Hash,
+        start_outpoint_prefix: Hash,
+        end_outpoint_prefix: Option<Hash>,
+        consume: &mut kaspa_consensus_core::api::QuHashUtxoRangeConsumer<'_>,
+    ) -> ConsensusResult<()> {
+        self.export_utxo_range(expected_pruning_point, start_outpoint_prefix, end_outpoint_prefix, consume)
     }
 
     fn is_chain_ancestor_of(&self, low: Hash, high: Hash) -> ConsensusResult<bool> {

@@ -111,6 +111,19 @@ pub struct SeqCommitLaneProof {
     pub inactivity_shortcut: Hash,
 }
 
+/// Selects the part of each frame to include in a pruning-point queue export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuHashExportMode {
+    Combined,
+    Links,
+    Events,
+}
+
+pub const QUHASH_EXPORT_CHUNK_SIZE: usize = 1 << 20;
+pub const QUHASH_EXPORT_METADATA_SIZE: usize = kaspa_quhash::wire::METADATA_SIZE;
+
+pub type QuHashUtxoRangeConsumer<'a> = dyn FnMut(Vec<(TransactionOutpoint, UtxoEntry)>) -> ConsensusResult<()> + 'a;
+
 /// Abstracts the consensus external API
 #[allow(unused_variables)]
 pub trait ConsensusApi: Send + Sync {
@@ -373,6 +386,32 @@ pub trait ConsensusApi: Send + Sync {
         &self,
         _expected_pruning_point: Hash,
     ) -> ConsensusResult<Box<dyn Iterator<Item = ConsensusResult<ImportLane>> + Send + 'static>> {
+        unimplemented!()
+    }
+
+    /// Serve a half-open range in newest-first order. Zero `end_frame` selects the whole remaining queue.
+    /// Callbacks run outside the pruning lock. A change of pruning point interrupts subsequent reads.
+    fn stream_pruning_point_quhash(
+        &self,
+        expected_pruning_point: Hash,
+        start_frame: u64,
+        end_frame: u64,
+        mode: QuHashExportMode,
+        send_metadata: &mut dyn FnMut([u8; QUHASH_EXPORT_METADATA_SIZE]) -> ConsensusResult<()>,
+        send_chunk: &mut dyn FnMut(Vec<u8>) -> ConsensusResult<()>,
+    ) -> ConsensusResult<()> {
+        unimplemented!()
+    }
+
+    /// Serve UTXOs in native key order for the half-open range of 32-byte outpoint prefixes.
+    /// An absent end includes the rest of the set. Release the iterator and pruning lock before each callback.
+    fn stream_pruning_point_utxo_range(
+        &self,
+        expected_pruning_point: Hash,
+        start_outpoint_prefix: Hash,
+        end_outpoint_prefix: Option<Hash>,
+        consume: &mut QuHashUtxoRangeConsumer<'_>,
+    ) -> ConsensusResult<()> {
         unimplemented!()
     }
 

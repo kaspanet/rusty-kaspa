@@ -8,9 +8,9 @@ use kaspa_consensus_core::{
 use kaspa_database::prelude::DB;
 use kaspa_database::prelude::StoreResultExt;
 use kaspa_database::prelude::{BatchDbWriter, CachedDbAccess, DirectDbWriter};
-use kaspa_database::prelude::{CachePolicy, StoreError};
+use kaspa_database::prelude::{CachePolicy, DbDecode, StoreError, StoreResult};
 use kaspa_hashes::Hash;
-use rocksdb::WriteBatch;
+use rocksdb::{Direction, IteratorMode, PrefixRange, ReadOptions, WriteBatch};
 use std::{error::Error, fmt::Display, sync::Arc};
 
 type UtxoCollectionIterator<'a> = Box<dyn Iterator<Item = Result<(TransactionOutpoint, UtxoEntry), Box<dyn Error>>> + 'a>;
@@ -121,6 +121,38 @@ impl DbUtxoSetStore {
                 Err(e) => Err(e.into()),
             },
             Err(e) => Err(e),
+        })
+    }
+
+    /// Scan by outpoint prefix, resuming strictly after the last full key of the previous batch.
+    pub(crate) fn outpoint_range(
+        &self,
+        start_outpoint_prefix: Hash,
+        end_outpoint_prefix: Option<Hash>,
+        after: Option<TransactionOutpoint>,
+    ) -> impl Iterator<Item = StoreResult<(TransactionOutpoint, UtxoEntry)>> + '_ {
+        let mut start = self.prefix.clone();
+        if let Some(outpoint) = after {
+            start.extend_from_slice(UtxoKey::from(outpoint).as_ref());
+            // Seeking past the exact key must still include longer keys with the same prefix.
+            start.push(0);
+        } else {
+            start.extend_from_slice(&start_outpoint_prefix.as_bytes());
+        }
+        let mut opts = ReadOptions::default();
+        if let Some(end_prefix) = end_outpoint_prefix {
+            let mut end = self.prefix.clone();
+            end.extend_from_slice(&end_prefix.as_bytes());
+            opts.set_iterate_upper_bound(end);
+        } else {
+            opts.set_iterate_range(PrefixRange(self.prefix.as_slice()));
+        }
+        opts.fill_cache(false);
+        let prefix_len = self.prefix.len();
+        self.db.iterator_opt(IteratorMode::From(&start, Direction::Forward), opts).map(move |res| {
+            let (key, entry) = res?;
+            let outpoint = UtxoKey::try_from(&key[prefix_len..]).map_err(|e| StoreError::DataInconsistency(e.into()))?.into();
+            Ok((outpoint, UtxoEntry::decode(&entry)?))
         })
     }
 
