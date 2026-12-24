@@ -8,6 +8,13 @@ use parking_lot::RwLock;
 
 use crate::processes::dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext};
 
+#[cfg(feature = "baseline-debugging")]
+use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+#[cfg(feature = "baseline-debugging")]
+use crate::processes::dagknight::umc_baseline::BaselineUmcVoter;
+#[cfg(feature = "baseline-debugging")]
+use crate::processes::dagknight::umc_tree::{SpeculativeKey, UmcTreeStoreReader};
+
 use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
@@ -243,8 +250,67 @@ impl<
             self.umc_tree_store.clone(),
             umc_deficit_work(k, conflict_genesis, &self.headers_store),
         );
+        #[cfg(feature = "baseline-debugging")]
+        let voter = voter.with_counters(self.counters.clone());
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
         voter.vote(&ctx)
+    }
+
+    /// Baseline UMC voting: the naive from-scratch reference the tree vote is cross-checked against (see the comparison in `select_parent_from_k_colouring`).
+    #[cfg(feature = "baseline-debugging")]
+    fn baseline_umc_voting(
+        &self,
+        conflict_genesis: Hash,
+        subgroup: &[Hash],
+        virtual_cd: &ColoringData,
+        k: KType,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+    ) -> VoteResult {
+        let voter = BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone());
+        let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
+        voter.vote(&ctx)
+    }
+
+    /// Cross-checks the tree vote's own state, leaf by leaf, against the baseline's from-scratch scores: both implement the same ordinary-UMC test, so every leaf of the state the vote answered from must carry the raw score the baseline computes for that blue.
+    #[cfg(feature = "baseline-debugging")]
+    fn check_baseline_leaf_scores(
+        &self,
+        conflict_genesis: Hash,
+        subgroup: &[Hash],
+        virtual_cd: &ColoringData,
+        k: KType,
+        conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+    ) {
+        let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
+        let nca = self.reachability_service.get_next_chain_ancestor(subgroup[0], conflict_genesis);
+        let side = SpeculativeKey::new(conflict_genesis, k, nca);
+        // The state the vote answered from: the side's published speculative
+        // state, or the selected parent's committed state when an empty virtual
+        // mergeset over a first run needed no speculative publication.
+        let state_id = match self.umc_tree_store.speculative_entry(&side).expect("speculative entry read failed") {
+            Some(entry) => entry.id,
+            None => self
+                .umc_tree_store
+                .resolve_anchor(&ConflictZoneColoringKey::new(conflict_genesis, virtual_cd.selected_anchor, k, false))
+                .expect("anchor resolution failed")
+                .expect("the virtual selected parent is a colored chain block, so it is registered"),
+        };
+        let mut tree_scores: Vec<(Hash, SignedWork)> = self
+            .umc_tree_store
+            .scores(k, state_id)
+            .expect("leaf scores read failed")
+            .iter()
+            .map(|leaf| (leaf.value, leaf.score))
+            .collect();
+        let mut reference_scores =
+            BaselineUmcVoter::new(self.headers_store.clone(), self.reachability_service.clone()).raw_scores(&ctx);
+        tree_scores.sort_by_key(|&(hash, _)| hash);
+        reference_scores.sort_by_key(|&(hash, _)| hash);
+        assert_eq!(
+            tree_scores, reference_scores,
+            "BASELINE vs TREE LEAF SCORE DISAGREEMENT: k={}, conflict_genesis={}, subgroup={}",
+            k, conflict_genesis, subgroup[0]
+        );
     }
 
     /// Common-reference tiebreaking over the compared sides, spanning ranks m and m+1;
@@ -365,6 +431,36 @@ impl<
             self.umc_tree_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
 
         self.counters.record_vote_stats(vote_result.voting_blocks);
+
+        // The baseline recomputes the vote from scratch: same ordinary-UMC test,
+        // so the results and every leaf score must agree or one of them is wrong.
+        #[cfg(feature = "baseline-debugging")]
+        {
+            let baseline_result = self.baseline_umc_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
+            self.counters.record_zone_blocks(baseline_result.voting_blocks);
+            if baseline_result.root_minimum != vote_result.root_minimum {
+                panic!(
+                    "BASELINE vs TREE SCORE DISAGREEMENT: k={}, conflict_genesis={:?}, baseline_root_minimum={}, \
+                     tree_root_minimum={}, baseline_accepted={}, tree_accepted={}, voting_blocks={}",
+                    k_to_check,
+                    conflict_genesis,
+                    baseline_result.root_minimum,
+                    vote_result.root_minimum,
+                    baseline_result.accepted,
+                    vote_result.accepted,
+                    vote_result.voting_blocks
+                );
+            }
+            if baseline_result.accepted != vote_result.accepted {
+                self.counters.record_baseline_disagreement(baseline_result.accepted, vote_result.accepted);
+                panic!(
+                    "BASELINE vs TREE ACCEPTANCE DISAGREEMENT: k={}, conflict_genesis={:?}, baseline_root_minimum={}, \
+                     tree_root_minimum={}",
+                    k_to_check, conflict_genesis, baseline_result.root_minimum, vote_result.root_minimum
+                );
+            }
+            self.check_baseline_leaf_scores(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
+        }
 
         vote_result.accepted
     }

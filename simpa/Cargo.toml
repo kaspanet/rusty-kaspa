@@ -47,8 +47,10 @@ kaspa-consensus = { workspace = true, features = ["test-smt-pruning-diagnostics"
 kaspa-smt-store = { workspace = true, features = ["test-smt-pruning-diagnostics"] }
 
 [features]
+default = ["baseline-debugging"]
 heap = ["dhat", "kaspa-alloc/heap"]
 semaphore-trace = ["kaspa-utils/semaphore-trace"]
+baseline-debugging = ["kaspa-consensus/baseline-debugging"]
 
 [lints]
 workspace = true
