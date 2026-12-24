@@ -11,6 +11,7 @@ use kaspa_hashes::{Hash, HasherBase, QuHashRoot};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 mod queue;
+pub mod wire;
 pub use queue::{INSPECTIONS_PER_SPEND, Queue, QueueReader, QueueUpdate, SpendDiff, SpendSet};
 
 #[cfg(test)]
@@ -289,6 +290,11 @@ impl Frame {
 
     pub fn frame_root(&self) -> Hash384 {
         self.frame_root
+    }
+
+    /// FIFO bytes covered by the page hashes, including the consumed prefix.
+    pub fn event_bytes(&self) -> &[u8] {
+        self.events.as_slice().as_bytes()
     }
 
     pub fn events(&self) -> &[Event] {
