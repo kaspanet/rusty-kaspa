@@ -114,10 +114,10 @@ impl Display for Prefix {
     }
 }
 
-impl TryFrom<&str> for Prefix {
-    type Error = AddressError;
+impl str::FromStr for Prefix {
+    type Err = AddressError;
 
-    fn try_from(prefix: &str) -> Result<Self, Self::Error> {
+    fn from_str(prefix: &str) -> Result<Self, Self::Err> {
         match prefix {
             "kaspa" => Ok(Prefix::Mainnet),
             "kaspatest" => Ok(Prefix::Testnet),
@@ -129,6 +129,14 @@ impl TryFrom<&str> for Prefix {
             "b" => Ok(Prefix::B),
             _ => Err(AddressError::InvalidPrefix(prefix.to_string())),
         }
+    }
+}
+
+impl TryFrom<&str> for Prefix {
+    type Error = AddressError;
+
+    fn try_from(prefix: &str) -> Result<Self, Self::Error> {
+        prefix.parse()
     }
 }
 
@@ -149,16 +157,24 @@ pub enum Version {
     ScriptHash = 8,
 }
 
-impl TryFrom<&str> for Version {
-    type Error = AddressError;
+impl str::FromStr for Version {
+    type Err = AddressError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "PubKey" => Ok(Version::PubKey),
             "PubKeyECDSA" => Ok(Version::PubKeyECDSA),
             "ScriptHash" => Ok(Version::ScriptHash),
             _ => Err(AddressError::InvalidVersionString(value.to_string())),
         }
+    }
+}
+
+impl TryFrom<&str> for Version {
+    type Error = AddressError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 
@@ -309,14 +325,22 @@ impl TryFrom<String> for Address {
     }
 }
 
+impl str::FromStr for Address {
+    type Err = AddressError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.split_once(':') {
+            Some((prefix, payload)) => Self::decode_payload(prefix.parse()?, payload),
+            None => Err(AddressError::MissingPrefix),
+        }
+    }
+}
+
 impl TryFrom<&str> for Address {
     type Error = AddressError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        match value.split_once(':') {
-            Some((prefix, payload)) => Self::decode_payload(prefix.try_into()?, payload),
-            None => Err(AddressError::MissingPrefix),
-        }
+        value.parse()
     }
 }
 
