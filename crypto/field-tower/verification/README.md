@@ -29,6 +29,8 @@ Txscript enables the crate’s `residues` feature. [Txscript caller](../../txscr
 
 ## Reproduce the results
 
+CI runs the standalone Lean specifications and the Aeneas replay together. [CI workflow](../../../.github/workflows/ci.yaml)
+
 Run the standalone mathematics with Lean 4.36.0 from the repository root.
 
 ```sh
