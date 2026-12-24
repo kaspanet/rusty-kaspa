@@ -5,6 +5,9 @@ use crate::{Cursor, Frame, Hash384, link_frame};
 use kaspa_hashes::Hash;
 use zerocopy::{FromBytes, Immutable, IntoBytes, byteorder::little_endian::U64};
 
+mod decoder;
+pub use decoder::{FrameDecoder, Position, VerifiedFrame};
+
 pub const METADATA_SIZE: usize = size_of::<Metadata>();
 pub const LINK_SIZE: usize = size_of::<Link>();
 
