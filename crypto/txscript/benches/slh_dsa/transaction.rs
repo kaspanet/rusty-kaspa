@@ -91,19 +91,20 @@ pub(super) fn bench_max_compute_mass(c: &mut Criterion) {
         })
         .expect("at least one SHA2-128s check should fit in a transaction");
 
-    // Fill the remainder below one compute-budget increment with payload bytes.
-    let remaining_mass = max_mass - calculator.calc_non_contextual_masses(&tx).compute_mass;
-    tx.payload.resize((remaining_mass / MAINNET_PARAMS.mass_per_tx_byte) as usize, 0);
     tx.finalize();
     let masses = calculator.calc_non_contextual_masses(&tx);
-    assert_eq!(masses.compute_mass, max_mass);
+    // Compute-budget increments can leave a remainder below the mass limit.
+    assert!(masses.compute_mass <= max_mass && max_mass - masses.compute_mass < GRAMS_PER_COMPUTE_BUDGET_UNIT);
     assert!(masses.transient_mass <= MAINNET_PARAMS.block_mass_limits.transient);
 
     let limit = tx.inputs[0].compute_commit.allowed_script_units();
     let populated = PopulatedTransaction::new(&tx, vec![entry]);
     let used = execute(&populated, limit);
     assert_eq!(used, ScriptUnits(expected_units));
-    eprintln!("{checks} SHA2-128s checks in one transaction with {max_mass} compute mass and {} script units used", used.0);
+    eprintln!(
+        "{checks} SHA2-128s checks in one transaction with {} compute mass and {} script units used",
+        masses.compute_mass, used.0
+    );
 
     let mut group = c.benchmark_group("slh_dsa_transaction");
     group.throughput(Throughput::Elements(1));
