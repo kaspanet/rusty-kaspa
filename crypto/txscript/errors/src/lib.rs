@@ -46,6 +46,12 @@ pub enum TxScriptError {
     InvalidSphincsPlusPublicKey,
     #[error("invalid SLH-DSA signature")]
     InvalidSphincsPlusSignature,
+    #[error("WOTS+C public key must be 32 bytes, got {0}")]
+    InvalidWotsCPublicKeyLength(usize),
+    #[error("WOTS+C signature must be 1728 bytes, got {0}")]
+    InvalidWotsCSignatureLength(usize),
+    #[error("unknown WOTS+C parameter-set tag {0}")]
+    InvalidWotsCParameterSet(i64),
     #[error("unknown SLH-DSA parameter-set tag {0}")]
     InvalidSphincsPlusParameterSet(i64),
     #[error("invalid signature in sig cache")]

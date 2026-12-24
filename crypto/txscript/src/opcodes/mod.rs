@@ -1,6 +1,7 @@
 #[macro_use]
 mod macros;
 mod sphincs_plus;
+mod wots_c;
 
 pub use sphincs_plus::SphincsPlusParameterSet;
 
@@ -37,6 +38,8 @@ pub const OP_DATA_MAX_VAL: u8 = self::codes::OpData75;
 pub const OP_1_NEGATE_VAL: u8 = 0x81;
 
 const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
+// This charge is based on empirical WOTS+C verification and block pricing benchmarks.
+const WOTS_C_SCRIPT_UNITS: ScriptUnits = ScriptUnits(139_000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {
@@ -1544,7 +1547,27 @@ opcode_list! {
         vm.dstack.push_item(hash)
     }
 
-    opcode OpUnknown221<0xdd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
+    opcode OpWotsC<0xdd, 1>(self, vm) {
+        if !vm.pq_opcodes_enabled {
+            return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
+        }
+        // Tag 0 selects w = 32, the only parameter set currently supported.
+        // The tag lets us add more parameter sets in the future.
+        let [tag]: [i64; 1] = vm.dstack.pop_items()?;
+        if tag != 0 {
+            return Err(TxScriptError::InvalidWotsCParameterSet(tag));
+        }
+        let [signature, msg_hash, pubkey] = vm.dstack.pop_raw()?;
+        let msg_hash = msg_hash.as_slice().try_into()
+            .map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
+        let pubkey = pubkey.as_slice().try_into()
+            .map_err(|_| TxScriptError::InvalidWotsCPublicKeyLength(pubkey.len()))?;
+        let signature = signature.as_slice().try_into()
+            .map_err(|_| TxScriptError::InvalidWotsCSignatureLength(signature.len()))?;
+        vm.consume_script_units(WOTS_C_SCRIPT_UNITS)?;
+        vm.dstack.push_item(wots_c::verify(msg_hash, pubkey, signature))
+    }
+
     opcode OpUnknown222<0xde, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown223<0xdf, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpUnknown224<0xe0, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
@@ -1580,18 +1603,6 @@ opcode_list! {
     opcode OpPubKeyHash<0xfd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpPubKey<0xfe, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpInvalidOpCode<0xff, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-}
-
-// converts an opcode from the list of Op0 to Op16 to its associated value
-#[allow(clippy::borrowed_box)]
-pub fn to_small_int<T: VerifiableTransaction, Reused: SigHashReusedValues>(opcode: &Box<dyn OpCodeImplementation<T, Reused>>) -> u8 {
-    let value = opcode.value();
-    if value == codes::OpFalse {
-        return 0;
-    }
-
-    assert!((codes::OpTrue..codes::Op16).contains(&value), "expected op codes between from the list of Op0 to Op16");
-    value - (codes::OpTrue - 1)
 }
 
 #[cfg(test)]
@@ -1734,7 +1745,7 @@ mod test {
             opcodes::OpUnknown202::empty().expect("Should accept empty"),
             opcodes::OpSphincs::empty().expect("Should accept empty"),
             opcodes::OpSigHash::empty().expect("Should accept empty"),
-            opcodes::OpUnknown221::empty().expect("Should accept empty"),
+            opcodes::OpWotsC::empty().expect("Should accept empty"),
             opcodes::OpUnknown222::empty().expect("Should accept empty"),
             opcodes::OpUnknown223::empty().expect("Should accept empty"),
             opcodes::OpUnknown224::empty().expect("Should accept empty"),
