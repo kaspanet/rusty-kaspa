@@ -349,8 +349,10 @@ impl QuHashImport for Import {
             }
             current = b;
             last = Some(key);
-            // On restart a previously accepted outpoint must match and cannot count twice.
-            if self.resume_bucket.is_some()
+            // Keys increase strictly within a run, and we never advance past an incomplete bucket.
+            // Only the first incomplete bucket at reopen can contain replays. Keep it fixed even
+            // as the checkpoint advances so later buckets need no extra UTXO lookups.
+            if self.resume_bucket == Some(b)
                 && let Some(stored) = meta.utxo_set.get(outpoint).optional().unwrap()
             {
                 if stored.as_ref() != entry {
