@@ -10,7 +10,8 @@ open Aeneas Aeneas.Std Aeneas.Std.WP
 open TowerSpec
 
 universe u v w
-variable {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R] [DecidableEq R]
+variable {B : Type u} {E : Type v} {R : Type w} {P : E → Prop}
+    [Lean.Grind.CommRing R] [DecidableEq R]
 
 private theorem cast_degree_spec (byte : U8) :
     lift (UScalar.cast .Usize byte) ⦃ k => k.val = byte.val ⦄ := by
@@ -30,11 +31,11 @@ private theorem cast_product_count (n : Usize) : (UScalar.cast .U128 n).val = n.
   exact Nat.le_trans System.Platform.numBits_le (by decide)
 
 private theorem resize_length_spec (base : FieldTower.Base B E) (b : B)
-    (repr : E → R) (arith : ArithmeticLaws base b repr) (lhs : alloc.vec.Vec E)
-    (degree : Usize) (zero : E) (hzero : repr zero = 0) (hsize : lhs.val.length ≤ degree.val) :
+    (repr : E → R) (arith : CanonicalArithmetic base b repr P) (lhs : alloc.vec.Vec E)
+    (degree : Usize) (zero : E) (hzero : repr zero = 0) (hsize : lhs.val.length ≤ degree.val) (validZero : P zero) :
     alloc.vec.Vec.resize base.corecloneCloneInst lhs degree zero ⦃ buf =>
       buf.val.length = degree.val ⦄ := by
-  apply spec_mono (resize_zero_spec base b repr arith lhs degree zero hsize hzero)
+  apply spec_mono (resize_zero_spec base b repr arith lhs degree zero hsize hzero validZero)
   intro buf hbuf
   have hlen := congrArg List.length hbuf
   simp only [List.length_map, List.length_append, List.length_replicate] at hlen
@@ -46,14 +47,15 @@ private theorem sparse_length_le (coeffs : List (List R)) : (sparse coeffs).leng
   exact List.length_filter_le ..
 
 private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
-    (repr : E → R) (codec : CoefficientCodec R) (laws : CodecLaws base b repr codec)
-    (arith : ArithmeticLaws base b repr) (desc : Slice U8) (lower : Tower R)
+    (repr : E → R) (codec : CoefficientCodec R) (laws : CanonicalCodec base b repr codec P)
+    (arith : CanonicalArithmetic base b repr P) (desc : Slice U8) (lower : Tower R)
     (levels : alloc.vec.Vec (Usize × alloc.vec.Vec (Usize × alloc.vec.Vec E)))
     (index : alloc.vec.Vec FieldTower.LevelIndex) (lhs : alloc.vec.Vec E)
     (zero : E) (width degree : Usize) (products : U128)
-    (hzero : repr zero = 0) (hwidth : width.val = codec.width)
+    (hzero : repr zero = 0) (validZero : P zero) (hwidth : width.val = codec.width)
     (hvalid : lower.Valid) (hdegree : degree.val = lower.width)
     (hlevels : levels.val.map (fun (k, terms) => (k.val, representedTerms repr terms)) = levelsOf lower)
+    (validLevels : ValidLevels P levels.val)
     (hindex : representedIndex index = indicesOf codec.width lower) (hproducts : products.val = productsAt lower)
     (hdegreeMax : lower.width ≤ 256) (hbytes : lower.width * codec.width ≤ Usize.max)
     (hbuf : lhs.val.length ≤ degree.val)
@@ -61,7 +63,7 @@ private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
     (hindexRoom : index.val.length + desc.val.length ≤ Usize.max) :
     FieldTower.Tower.new_loop base base.corecloneCloneInst base.corecmpPartialEqInst
       b desc levels index lhs zero width degree products ⦃ result =>
-        DescriptorResult b repr codec.width (parseDescriptorFrom codec 256 lower desc.val) result ⦄ := by
+        DescriptorResult b repr codec.width P (parseDescriptorFrom codec 256 lower desc.val) result ⦄ := by
   have hpos : 0 < degree.val := by rw [hdegree]; exact Tower.width_pos hvalid
   rw [FieldTower.Tower.new_loop.eq_1]
   apply spec_bind (core.slice.Slice.is_empty_spec desc)
@@ -70,21 +72,21 @@ private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
   | nil =>
     have ht : empty = true := by simpa [hdesc] using hempty
     rw [ite_eq_left ht, parseDescriptorFrom]
-    apply spec_bind (arith.clone zero)
-    intro z hz
-    apply spec_bind (resize_length_spec base b repr arith lhs degree z (hz.trans hzero) hbuf)
+    apply spec_bind (arith.clone zero validZero)
+    rintro z ⟨validZ, hz⟩
+    apply spec_bind (resize_length_spec base b repr arith lhs degree z (hz.trans hzero) hbuf validZ)
     intro left hleft
     apply spec_bind (Usize.sub_spec (x := degree) (y := 1#usize) (by
       simpa using (show 1 ≤ degree.val by omega)))
     intro scratchSize hscratchSize
-    apply spec_bind (repeat_repr_spec base b repr arith z scratchSize)
+    apply spec_bind (repeat_repr_spec base b repr arith z scratchSize validZ)
     intro scratch hscratch
-    apply spec_bind (repeat_repr_spec base b repr arith z degree)
+    apply spec_bind (repeat_repr_spec base b repr arith z degree validZ)
     intro right hright
-    apply spec_bind (repeat_repr_spec base b repr arith zero degree)
+    apply spec_bind (repeat_repr_spec base b repr arith zero degree validZero)
     intro resultVec hresultVec
     apply (spec_ok _).mpr
-    refine ⟨lower, rfl, rfl, hwidth, hlevels, hindex, hvalid, hdegreeMax, hbytes, ?_⟩
+    refine ⟨lower, rfl, rfl, hwidth, hlevels, hindex, hvalid, hdegreeMax, hbytes, ?_, validLevels⟩
     have hs : scratchSize.val = lower.width - 1 := by simpa [hdegree] using hscratchSize.1
     exact ⟨hleft.trans hdegree, hright.2.trans hdegree, hresultVec.2.trans hdegree, hscratch.2.trans hs⟩
   | cons kByte restBytes =>
@@ -169,13 +171,13 @@ private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
             have hdrop' : tail.val = restBytes.drop (kByte.val * lower.width * codec.width) := by
               rw [hdrop, hrest', hbodyLen, hnext]
             have htailLen : tail.val.length ≤ restBytes.length := by simp [hdrop']
-            apply spec_bind (arith.clone zero)
-            intro z hz
+            apply spec_bind (arith.clone zero validZero)
+            rintro z ⟨validZ, hz⟩
             have hwidthGrow : degree.val ≤ next.val := by
               rw [hdegree, hnext]
               exact Nat.le_mul_of_pos_left lower.width (by omega)
             apply spec_bind (resize_length_spec base b repr arith lhs next z (hz.trans hzero)
-              (hbuf.trans hwidthGrow))
+              (hbuf.trans hwidthGrow) validZ)
             intro left hleft
             simp only [alloc.vec.Vec.deref_mut, Aeneas.Std.uncurry_apply_pair]
             have hleftLen : left.slice.val.length = next.val := hleft
@@ -190,7 +192,8 @@ private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
               apply (spec_ok _).mpr
               simp [DescriptorResult, parseDescriptorFrom, hover, hsmall, hshort, ← htake', hbad]
             | Ok _ =>
-              change some (decoded.val.map repr) = codec.decodeBytes rule.val at hdecoded
+              change AllCoeffs P decoded.val ∧ some (decoded.val.map repr) = codec.decodeBytes rule.val at hdecoded
+              obtain ⟨validDecoded, hdecoded⟩ := hdecoded
               let nextLeft : alloc.vec.Vec E := ⟨decoded⟩
               have hdecodedLen' : decoded.val.length = next.val := hdecodedLen.trans hleftLen
               have hcoeff' : (decoded.val.map repr).length = kByte.val * lower.width := by
@@ -201,9 +204,9 @@ private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
                 rw [hderef, hdecodedLen', hnext, hdegree]
               have hk255 : kByte.val ≤ 255 := U8.le_max kByte
               dsimp only
-              apply spec_bind (sparse_terms_matches_spec base b repr arith zero hzero degree
-                nextLeft.deref kByte.val hpos hcoeff)
-              intro terms hterms
+              apply spec_bind (sparse_terms_matches_spec base b repr arith zero hzero validZero degree
+                nextLeft.deref kByte.val hpos hcoeff (hderef ▸ validDecoded))
+              rintro terms ⟨hterms, validTerms⟩
               let coeffs := blocks lower.width kByte.val (decoded.val.map repr)
               have hterms' : representedTerms repr terms = sparse coeffs := by
                 simpa [hdegree, hderef, coeffs] using hterms
@@ -251,6 +254,13 @@ private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
                   levelsOf (.step lower coeffs) := by
                 rw [hmore, List.map_append, hlevels]
                 simp [levelsOf, coeffCount, hk, hterms']
+              have validMore : ValidLevels P more.val := by
+                intro level hl
+                rw [hmore] at hl
+                rcases List.mem_append.mp hl with hl | hl
+                · exact validLevels level hl
+                · obtain rfl := List.mem_singleton.mp hl
+                  exact validTerms
               have htableIndex : representedIndex moreIndex = indicesOf codec.width (.step lower coeffs) := by
                 unfold representedIndex at hindex ⊢
                 rw [hmoreIndex, List.map_append, hindex, indicesOf, List.map_singleton,
@@ -261,8 +271,8 @@ private theorem new_loop_matches_spec (base : FieldTower.Base B E) (b : B)
                 rw [Tower.width, coeffCount]
                 exact Nat.le_of_not_gt hover
               apply spec_mono (new_loop_matches_spec base b repr codec laws arith tail (.step lower coeffs)
-                more moreIndex nextLeft zero width next nextProducts hzero hwidth
-                hvalidNext hnextDegree htable htableIndex hnextProducts' hnextCap hnextWidth
+                more moreIndex nextLeft zero width next nextProducts hzero validZero hwidth
+                hvalidNext hnextDegree htable validMore htableIndex hnextProducts' hnextCap hnextWidth
                 (Nat.le_of_eq hdecodedLen') (by omega) (by omega))
               intro result hresult
               rw [parseDescriptorFrom, ite_eq_right hover,
@@ -275,18 +285,18 @@ decreasing_by omega
 /-- Construction produces the parsed sparse tower, its cache and reusable
 buffers. Failure returns the first byte parser error. -/
 theorem new_matches_spec (base : FieldTower.Base B E) (b : B) (repr : E → R)
-    (codec : CoefficientCodec R) (laws : CodecLaws base b repr codec)
-    (arith : ArithmeticLaws base b repr) (desc : Slice U8) :
+    (codec : CoefficientCodec R) (laws : CanonicalCodec base b repr codec P)
+    (arith : CanonicalArithmetic base b repr P) (desc : Slice U8) :
     FieldTower.Tower.new base base.corecloneCloneInst base.corecmpPartialEqInst b desc ⦃ result =>
-      DescriptorResult b repr codec.width (parseDescriptor codec desc.val) result ⦄ := by
+      DescriptorResult b repr codec.width P (parseDescriptor codec desc.val) result ⦄ := by
   unfold FieldTower.Tower.new
   apply spec_bind arith.zero
-  intro zero hzero
+  rintro zero ⟨validZero, hzero⟩
   apply spec_bind laws.width
   intro width hwidth
   have hwidthBound : codec.width ≤ Usize.max := by rw [← hwidth]; scalar_tac
   exact new_loop_matches_spec base b repr codec laws arith desc .base _ _ _ zero width 1#usize 1#u128
-    hzero hwidth True.intro (by simp [Tower.width]) (by simp [levelsOf])
+    hzero validZero hwidth True.intro (by simp [Tower.width]) (by simp [levelsOf]) (by simp [ValidLevels])
     (by simp [representedIndex, indicesOf]) (by simp [productsAt]) (by simp [Tower.width])
     (by simpa [Tower.width] using hwidthBound) (by simp) (by simp) (by simp)
 

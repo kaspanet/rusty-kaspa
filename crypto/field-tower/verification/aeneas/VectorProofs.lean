@@ -6,27 +6,27 @@ open Aeneas Aeneas.Std Aeneas.Std.WP
 open Aeneas.Std.alloc.vec (Vec)
 
 universe u v w
-variable {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R] [DecidableEq R]
+variable {B : Type u} {E : Type v} {R : Type w} {P : E → Prop} [Lean.Grind.CommRing R] [DecidableEq R]
 
 theorem resize_zero_spec (base : FieldTower.Base B E) (b : B) (repr : E → R)
-    (laws : ArithmeticLaws base b repr) (xs : Vec E) (n : Usize) (z : E)
-    (hn : xs.val.length ≤ n.val) (hz : repr z = 0) :
+    (laws : CanonicalArithmetic base b repr P) (xs : Vec E) (n : Usize) (z : E)
+    (hn : xs.val.length ≤ n.val) (hz : repr z = 0) (valid : P z) :
     alloc.vec.Vec.resize base.corecloneCloneInst xs n z ⦃ ys =>
       ys.val.map repr = xs.val.map repr ++ List.replicate (n.val - xs.val.length) 0 ⦄ := by
   rw [alloc.vec.Vec.resize, ite_eq_right (by exact Nat.not_lt_of_ge hn)]
-  apply spec_bind (laws.clone z)
-  intro z' hz'
+  apply spec_bind (laws.clone z valid)
+  rintro z' ⟨_, hz'⟩
   simp [List.resize, List.take_of_length_le hn, hz', hz]
 
 theorem repeat_repr_spec (base : FieldTower.Base B E) (b : B) (repr : E → R)
-    (laws : ArithmeticLaws base b repr) (e : E) (n : Usize) :
+    (laws : CanonicalArithmetic base b repr P) (e : E) (n : Usize) (valid : P e) :
     alloc.vec.from_elem_global base.corecloneCloneInst e n ⦃ xs =>
       xs.val.map repr = List.replicate n.val (repr e) ∧ xs.val.length = n.val ⦄ := by
   unfold alloc.vec.from_elem_global alloc.vec.from_elem List.clone
   have hclone : ∀ i (hi : i < (List.replicate n.val e).length),
       base.corecloneCloneInst.clone (List.replicate n.val e)[i] ⦃ x => repr x = repr e ⦄ := by
     intro i hi
-    simpa using laws.clone e
+    simpa using spec_mono (laws.clone e valid) (fun _ h => h.2)
   apply spec_bind (List.mapM_with_length_spec hclone)
   intro xs hxs
   apply (spec_ok _).mpr
@@ -105,16 +105,28 @@ theorem slice_repr_eq_of_filled {A : Type v} {T : Type w}
   · rw [List.getElem?_eq_none (by simpa using Nat.le_of_not_gt hj),
       List.getElem?_eq_none (by rw [shape]; omega)]
 
+/-- Each write extends the initialized prefix. The tail can contain arbitrary
+data from an earlier operation or a partially failed decode. -/
+theorem filled_next {xs : Slice E} {i : Usize} {x : E} (hx : P x)
+    (hi : i.val < xs.val.length) (filled : AllCoeffs P (xs.val.take i.val)) :
+    AllCoeffs P ((xs.set i x).val.take (i.val + 1)) := by
+  rw [Slice.set_val_eq, List.take_add_one, List.getElem?_set_self hi, List.take_set_of_le (by omega)]
+  intro y hy
+  rcases List.mem_append.mp hy with h | h
+  · exact filled y h
+  · simpa using (show y = x from by simpa using h) ▸ hx
+
 private theorem zero_fill_loop_spec (base : FieldTower.Base B E) (b : B) (repr : E → R)
-    (laws : ArithmeticLaws base b repr) (out : Slice E) (i : Usize)
+    (laws : CanonicalArithmetic base b repr P) (out : Slice E) (i : Usize)
+    (valid : AllCoeffs P (out.val.take i.val))
     (filled : ∀ j < i.val, (out.val.map repr)[j]? = (List.replicate out.val.length (0 : R))[j]?) :
     FieldTower.Tower.zero_fill_loop base b out i ⦃ result =>
-      result.val.length = out.val.length ∧ result.val.map repr = List.replicate out.val.length 0 ⦄ := by
+      result.val.length = out.val.length ∧ AllCoeffs P result.val ∧ result.val.map repr = List.replicate out.val.length 0 ⦄ := by
   rw [FieldTower.Tower.zero_fill_loop.eq_1]
   by_cases hi : i.val < out.val.length
   · rw [ite_eq_left (show i < out.len from hi)]
     apply spec_bind laws.zero
-    intro zero hz
+    rintro zero ⟨vz, hz⟩
     apply slice_write_next_spec out i zero hi
     intro j hj
     have same : (out.set i zero).val.length = out.val.length := by simp
@@ -124,19 +136,19 @@ private theorem zero_fill_loop_spec (base : FieldTower.Base B E) (b : B) (repr :
         ((out.set i zero).val.map repr)[k]? = (List.replicate (out.set i zero).val.length (0 : R))[k]? := by
       rw [same, hj]
       exact slice_set_repr_prefix out i zero repr _ hi correct filled
-    simpa only [same] using zero_fill_loop_spec base b repr laws (out.set i zero) j nextFilled
+    simpa only [same] using zero_fill_loop_spec base b repr laws (out.set i zero) j (by rw [hj]; exact filled_next vz hi valid) nextFilled
   · rw [ite_eq_right (show ¬ i < out.len from hi)]
     apply (spec_ok _).mpr
-    refine ⟨rfl, slice_repr_eq_of_filled out repr _ (by simp) ?_⟩
+    refine ⟨rfl, by simpa [List.take_of_length_le (Nat.le_of_not_gt hi)] using valid, slice_repr_eq_of_filled out repr _ (by simp) ?_⟩
     intro j hj
     exact filled j (by omega)
 termination_by out.val.length - i.val
 decreasing_by simp; omega
 
 theorem zero_fill_matches (base : FieldTower.Base B E) (b : B) (repr : E → R)
-    (laws : ArithmeticLaws base b repr) (out : Slice E) :
+    (laws : CanonicalArithmetic base b repr P) (out : Slice E) :
     FieldTower.Tower.zero_fill base base.corecloneCloneInst base.corecmpPartialEqInst b out ⦃ result =>
-      result.val.length = out.val.length ∧ result.val.map repr = List.replicate out.val.length 0 ⦄ :=
-  zero_fill_loop_spec base b repr laws out 0#usize (by simp)
+      result.val.length = out.val.length ∧ AllCoeffs P result.val ∧ result.val.map repr = List.replicate out.val.length 0 ⦄ :=
+  zero_fill_loop_spec base b repr laws out 0#usize (by simp [AllCoeffs]) (by simp)
 
 end FieldTowerVerification

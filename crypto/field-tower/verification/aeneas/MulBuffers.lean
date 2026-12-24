@@ -1,4 +1,5 @@
 import MulLoopSpec
+import CoefficientValidity
 import MulBounds
 
 namespace FieldTowerVerification
@@ -58,15 +59,16 @@ private theorem window_step {xs result : List R} {start stop : Nat} {value : R}
     · rw [ite_eq_right inside, ite_eq_right (by omega)]
 
 private theorem zero_loop {R : Type w} [Zero R] (base : FieldTower.Base B E) (b : B)
-    (repr : E → R) (hzero : base.zero b ⦃ z => repr z = 0 ⦄)
-    (r : Slice E) (i : Usize) :
+    (repr : E → R) {P : E → Prop} (hzero : base.zero b ⦃ z => P z ∧ repr z = 0 ⦄)
+    (r : Slice E) (i : Usize) (validPrefix : AllCoeffs P (r.val.take i.val)) :
     FieldTower.Tower.add_product_generic_loop0 base b r i ⦃ result =>
-      window (r.val.map repr) i.val r.length (fun _ => some 0) (result.val.map repr) ⦄ := by
+      AllCoeffs P result.val ∧
+        window (r.val.map repr) i.val r.length (fun _ => some 0) (result.val.map repr) ⦄ := by
   by_cases inside : i.val < r.length
   · have condition : i < r.len := by simpa only [UScalar.lt_equiv, Slice.len_val] using inside
     rw [FieldTower.Tower.add_product_generic_loop0.eq_1, ite_eq_left condition]
     apply spec_bind hzero
-    intro zero hzeroVal
+    intro zero ⟨validZero, hzeroVal⟩
     apply update_slot r i zero inside
     have increment : i.val + (1#usize).val ≤ Usize.max := by
       have limit : r.length ≤ Usize.max := r.length_ineq
@@ -74,15 +76,20 @@ private theorem zero_loop {R : Type w} [Zero R] (base : FieldTower.Base B E) (b 
     apply spec_bind (Usize.add_spec increment)
     intro next hnext
     have advanced : next.val = i.val + 1 := by simpa using hnext
-    apply spec_mono (zero_loop base b repr hzero (r.set i zero) next)
-    intro result hresult
-    refine window_step (value := repr zero) (replacement' := fun _ => some 0)
-      inside (by simpa using inside) ?_ (fun _ _ => rfl) ?_
+    have updatedPrefix : AllCoeffs P ((r.set i zero).val.take next.val) := by
+      rw [Slice.set_val_eq, advanced, List.take_succ_eq_append_getElem (by simpa using inside),
+        List.take_set_of_le (Nat.le_refl _), List.getElem_set_self]
+      exact validPrefix.append (.cons validZero .nil)
+    apply spec_mono (zero_loop base b repr hzero (r.set i zero) next updatedPrefix)
+    intro result ⟨canonical, hresult⟩
+    refine ⟨canonical, window_step (value := repr zero) (replacement' := fun _ => some 0)
+      inside (by simpa using inside) ?_ (fun _ _ => rfl) ?_⟩
     · simp [hzeroVal]
     · simpa only [Slice.set_val_eq, List.map_set, Slice.set_length, hzeroVal, advanced] using hresult
   · have condition : ¬ i < r.len := by simpa only [UScalar.lt_equiv, Slice.len_val] using inside
     rw [FieldTower.Tower.add_product_generic_loop0.eq_1, ite_eq_right condition]
-    exact (spec_ok _).mpr (window_done _ _ _ _ (by omega))
+    have all := List.take_of_length_le (l := r.val) (Nat.le_of_not_gt inside)
+    exact (spec_ok _).mpr ⟨all ▸ validPrefix, window_done _ _ _ _ (by omega)⟩
 termination_by r.length - i.val
 decreasing_by
   simp only [Slice.set_length]
@@ -91,12 +98,12 @@ decreasing_by
 /-- The generated initialization loop replaces every polynomial scratch slot
 with a represented zero and preserves the slice length. -/
 theorem mul_scratch_zero_spec [Zero R] (base : FieldTower.Base B E) (b : B)
-    (repr : E → R) (hzero : base.zero b ⦃ z => repr z = 0 ⦄) (r : Slice E) :
+    (repr : E → R) {P : E → Prop} (hzero : base.zero b ⦃ z => P z ∧ repr z = 0 ⦄) (r : Slice E) :
     FieldTower.Tower.add_product_generic_loop0 base b r 0#usize ⦃ result =>
-      result.val.map repr = List.replicate r.length 0 ⦄ := by
-  apply spec_mono (zero_loop base b repr hzero r 0#usize)
-  intro result hout
-  refine List.ext_getElem? fun index => ?_
+      AllCoeffs P result.val ∧ result.val.map repr = List.replicate r.length 0 ⦄ := by
+  apply spec_mono (zero_loop base b repr hzero r 0#usize (by simp [AllCoeffs]))
+  intro result ⟨validResult, hout⟩
+  refine ⟨validResult, List.ext_getElem? fun index => ?_⟩
   rw [hout.2 index, List.getElem?_replicate]
   by_cases inside : index < r.length
   · simp [inside]

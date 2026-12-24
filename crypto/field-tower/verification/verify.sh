@@ -9,6 +9,8 @@ elif [[ $# != 0 ]]; then
     exit 2
 fi
 
+export ELAN_TOOLCHAIN=leanprover/lean4:v4.35.0
+
 lean_cmd=$(command -v "${LEAN:-lean}") || {
     printf '%s\n' 'Lean 4.35.0 is required. Set LEAN to its executable or add it to PATH.' >&2
     exit 1

@@ -68,7 +68,7 @@ end TowerSpec
 
 namespace TowerLaws
 
-variable {R : Type u} [ringR : Lean.Grind.CommRing R]
+variable {R : Type u} [Lean.Grind.CommRing R]
 
 /-- Evaluate coefficients in increasing powers, starting at the specified exponent. -/
 def evalFrom (X : R) (i : Nat) (coeffs : List R) : R :=
@@ -81,7 +81,7 @@ end TowerLaws
 namespace TowerSpec
 
 /-- A map of coefficient rings that preserves the indicated ring operations. -/
-structure RingMap (R S : Type u) [ringR : Lean.Grind.CommRing R] [ringS : Lean.Grind.CommRing S] where
+structure RingMap (R S : Type u) [Lean.Grind.CommRing R] [Lean.Grind.CommRing S] where
   toFun (coeff : R) : S
   map_zero : toFun 0 = 0
   map_one : toFun 1 = 1
@@ -91,7 +91,7 @@ structure RingMap (R S : Type u) [ringR : Lean.Grind.CommRing R] [ringS : Lean.G
 
 namespace Tower
 
-variable {R S : Type u} [ringR : Lean.Grind.CommRing R] [ringS : Lean.Grind.CommRing S]
+variable {R S : Type u} [Lean.Grind.CommRing R] [Lean.Grind.CommRing S]
 
 /-- Interpret a list by ordinary polynomial evaluation in the target ring.
 For two quadratic levels, `[a,b,c,d]` splits into `[a,b]` and `[c,d]`.
@@ -131,7 +131,7 @@ inductive Term (R : Type u) (depth : Nat) where
   | mul (left right : Term R depth)
   | neg (term : Term R depth)
 
-variable {R S : Type u} [ringR : Lean.Grind.CommRing R] [ringS : Lean.Grind.CommRing S]
+variable {R S : Type u} [Lean.Grind.CommRing R] [Lean.Grind.CommRing S]
 
 def Term.eval {depth : Nat} (f : RingMap R S) (x : (index : Nat) → S) (term : Term R depth) : S :=
   match term with

@@ -1,5 +1,7 @@
 import ApplySpec
 import TowerShape
+import TowerSubtraction
+import TowerProduct
 
 /-!
 # Meaning of a byte-level operation
@@ -51,8 +53,24 @@ def runTower {B : Type u} {E : Type v} (base : FieldTower.Base B E) (backend : B
 
 variable [Lean.Grind.CommRing R]
 
+def promoteElement (t : Tower R) (xs : List R) (h : xs.length ≤ t.width) : t.Element :=
+  ⟨promoteCoefficients t.width xs, by simp [promoteCoefficients]; omega⟩
+
+def operate (t : Tower R) (ht : t.Valid) (op : FieldTower.FieldOp) (x y : t.Element) : t.Element :=
+  match op with
+  | .Add => t.addElement x y
+  | .Sub => t.subElement x y
+  | .Mul => t.multiply ht x y
+
+/-- The result is the exact coefficient list from the standalone operation
+after padding both operands to the larger level. -/
+def ExactCoefficients (t : Tower R) (op : FieldTower.FieldOp) (x y z : List R) : Prop :=
+  ∃ (ht : t.Valid) (hx : x.length ≤ t.width) (hy : y.length ≤ t.width),
+    z = (operate t ht op (promoteElement t x hx) (promoteElement t y hy)).val
+
 def ByteResult (codec : CoefficientCodec R) (t : Tower R) (op : FieldTower.FieldOp)
-    (a b : List U8) : core.result.Result (alloc.vec.Vec U8) FieldTower.TowerError → Prop
+    (a b : List U8) (result : core.result.Result (alloc.vec.Vec U8) FieldTower.TowerError) : Prop :=
+  match result with
   | .Err error => OperandError codec t a b error
   | .Ok bytes =>
     ∃ (p q target : Tower R) (x y z : List R),
@@ -61,7 +79,8 @@ def ByteResult (codec : CoefficientCodec R) (t : Tower R) (op : FieldTower.Field
       x.length = p.width ∧ y.length = q.width ∧ z.length = target.width ∧
       a = codec.encodeBytes x ∧ b = codec.encodeBytes y ∧ bytes.val = codec.encodeBytes z ∧
       bytes.val.length = max a.length b.length ∧
-      ∀ (S : Type w) [Lean.Grind.CommRing S] (f : RingMap R S) (g : Nat → S),
+      ExactCoefficients target op x y z ∧
+      ∀ (S : Type w) [Lean.Grind.CommRing S] (f : RingMap R S) (g : (index : Nat) → S),
         target.Realizes f g →
           target.eval f g z = evalOp op (p.eval f g x) (q.eval f g y)
 

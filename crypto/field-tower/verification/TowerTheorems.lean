@@ -19,7 +19,7 @@ example (d : List (Nat × List R)) (t : Tower R) :
     fromFlat d = some t ↔ t.Valid ∧ t.toFlat = d :=
   fromFlat_eq_some_iff
 
-variable [ringR : Lean.Grind.CommRing R] (t : Tower R)
+variable [Lean.Grind.CommRing R] (t : Tower R)
 
 /-! ## What lists do the operations return?
 
@@ -34,7 +34,7 @@ example : t.zeroElement.val = List.replicate t.width 0 := rfl
 example (ht : t.Valid) (a b : t.Element) (result : List R) :
     result = (t.addElement a b).val ↔
       result.length = t.width ∧
-      ∀ (V : Type u) [_ringV : Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
+      ∀ (V : Type u) [Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
         t.eval f x result = t.eval f x a.val + t.eval f x b.val :=
   eq_addElement_iff_eval t ht a b result
 
@@ -42,7 +42,7 @@ example (ht : t.Valid) (a b : t.Element) (result : List R) :
 example (ht : t.Valid) (a b : t.Element) (result : List R) :
     result = (t.subElement a b).val ↔
       result.length = t.width ∧
-      ∀ (V : Type u) [_ringV : Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
+      ∀ (V : Type u) [Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
         t.eval f x result = t.eval f x a.val - t.eval f x b.val :=
   eq_subElement_iff_eval t ht a b result
 
@@ -50,7 +50,7 @@ example (ht : t.Valid) (a b : t.Element) (result : List R) :
 example (ht : t.Valid) (a b : t.Element) (result : List R) :
     result = (t.multiply ht a b).val ↔
       result.length = t.width ∧
-      ∀ (V : Type u) [_ringV : Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
+      ∀ (V : Type u) [Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
         t.Realizes f x → t.eval f x result = t.eval f x a.val * t.eval f x b.val :=
   eq_multiply_iff_eval t ht a b result
 
@@ -62,14 +62,14 @@ must work in every compatible target ring, including extensions of R.
 
 example (ht : t.Valid) (p : Term R t.depth) :
     ∃ a : t.Element,
-      ∀ (V : Type u) [_ringV : Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
+      ∀ (V : Type u) [Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
         t.Realizes f x → t.eval f x a.val = p.eval f x :=
   exists_termElement t ht p
 
 -- Agreement in all those rings forces equality coefficient by coefficient.
 example (ht : t.Valid) (a b : t.Element)
     (same :
-      ∀ (V : Type u) [_ringV : Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
+      ∀ (V : Type u) [Lean.Grind.CommRing V] (f : RingMap R V) (x : (index : Nat) → V),
         t.Realizes f x → t.eval f x a.val = t.eval f x b.val) :
     a.val = b.val :=
   eq_of_eval_eq t ht a.property b.property same

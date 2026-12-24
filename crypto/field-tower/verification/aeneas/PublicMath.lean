@@ -75,15 +75,6 @@ theorem operand_error_of_check [Zero R] [DecidableEq R] (codec : CoefficientCode
 
 variable [Lean.Grind.CommRing R]
 
-def promoteElement (t : Tower R) (xs : List R) (h : xs.length ≤ t.width) : t.Element :=
-  ⟨promoteCoefficients t.width xs, by simp [promoteCoefficients]; omega⟩
-
-def operate (t : Tower R) (ht : t.Valid) (op : FieldTower.FieldOp) (x y : t.Element) : t.Element :=
-  match op with
-  | .Add => t.addElement x y
-  | .Sub => t.subElement x y
-  | .Mul => t.multiply ht x y
-
 theorem operate_eval (t : Tower R) (ht : t.Valid) (op : FieldTower.FieldOp) (x y : t.Element)
     {S : Type w} [Lean.Grind.CommRing S] (f : RingMap R S) (g : Nat → S) (hr : t.Realizes f g) :
     t.eval f g (operate t ht op x y).val = evalOp op (t.eval f g x.val) (t.eval f g y.val) := by
@@ -91,5 +82,19 @@ theorem operate_eval (t : Tower R) (ht : t.Valid) (op : FieldTower.FieldOp) (x y
   | Add => exact t.eval_addElement f g x y
   | Sub => exact t.eval_subElement f g x y
   | Mul => exact t.eval_multiply ht x y f g hr
+
+theorem exact_coefficients (t p q : Tower R) (ht : t.Valid) (pr : p.IsPrefix t) (qr : q.IsPrefix t)
+    (op : FieldTower.FieldOp) (x y z : List R) (hx : x.length = p.width) (hy : y.length = q.width)
+    (hz : z.length = t.width)
+    (value : ∀ (S : Type w) [Lean.Grind.CommRing S] (f : RingMap R S) (g : Nat → S),
+      t.Realizes f g → t.eval f g z = evalOp op (p.eval f g x) (q.eval f g y)) :
+    ExactCoefficients t op x y z := by
+  have left := hx.trans_le (pr.width_le ht)
+  have right := hy.trans_le (qr.width_le ht)
+  refine ⟨ht, left, right, ?_⟩
+  apply t.eq_of_eval_eq ht hz (operate t ht op (promoteElement t x left) (promoteElement t y right)).property
+  intro S _ f g model
+  rw [value S f g model, operate_eval t ht op _ _ f g model]
+  simp only [promoteElement, promoteCoefficients, hx, hy, pr.eval_pad ht f g hx, qr.eval_pad ht f g hy]
 
 end FieldTowerVerification

@@ -1,12 +1,18 @@
 //! Canonical residues use ordinary unsigned integers. Products of native residues
 //! use a double-width integer, and larger residues use ruint's modular multiplication.
 
-use kaspa_field_tower::Base;
+use crate::Base;
+use alloc::vec::Vec;
 use ruint::Uint;
 
 pub(super) struct Residues<E> {
     modulus: E,
     width: usize,
+}
+
+/// Check the minimal little-endian representation before selecting a backend.
+pub(super) fn valid_modulus(p: &[u8]) -> bool {
+    !p.is_empty() && p[p.len() - 1] != 0 && (p.len() != 1 || p[0] != 1)
 }
 
 fn word(bytes: &[u8]) -> u64 {
@@ -36,7 +42,7 @@ impl Base for Residues<u64> {
 
     fn decode(&self, bytes: &[u8]) -> Option<u64> {
         let x = word(bytes);
-        (x < self.modulus).then_some(x)
+        if x < self.modulus { Some(x) } else { None }
     }
 
     fn encode(&self, value: &u64, bytes: &mut Vec<u8>) {
@@ -49,12 +55,12 @@ impl Base for Residues<u64> {
 
     fn add(&self, a: &u64, b: &u64) -> u64 {
         // Compare before adding so the sum fits even for a 64-bit modulus.
-        let gap = self.modulus - b;
-        if *a >= gap { a - gap } else { a + b }
+        let gap = self.modulus - *b;
+        if *a >= gap { *a - gap } else { *a + *b }
     }
 
     fn sub(&self, a: &u64, b: &u64) -> u64 {
-        if a >= b { a - b } else { self.modulus - (b - a) }
+        if *a >= *b { *a - *b } else { self.modulus - (*b - *a) }
     }
 
     fn mul(&self, a: &u64, b: &u64) -> u64 {
@@ -64,7 +70,7 @@ impl Base for Residues<u64> {
     fn add_mul(&self, sum: &u64, a: &u64, b: &u64) -> u64 {
         // For canonical inputs, a*b + sum <= (p-1)*p, which fits in twice the modulus width.
         if self.modulus <= u64::from(u32::MAX) {
-            return (a * b + sum) % self.modulus;
+            return (*a * *b + *sum) % self.modulus;
         }
         let product = u128::from(*a) * u128::from(*b);
         ((product + u128::from(*sum)) % u128::from(self.modulus)) as u64
@@ -86,7 +92,7 @@ impl<const BITS: usize, const LIMBS: usize> Base for Residues<Uint<BITS, LIMBS>>
 
     fn decode(&self, bytes: &[u8]) -> Option<Self::E> {
         let x = Uint::from_le_slice(bytes);
-        (x < self.modulus).then_some(x)
+        if x < self.modulus { Some(x) } else { None }
     }
 
     fn encode(&self, value: &Self::E, bytes: &mut Vec<u8>) {
@@ -115,6 +121,7 @@ impl<const BITS: usize, const LIMBS: usize> Base for Residues<Uint<BITS, LIMBS>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn native_encoding_uses_the_modulus_width() {

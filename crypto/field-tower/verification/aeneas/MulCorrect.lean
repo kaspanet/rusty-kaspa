@@ -2,6 +2,7 @@ import MulGeneric
 import MulModel
 import Quadratic
 import TowerLevels
+import CanonicalLaws
 
 namespace FieldTowerVerification
 
@@ -40,16 +41,19 @@ private theorem mul_dispatch_generic (ops : FieldTower.Base B E) (base : B)
     exact generic
 
 private theorem add_product_quadratic_widths (ops : FieldTower.Base B E) (base : B)
-    (levels : Slice (Usize × Vec (Usize × Vec E))) (repr : E → R) (laws : ArithmeticLaws ops base repr)
+    (levels : Slice (Usize × Vec (Usize × Vec E))) (repr : E → R) {P : E → Prop}
+    (laws : CanonicalArithmetic ops base repr P)
     (lower : Tower R) (coeffs : List (List R)) (valid : (Tower.step lower coeffs).Valid)
     (lowerZero : lower.depth = 0) (coeffCount : coeffs.length = 2) (terms : Vec (Usize × Vec E))
     (firstLevel : levels.val.head? = some (2#usize, terms))
     (rule : representedTerms repr terms = sparse coeffs) (x y out scratch : Slice E)
     (hx : x.length = (Tower.step lower coeffs).width) (hy : y.length = (Tower.step lower coeffs).width)
-    (hout : out.length = (Tower.step lower coeffs).width) :
+    (hout : out.length = (Tower.step lower coeffs).width) (validTerms : ValidTerms P terms)
+    (validX : AllCoeffs P x.val) (validY : AllCoeffs P y.val) (validOut : AllCoeffs P out.val) :
     FieldTower.Tower.add_product ops ops.corecloneCloneInst ops.corecmpPartialEqInst
       base levels 1#usize x y out scratch ⦃ result =>
         result.1.length = (Tower.step lower coeffs).width ∧ result.2.length = scratch.length ∧
+          AllCoeffs P result.1.val ∧
           result.1.val.map repr = List.zipWith (· + ·) (out.val.map repr)
             (coefficientProduct (Tower.step lower coeffs) valid (x.val.map repr) (y.val.map repr)) ⦄ := by
   cases lower with
@@ -69,12 +73,12 @@ private theorem add_product_quadratic_widths (ops : FieldTower.Base B E) (base :
     have xTwo : x.val.length = 2 := hx
     have yTwo : y.val.length = 2 := hy
     have outTwo : out.val.length = 2 := hout
-    apply spec_mono (add_product_quadratic_matches_tower ops base levels x y out scratch repr terms a b
-      xTwo yTwo outTwo firstLevel rule laws.mul laws.add_mul)
-    intro result ⟨values, scratchSame⟩
+    apply spec_mono (add_product_quadratic_canonical_matches_tower ops base levels x y out scratch repr terms a b
+      xTwo yTwo outTwo firstLevel rule laws.mul laws.add_mul validTerms validX validY validOut)
+    intro result ⟨values, scratchSame, canonical⟩
     have resultLen := congrArg List.length values
     simp only [List.length_map] at resultLen
-    refine ⟨resultLen, congrArg Slice.length scratchSame, ?_⟩
+    refine ⟨resultLen, congrArg Slice.length scratchSame, canonical, ?_⟩
     have mapped (xs : Slice E) (h : xs.val.length = 2) :
         xs.val.map repr = [repr xs.val[0], repr xs.val[1]] :=
       congrArg (List.map repr) (List.eq_getElem_of_length_eq_two xs.val h)
@@ -86,27 +90,29 @@ private theorem add_product_quadratic_widths (ops : FieldTower.Base B E) (base :
     · exact Subtype.ext (mapped y yTwo).symm
 
 private theorem mul_product_at (ops : FieldTower.Base B E) (base : B)
-    (levels : Slice (Usize × Vec (Usize × Vec E))) (repr : E → R) (laws : ArithmeticLaws ops base repr)
+    (levels : Slice (Usize × Vec (Usize × Vec E))) (repr : E → R) {P : E → Prop}
+    (laws : CanonicalArithmetic ops base repr P)
     (p : Tower R) (hp : p.Valid)
     (hlevels : (levels.val.map (fun (k, terms) => (k.val, representedTerms repr terms))).take p.depth = levelsOf p)
-    (wordBound : 2 * p.width ≤ Usize.max) :
-    ProductAt ops base levels repr p.depth p.width (coefficientProduct p hp) := by
+    (wordBound : 2 * p.width ≤ Usize.max) (validLevels : ValidLevels P levels.val) :
+    ProductAt ops base levels repr P p.depth p.width (coefficientProduct p hp) := by
   induction p with
   | base =>
-    intro t x y out scratch ht hx hy hout _
+    intro t x y out scratch ht hx hy hout _ validX validY validOut
     have zero : t = 0#usize := UScalar.eq_of_val_eq (by simpa [Tower.depth] using ht)
     subst t
-    apply spec_mono (add_product_base_matches_tower ops base levels x y out scratch repr hx hy hout laws.add_mul)
-    intro result ⟨values, sameScratch⟩
+    apply spec_mono (add_product_base_canonical_matches_tower ops base levels x y out scratch repr
+      hx hy hout laws.add_mul validX validY validOut)
+    intro result ⟨values, sameScratch, canonical⟩
     have hlen := congrArg List.length values
     simp only [List.length_map] at hlen
-    refine ⟨?_, congrArg Slice.length sameScratch, ?_⟩
+    refine ⟨?_, congrArg Slice.length sameScratch, canonical, ?_⟩
     · simpa [TowerSpec.Tower.addElement, TowerSpec.Tower.multiply, TowerSpec.Tower.width,
         show out.val.length = 1 from hout] using hlen
     · rw [coefficientProduct_full _ hp _ _ (by simpa using hx) (by simpa using hy)]
       exact values
   | step lower coeffs ih =>
-    intro t x y out scratch ht hx hy hout hscratch
+    intro t x y out scratch ht hx hy hout hscratch validX validY validOut
     let represented := levels.val.map (fun (k, terms) => (k.val, representedTerms repr terms))
     change represented.take (Tower.step lower coeffs).depth = levelsOf (Tower.step lower coeffs) at hlevels
     have lowerLevels : represented.take lower.depth = levelsOf lower := by
@@ -124,6 +130,7 @@ private theorem mul_product_at (ops : FieldTower.Base B E) (base : B)
     | some level =>
       obtain ⟨k, terms⟩ := level
       have represent : k.val = coeffs.length ∧ representedTerms repr terms = sparse coeffs := by simpa [lookup] using top
+      have validTerms : ValidTerms P terms := validLevels (k, terms) (List.mem_of_getElem? lookup)
       have htVal : t.val = lower.depth + 1 := ht
       by_cases quad : t = 1#usize ∧ k = 2#usize
       · obtain ⟨rfl, rfl⟩ := quad
@@ -133,6 +140,7 @@ private theorem mul_product_at (ops : FieldTower.Base B E) (base : B)
         rw [lowZero, ← List.head?_eq_getElem?] at lookup
         exact add_product_quadratic_widths ops base levels repr laws lower coeffs hp lowZero
           (by simpa using represent.1.symm) terms lookup represent.2 x y out scratch hx hy hout
+          validTerms validX validY validOut
       · have branch : t ≠ 1#usize ∨ k ≠ 2#usize := by
           by_cases first : t = 1#usize
           · exact Or.inr (fun second => quad ⟨first, second⟩)
@@ -140,7 +148,7 @@ private theorem mul_product_at (ops : FieldTower.Base B E) (base : B)
         have currentLookup : levels.val[t.val - 1]? = some (k, terms) := by
           simpa only [htVal, Nat.add_sub_cancel] using lookup
         apply mul_dispatch_generic ops base levels t k terms x y out scratch (by omega) branch currentLookup
-        have lowerCall : ProductAt ops base levels repr (t.val - 1) lower.width (coefficientProduct lower hp.1) := by
+        have lowerCall : ProductAt ops base levels repr P (t.val - 1) lower.width (coefficientProduct lower hp.1) := by
           have widthLt := width_lt_step hp
           simpa only [htVal, Nat.add_sub_cancel] using ih hp.1 lowerLevels (by omega)
         have termWidths : ∀ entry ∈ terms.val, entry.1.val < k.val ∧ entry.2.val.length = lower.width := by
@@ -155,15 +163,38 @@ private theorem mul_product_at (ops : FieldTower.Base B E) (base : B)
           lowerCall terms x y out scratch (by omega) (represent.1 ▸ hp.2.1) (width_pos hp.1) termWidths
           (by simpa only [represent.1, Tower.width] using hx) (by simpa only [represent.1, Tower.width] using hy)
           (by simpa only [represent.1, Tower.width] using hout) (hout ▸ wordBound) (hout ▸ hscratch)
+          validTerms validX validY validOut
         apply spec_mono frame
-        intro result ⟨size, capacity, values⟩
-        refine ⟨size.trans hout, capacity, ?_⟩
+        intro result ⟨size, capacity, canonical, values⟩
+        refine ⟨size.trans hout, capacity, canonical, ?_⟩
         rw [values, coefficientProduct_full _ hp _ _ (by simpa using hx) (by simpa using hy), represent.1, represent.2]
         exact genericProduct_eq_add_product lower coeffs hp ⟨x.val.map repr, by simpa using hx⟩
           ⟨y.val.map repr, by simpa using hy⟩ ⟨out.val.map repr, by simpa using hout⟩
 
 /-- The extracted fused kernel adds exactly the standalone tower product to
 the arbitrary initial output. It needs only width minus one scratch slots. -/
+theorem add_product_canonical (ops : FieldTower.Base B E) (base : B)
+    (levels : Slice (Usize × Vec (Usize × Vec E))) (repr : E → R) {P : E → Prop}
+    (laws : CanonicalArithmetic ops base repr P)
+    (p : Tower R) (hp : p.Valid)
+    (hlevels : (levels.val.map (fun (k, terms) => (k.val, representedTerms repr terms))).take p.depth = levelsOf p)
+    (t : Usize) (ht : t.val = p.depth) (x y out scratch : Slice E)
+    (hx : x.length = p.width) (hy : y.length = p.width) (hout : out.length = p.width)
+    (wordBound : 2 * p.width ≤ Usize.max) (hscratch : p.width - 1 ≤ scratch.length)
+    (validLevels : ValidLevels P levels.val) (validX : AllCoeffs P x.val)
+    (validY : AllCoeffs P y.val) (validOut : AllCoeffs P out.val) :
+    FieldTower.Tower.add_product ops ops.corecloneCloneInst ops.corecmpPartialEqInst
+      base levels t x y out scratch ⦃ result =>
+        result.1.length = p.width ∧ result.2.length = scratch.length ∧
+          AllCoeffs P result.1.val ∧
+          result.1.val.map repr = (p.addElement ⟨out.val.map repr, by simpa using hout⟩
+            (p.multiply hp ⟨x.val.map repr, by simpa using hx⟩
+              ⟨y.val.map repr, by simpa using hy⟩)).val ⦄ := by
+  simpa only [coefficientProduct_full p hp (x.val.map repr) (y.val.map repr)
+    (by simpa using hx) (by simpa using hy), TowerSpec.Tower.addElement] using
+    mul_product_at ops base levels repr laws p hp hlevels wordBound validLevels t x y out scratch
+      ht hx hy hout hscratch validX validY validOut
+
 theorem add_product_matches_tower (ops : FieldTower.Base B E) (base : B)
     (levels : Slice (Usize × Vec (Usize × Vec E))) (repr : E → R) (laws : ArithmeticLaws ops base repr)
     (p : Tower R) (hp : p.Valid)
@@ -177,8 +208,10 @@ theorem add_product_matches_tower (ops : FieldTower.Base B E) (base : B)
           result.1.val.map repr = (p.addElement ⟨out.val.map repr, by simpa using hout⟩
             (p.multiply hp ⟨x.val.map repr, by simpa using hx⟩
               ⟨y.val.map repr, by simpa using hy⟩)).val ⦄ := by
-  simpa only [coefficientProduct_full p hp (x.val.map repr) (y.val.map repr)
-    (by simpa using hx) (by simpa using hy), TowerSpec.Tower.addElement] using
-    mul_product_at ops base levels repr laws p hp hlevels wordBound t x y out scratch ht hx hy hout hscratch
+  apply spec_mono (add_product_canonical ops base levels repr laws.canonical p hp hlevels t ht
+    x y out scratch hx hy hout wordBound hscratch (by simp [ValidLevels, ValidTerms, AllCoeffs])
+    (by simp [AllCoeffs]) (by simp [AllCoeffs]) (by simp [AllCoeffs]))
+  rintro result ⟨size, capacity, _, values⟩
+  exact ⟨size, capacity, values⟩
 
 end FieldTowerVerification

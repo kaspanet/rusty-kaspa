@@ -15,17 +15,20 @@ the induction hypothesis. Only the high coefficients consume this frame's
 scratch. Low coefficients accumulate directly into the initial output. -/
 theorem mul_generic_frame_spec [Lean.Grind.CommRing R] [DecidableEq R]
     (ops : FieldTower.Base B E) (base : B) (levels : Slice (Usize × Vec (Usize × Vec E))) (repr : E → R)
-    (laws : ArithmeticLaws ops base repr) (t k : Usize) (width : Nat)
-    (product : List R → List R → List R) (child : ProductAt ops base levels repr (t.val - 1) width product)
+    {P : E → Prop} (laws : CanonicalArithmetic ops base repr P) (t k : Usize) (width : Nat)
+    (product : List R → List R → List R) (child : ProductAt ops base levels repr P (t.val - 1) width product)
     (terms : Vec (Usize × Vec E)) (x y out scratch : Slice E) (ht : 0 < t.val)
     (hk : 2 ≤ k.val) (widthPos : 0 < width)
     (hterms : ∀ entry ∈ terms.val, entry.1.val < k.val ∧ entry.2.val.length = width)
     (hx : x.length = k.val * width) (hy : y.length = k.val * width)
     (hout : out.length = k.val * width) (words : 2 * out.length ≤ Usize.max)
-    (space : out.length - 1 ≤ scratch.length) :
+    (space : out.length - 1 ≤ scratch.length)
+    (validTerms : ValidTerms P terms) (validX : AllCoeffs P x.val)
+    (validY : AllCoeffs P y.val) (validOut : AllCoeffs P out.val) :
     FieldTower.Tower.add_product_generic ops ops.corecloneCloneInst ops.corecmpPartialEqInst
       base levels t x y out scratch (k, terms) ⦃ result =>
         result.1.length = out.length ∧ result.2.length = scratch.length ∧
+        AllCoeffs P result.1.val ∧
         result.1.val.map repr = genericProduct product k.val width (representedTerms repr terms)
           (x.val.map repr) (y.val.map repr) (out.val.map repr) ⦄ := by
   rw [FieldTower.Tower.add_product_generic.eq_1]
@@ -49,7 +52,7 @@ theorem mul_generic_frame_spec [Lean.Grind.CommRing R] [DecidableEq R]
   change high.length = slots.val at highLen
   change rest.length = scratch.length - slots.val at restLen
   apply spec_bind (mul_scratch_zero_spec ops base repr laws.zero high)
-  intro initialized zeros
+  intro initialized ⟨validInitialized, zeros⟩
   have zeroLength : initialized.length = (k.val - 1) * s.val := by
     simpa [highLen, slotsVal] using congrArg List.length zeros
   have polynomialSize : out.length + initialized.length = (2 * k.val - 1) * s.val := by
@@ -59,8 +62,9 @@ theorem mul_generic_frame_spec [Lean.Grind.CommRing R] [DecidableEq R]
     have smaller : k.val * 1 ≤ k.val * s.val := Nat.mul_le_mul_left _ (by omega)
     omega
   apply spec_bind (mul_convolve_left_coeffs_spec ops base levels repr t k s product child x y
-    out initialized rest 0#usize ht degreeFits hx hy hout polynomialSize wordFits (by omega))
-  rintro ⟨out1, high1, rest1⟩ ⟨out1Size, high1Size, rest1Size, convValues⟩
+    out initialized rest 0#usize ht degreeFits hx hy hout polynomialSize wordFits (by omega)
+    validX validY validOut validInitialized)
+  rintro ⟨out1, high1, rest1⟩ ⟨out1Size, high1Size, rest1Size, convValid, convValues⟩
   change out1.length = out.length at out1Size
   change high1.length = initialized.length at high1Size
   change rest1.length = rest.length at rest1Size
@@ -75,13 +79,14 @@ theorem mul_generic_frame_spec [Lean.Grind.CommRing R] [DecidableEq R]
   have convolved : count.val * s.val ≤ out1.length + high1.length := by
     rw [countVal, out1Size, high1Size, polynomialSize]
   apply spec_bind (mul_reduce_blocks_spec ops base levels repr t k s product child terms count
-    out1 high1 rest1 ht (by omega) convolved (by omega) hterms (by omega))
-  rintro ⟨out2, high2, rest2⟩ ⟨out2Size, high2Size, rest2Size, redValues⟩
+    out1 high1 rest1 ht (by omega) convolved (by omega) hterms (by omega)
+    validTerms convValid.append_left convValid.append_right)
+  rintro ⟨out2, high2, rest2⟩ ⟨out2Size, high2Size, rest2Size, redValid, redValues⟩
   change out2.length = out1.length at out2Size
   change high2.length = high1.length at high2Size
   change rest2.length = rest1.length at rest2Size
   obtain ⟨_, scratchSize⟩ := joinSpec high2 rest2 (by omega) (by omega)
-  refine (spec_ok _).mpr ⟨out2Size.trans out1Size, scratchSize, ?_⟩
+  refine (spec_ok _).mpr ⟨out2Size.trans out1Size, scratchSize, redValid.append_left, ?_⟩
   have steps : count.val - k.val = k.val - 1 := by omega
   have outputValues := congrArg (List.take (k.val * s.val)) redValues
   change ((out2.val ++ high2.val).map repr).take (k.val * s.val) = _ at outputValues

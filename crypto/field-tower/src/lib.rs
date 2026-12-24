@@ -7,6 +7,13 @@ extern crate alloc;
 
 use alloc::{vec, vec::Vec};
 
+#[cfg(feature = "residues")]
+mod coefficients;
+#[cfg(feature = "residues")]
+mod residues;
+#[cfg(feature = "residues")]
+pub use residues::{BACKEND_BYTE_WIDTHS, DefineError, ResidueTower};
+
 // Reference tags:
 // [HAC n]: "Handbook of Applied Cryptography", item or section n. https://cacr.uwaterloo.ca/hac/
 // [SEC1 §n]: "SEC 1: Elliptic Curve Cryptography", version 2.0, section n. https://www.secg.org/sec1-v2.pdf

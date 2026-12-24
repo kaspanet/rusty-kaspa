@@ -6,11 +6,7 @@
 
 use crate::TxScriptError;
 pub use kaspa_field_tower::FieldOp;
-use kaspa_field_tower::{Base as ArithmeticBase, MAX_DEGREE, Tower as FieldTower, TowerError};
-use ruint::aliases::{U128, U256, U512, U1024, U2048, U4096};
-
-mod coefficients;
-use coefficients::Residues;
+use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ResidueTower, TowerError};
 
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // The base prices were calibrated on the former Montgomery implementation using twice the measured operation time
@@ -29,10 +25,9 @@ const MUL_CALL_UNITS: u64 = 1_020;
 const MUL_NUMBER_UNITS: [u64; 3] = [540, 92, 55];
 const MUL_PRODUCT_UNITS: [u64; 3] = [72, 23, 25];
 
-pub struct Field(Inner);
-
-fn fail<T>(reason: &str) -> Result<T, TxScriptError> {
-    Err(TxScriptError::InvalidState(reason.to_string()))
+pub struct Field {
+    math: ResidueTower,
+    limbs: u64,
 }
 
 /// Evaluates the inherited pricing polynomial at the backend's fixed limb count.
@@ -41,49 +36,6 @@ fn price(numbers: [u64; 3], limbs: u64) -> u128 {
     let l = u128::from(limbs);
     constant.saturating_add(linear.saturating_mul(l)).saturating_add(quadratic.saturating_mul(l).saturating_mul(l))
 }
-
-macro_rules! sizes {
-    ($($size:ident: $uint:ty),+) => {
-        const BACKEND_BYTE_WIDTHS: &[usize] = &[$((<$uint>::BITS as usize) / 8),+];
-
-        enum Inner {
-            $($size(Box<Tower<Residues<$uint>>>),)+
-        }
-
-        impl Field {
-            pub fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
-                const INVALID_MODULUS: &str = "expected a minimally encoded modulus between 2 and 2^4096 - 1";
-                if p.is_empty() || p.last() == Some(&0) || p == [1] {
-                    return fail(INVALID_MODULUS);
-                }
-
-                // Select the smallest backend representation that holds the modulus.
-                $(if p.len() <= (<$uint>::BITS as usize) / 8 {
-                    return Ok(Self(Inner::$size(Box::new(Tower::new(Residues::<$uint>::new(p), levels)?))));
-                })+
-                fail(INVALID_MODULUS)
-            }
-
-
-            /// Returns the number of units required for the given operation and width.
-            pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
-                match &self.0 {
-                    $(Inner::$size(t) => t.units(op, width),)+
-                }
-            }
-
-            /// Applies the given operation to the field elements `a` and `b`.
-            pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
-                match &mut self.0 {
-                    $(Inner::$size(t) => t.apply(op, a, b),)+
-                }
-            }
-
-        }
-    };
-}
-
-sizes!(B64: u64, B128: U128, B256: U256, B512: U512, B1024: U1024, B2048: U2048, B4096: U4096);
 
 fn pricing_limbs(width: usize) -> u64 {
     if width == 0 {
@@ -95,6 +47,27 @@ fn pricing_limbs(width: usize) -> u64 {
 }
 
 impl Field {
+    pub fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
+        let math = ResidueTower::define(p, levels).map_err(|error| match error {
+            DefineError::InvalidModulus => {
+                TxScriptError::InvalidState("expected a minimally encoded modulus between 2 and 2^4096 - 1".into())
+            }
+            DefineError::Tower(error) => field_error(error),
+        })?;
+        Ok(Self { math, limbs: pricing_limbs(p.len()) })
+    }
+
+    /// Applies the given operation to the field elements `a` and `b`.
+    pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
+        self.math.apply(op, a, b).map_err(field_error)
+    }
+
+    /// Returns the number of units required for the given operation and width.
+    pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
+        let (degree, products) = self.math.operation_counts(op, width).map_err(field_error)?;
+        Ok(operation_units(op, self.limbs, degree, products))
+    }
+
     /// Computes the definition charge from the encoded lengths before validation.
     pub fn define_units(p: &[u8], levels_len: usize) -> u64 {
         let limbs = pricing_limbs(p.len());
@@ -105,49 +78,29 @@ impl Field {
     }
 }
 
-struct Tower<B: ArithmeticBase> {
-    math: FieldTower<B, B::E>,
-    limbs: u64,
-}
-
-impl<B: ArithmeticBase> Tower<B> {
-    fn new(base: B, desc: &[u8]) -> Result<Self, TxScriptError> {
-        let limbs = pricing_limbs(base.width());
-        let math = FieldTower::new(base, desc).map_err(field_error)?;
-        Ok(Self { math, limbs })
-    }
-
-    // This crate sets the prices. A price has a part for the call and a part for each base number in the element.
-    // A multiplication also has a part for each base multiplication.
-    fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
-        let (d, count) = self.math.operation_counts(op, width).map_err(field_error)?;
-        let (d, limbs) = (d as u128, self.limbs);
-        let units = match op {
-            FieldOp::Add | FieldOp::Sub => (ADD_CALL_UNITS as u128).saturating_add(d.saturating_mul(price(ADD_NUMBER_UNITS, limbs))),
-            FieldOp::Mul => {
-                let base_product_units = price(MUL_PRODUCT_UNITS, limbs);
-                let product_units = if matches!(limbs, 2 | 4) {
-                    // Dense towers repeat this charge many times. Before the TN14 adjustment, 18 of 168 in-budget
-                    // VM cases fell below the 2x Schnorr target, all on these backends. The lowest margin
-                    // was 1.69x at 9 bytes and degree 32. Adding 25% per product projected a 2.11x minimum
-                    // on those backends. Round up each product before applying the count.
-                    // Lowering a price later preserves committed budgets. Raising it could break existing spends.
-                    // See crypto/field-tower/verification/pricing.md for the measurements and their limits.
-                    base_product_units.saturating_mul(5).div_ceil(4)
-                } else {
-                    base_product_units
-                };
-                (MUL_CALL_UNITS as u128)
-                    .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
-                    .saturating_add(count.saturating_mul(product_units))
-            }
-        };
-        Ok(u64::try_from(units).unwrap_or(u64::MAX))
-    }
-
-    fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
-        self.math.apply(op, a, b).map_err(field_error)
-    }
+fn operation_units(op: FieldOp, limbs: u64, d: usize, count: u128) -> u64 {
+    let d = d as u128;
+    let units = match op {
+        FieldOp::Add | FieldOp::Sub => (ADD_CALL_UNITS as u128).saturating_add(d.saturating_mul(price(ADD_NUMBER_UNITS, limbs))),
+        FieldOp::Mul => {
+            let base_product_units = price(MUL_PRODUCT_UNITS, limbs);
+            let product_units = if matches!(limbs, 2 | 4) {
+                // Dense towers repeat this charge many times. Before the TN14 adjustment, 18 of 168 in-budget
+                // VM cases fell below the 2x Schnorr target, all on these backends. The lowest margin
+                // was 1.69x at 9 bytes and degree 32. Adding 25% per product projected a 2.11x minimum
+                // on those backends. Round up each product before applying the count.
+                // Lowering a price later preserves committed budgets. Raising it could break existing spends.
+                // See crypto/field-tower/verification/pricing.md for the measurements and their limits.
+                base_product_units.saturating_mul(5).div_ceil(4)
+            } else {
+                base_product_units
+            };
+            (MUL_CALL_UNITS as u128)
+                .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
+                .saturating_add(count.saturating_mul(product_units))
+        }
+    };
+    u64::try_from(units).unwrap_or(u64::MAX)
 }
 
 fn field_error(error: TowerError) -> TxScriptError {
@@ -163,6 +116,7 @@ fn field_error(error: TowerError) -> TxScriptError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kaspa_field_tower::{Base as ArithmeticBase, Tower};
     use num_bigint::BigUint;
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -459,7 +413,8 @@ mod tests {
                     let (a, b) = (pick(i / 3, da), pick(i, db));
                     for op in [FieldOp::Add, FieldOp::Sub, FieldOp::Mul] {
                         assert_eq!(field.apply(op, &a, &b).unwrap(), big.apply(op, &a, &b).unwrap(), "p {p}");
-                        assert_eq!(field.units(op, a.len()).unwrap(), big.units(op, a.len()).unwrap(), "p {p}");
+                        let (degree, products) = big.operation_counts(op, a.len()).unwrap();
+                        assert_eq!(field.units(op, a.len()).unwrap(), operation_units(op, limbs, degree, products), "p {p}");
                     }
                 }
             }

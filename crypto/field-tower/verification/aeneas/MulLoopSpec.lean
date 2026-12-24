@@ -1,4 +1,4 @@
-import FieldTower
+import BaseSpec
 
 namespace FieldTowerVerification
 
@@ -63,12 +63,14 @@ def genericProduct [Zero R] [Add R] (product : List R → List R → List R)
 lower level adds the product to the input accumulator and preserves scratch
 capacity for arbitrary initial scratch contents. -/
 def ProductAt [Add R] (ops : FieldTower.Base B E) (base : B)
-    (levels : Slice (Usize × alloc.vec.Vec (Usize × alloc.vec.Vec E))) (repr : E → R)
+    (levels : Slice (Usize × alloc.vec.Vec (Usize × alloc.vec.Vec E))) (repr : E → R) (P : E → Prop)
     (level width : Nat) (product : List R → List R → List R) : Prop :=
   ∀ (t : Usize) (x y out scratch : Slice E), t.val = level →
     x.length = width → y.length = width → out.length = width → width - 1 ≤ scratch.length →
+    AllCoeffs P x.val → AllCoeffs P y.val → AllCoeffs P out.val →
     FieldTower.Tower.add_product ops ops.corecloneCloneInst ops.corecmpPartialEqInst base levels t x y out scratch
       ⦃ result => result.1.length = width ∧ result.2.length = scratch.length ∧
+        AllCoeffs P result.1.val ∧
         result.1.val.map repr = List.zipWith (· + ·) (out.val.map repr) (product (x.val.map repr) (y.val.map repr)) ⦄
 
 end FieldTowerVerification

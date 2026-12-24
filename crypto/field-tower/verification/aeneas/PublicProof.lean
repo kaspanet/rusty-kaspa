@@ -10,7 +10,7 @@ open Aeneas Aeneas.Std Aeneas.Std.WP TowerSpec
 open Aeneas.Std.alloc.vec (Vec)
 
 universe u v w
-variable {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R] [DecidableEq R]
+variable {B : Type u} {E : Type v} {R : Type w} {P : E → Prop} [Lean.Grind.CommRing R] [DecidableEq R]
 
 private theorem max_bytes (a b w : Nat) : max a b * w = max (a * w) (b * w) := by
   rcases Nat.le_total a b with h | h
@@ -33,18 +33,18 @@ private theorem encoded_operand (codec : CoefficientCodec R) (t : Tower R)
 
 /-- All three operations preserve the reusable tower on success or failure. -/
 theorem apply_matches_tower (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
-    (repr : E → R) (codec : CoefficientCodec R) (encoding : CodecLaws base self.base repr codec)
-    (laws : ArithmeticLaws base self.base repr) (t : Tower R) (ht : t.Valid)
+    (repr : E → R) (codec : CoefficientCodec R) (encoding : CanonicalCodec base self.base repr codec P)
+    (laws : CanonicalArithmetic base self.base repr P) (t : Tower R) (ht : t.Valid)
     (width : self.width.val = codec.width) (levels : representedLevels repr self = levelsOf t)
     (index : representedIndex self.index = indicesOf codec.width t)
     (cap : t.width ≤ 256) (fits : t.width * codec.width ≤ Usize.max) (buffers : BufferShape self t.width)
-    (op : FieldTower.FieldOp) (a b : Slice U8) :
+    (valid : ValidLevels P self.levels.val) (op : FieldTower.FieldOp) (a b : Slice U8) :
     FieldTower.Tower.apply base base.corecloneCloneInst base.corecmpPartialEqInst self op a b
       ⦃ result => ByteResult codec t op a.val b.val result.1 ∧ Reusable self result.2 t.width ⦄ := by
   apply apply_checks base self repr codec encoding t ht width index fits buffers op a b
     (ByteResult codec t op a.val b.val)
   · exact operand_error_of_check codec t ht fits a.val b.val
-  intro ta da tb db capacity decoded ready hi
+  intro ta da tb db capacity decoded ready vx vy hi
   let i : DecodedOperands R := ⟨ta.val, da.val, tb.val, db.val,
     (decoded.lhs.val.take da.val).map repr, (decoded.rhs.val.take db.val).map repr⟩
   change checkOperands _ _ _ _ = .ok i at hi
@@ -58,19 +58,21 @@ theorem apply_matches_tower (base : FieldTower.Base B E) (self : FieldTower.Towe
   have table : representedLevels repr decoded = levelsOf t := by
     rw [← levels, representedLevels, representedLevels, hlevels]
   apply spec_mono (apply_decoded_matches base decoded repr codec (by rwa [hbase]) (by rwa [hbase])
-    t p q r ht table fits cap sizes pr qr rt deg op ta da tb db capacity pd pw qd qw)
+    t p q r ht table fits cap sizes pr qr rt deg op ta da tb db capacity pd pw qd qw
+    (by rwa [hlevels]) vx vy)
   rintro ⟨bytes, next⟩ ⟨⟨base', width', levels', index', sizes'⟩, z, hz, enc, value⟩
   refine ⟨?_, base'.trans hbase, width'.trans hwidth, levels'.trans hlevels, index'.trans hindex, sizes'⟩
   refine ⟨p, q, r, i.left, i.right, z, pr, qr, rt, depth, hx.trans pw.symm, hy.trans qw.symm,
-    hz, ha, hb, enc, ?_, value⟩
+    hz, ha, hb, enc, ?_, exact_coefficients r p q (valid_prefix rt ht) pr qr op _ _ _
+      (hx.trans pw.symm) (hy.trans qw.symm) hz value, value⟩
   rw [ha, hb, enc, codec.encodeBytes_length, codec.encodeBytes_length, codec.encodeBytes_length,
     hx, hy, hz, deg, pw, qw, max_bytes]
 
 /-- Rejection has no scratch-size precondition. Both width checks precede either
 decode, and construction errors take priority over operand errors. -/
 theorem new_apply_error (base : FieldTower.Base B E) (backend : B)
-    (repr : E → R) (codec : CoefficientCodec R) (encoding : CodecLaws base backend repr codec)
-    (laws : ArithmeticLaws base backend repr) (desc : Slice U8)
+    (repr : E → R) (codec : CoefficientCodec R) (encoding : CanonicalCodec base backend repr codec P)
+    (laws : CanonicalArithmetic base backend repr P) (desc : Slice U8)
     (op : FieldTower.FieldOp) (a b : Slice U8) (e : FieldTower.TowerError)
     (bad : (match parseDescriptor codec desc.val with
       | .error err => .error err
@@ -86,7 +88,7 @@ theorem new_apply_error (base : FieldTower.Base B E) (backend : B)
     simp only [h, Except.error.injEq] at bad
     exact (spec_ok _).mpr (by rw [bad])
   | Ok self =>
-    obtain ⟨t, parsed, hb, width, _, index, ht, _, fits, buffers⟩ := h
+    obtain ⟨t, parsed, hb, width, _, index, ht, _, fits, buffers, _⟩ := h
     subst backend
     simp only [parsed] at bad
     apply spec_bind (apply_checks base self repr codec encoding t ht width index fits buffers op a b
@@ -97,7 +99,7 @@ theorem new_apply_error (base : FieldTower.Base B E) (backend : B)
         cases bad
         rfl)
       (by
-        intro ta da tb db capacity decoded _ ok
+        intro ta da tb db capacity decoded _ _ _ ok
         rw [ok] at bad
         contradiction))
     rintro ⟨status, _⟩ ⟨same, _⟩

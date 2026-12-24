@@ -66,15 +66,18 @@ theorem coefficient_update_repr [Add R] (repr : E → R) (s i : Nat) (old new : 
 each right-hand coefficient into the correct low or high block. -/
 theorem mul_convolve_right_coeffs_spec [Add R] (ops : FieldTower.Base B E) (base : B)
     (levels : Slice (Usize × alloc.vec.Vec (Usize × alloc.vec.Vec E))) (repr : E → R)
-    (t k s : Usize) (product : List R → List R → List R)
-    (child : ProductAt ops base levels repr (t.val - 1) s.val product)
+    (t k s : Usize) (product : List R → List R → List R) {P : E → Prop}
+    (child : ProductAt ops base levels repr P (t.val - 1) s.val product)
     (x y out high rest : Slice E) (i j : Usize) (ht : 0 < t.val) (degreeFits : 2 * k.val ≤ Usize.max)
     (hi : i.val < k.val) (hx : x.length = k.val * s.val) (hy : y.length = k.val * s.val)
     (hout : out.length = k.val * s.val) (hpoly : out.length + high.length = (2 * k.val - 1) * s.val)
-    (hword : out.length + high.length ≤ Usize.max) (hrest : s.val - 1 ≤ rest.length) :
+    (hword : out.length + high.length ≤ Usize.max) (hrest : s.val - 1 ≤ rest.length)
+    (validX : AllCoeffs P x.val) (validY : AllCoeffs P y.val)
+    (validOut : AllCoeffs P out.val) (validHigh : AllCoeffs P high.val) :
     FieldTower.Tower.add_product_generic_loop1_loop0 ops ops.corecloneCloneInst ops.corecmpPartialEqInst
       base levels t x y out k s high rest i j ⦃ result =>
         result.1.length = out.length ∧ result.2.1.length = high.length ∧ result.2.2.length = rest.length ∧
+        AllCoeffs P (result.1.val ++ result.2.1.val) ∧
         (result.1.val ++ result.2.1.val).map repr = convolveRightCoeffs product s.val i.val (x.val.map repr) (y.val.map repr)
           (k.val - j.val) j.val ((out.val ++ high.val).map repr) ⦄ := by
   by_cases inside : j.val < k.val
@@ -95,8 +98,11 @@ theorem mul_convolve_right_coeffs_spec [Add R] (ops : FieldTower.Base B E) (base
     intro _ a _ haLen ha
     apply read_operand_block y k s j hy inside
     intro next b hnext hbLen hb
-    apply spec_bind (child lower a b target rest lowerVal haLen hbLen targetLen hrest)
-    rintro ⟨changed, rest1⟩ ⟨changedLen, rest1Len, changedVal⟩
+    have aValid : AllCoeffs P a.val := by rw [ha]; exact validX.slice _ _
+    have bValid : AllCoeffs P b.val := by rw [hb]; exact validY.slice _ _
+    have targetValid : AllCoeffs P target.val := by rw [targetVal]; exact (validOut.append validHigh).slice _ _
+    apply spec_bind (child lower a b target rest lowerVal haLen hbLen targetLen hrest aValid bValid targetValid)
+    rintro ⟨changed, rest1⟩ ⟨changedLen, rest1Len, changedValid, changedVal⟩
     change changed.length = s.val at changedLen
     change rest1.length = rest.length at rest1Len
     obtain ⟨out1Len, high1Len, update⟩ := backSpec changed changedLen
@@ -107,16 +113,21 @@ theorem mul_convolve_right_coeffs_spec [Add R] (ops : FieldTower.Base B E) (base
     change high1.length = high.length at high1Len
     have updateValues := coefficient_update_repr repr s.val dest.val _ _ target changed
       (product (a.val.map repr) (b.val.map repr)) targetVal changedVal update
+    have updateValid : AllCoeffs P (out1.val ++ high1.val) := by
+      change out1.val ++ high1.val = _ at update
+      rw [update]
+      exact (validOut.append validHigh).setSlice _ changedValid
     apply spec_mono (mul_convolve_right_coeffs_spec ops base levels repr t k s product child x y out1 high1 rest1 i next
-      ht degreeFits hi hx hy (by omega) (by omega) (by omega) (by omega))
-    intro result ⟨outSize, highSize, restSize, values⟩
-    refine ⟨outSize.trans out1Len, highSize.trans high1Len, restSize.trans rest1Len, ?_⟩
+      ht degreeFits hi hx hy (by omega) (by omega) (by omega) (by omega)
+      validX validY updateValid.append_left updateValid.append_right)
+    intro result ⟨outSize, highSize, restSize, canonical, values⟩
+    refine ⟨outSize.trans out1Len, highSize.trans high1Len, restSize.trans rest1Len, canonical, ?_⟩
     have remaining : k.val - j.val = k.val - next.val + 1 := by omega
     rw [remaining, convolveRightCoeffs, values, updateValues, hdest, ha, hb, map_coefficientBlock,
       map_coefficientBlock, hnext]
   · have condition : ¬ j < k := inside
     rw [FieldTower.Tower.add_product_generic_loop1_loop0.eq_1, ite_eq_right condition]
-    refine (spec_ok _).mpr ⟨rfl, rfl, rfl, ?_⟩
+    refine (spec_ok _).mpr ⟨rfl, rfl, rfl, validOut.append validHigh, ?_⟩
     rw [show k.val - j.val = 0 by omega, convolveRightCoeffs]
 termination_by k.val - j.val
 decreasing_by omega
@@ -126,23 +137,26 @@ increasing order and keeps the output, high coefficients and child scratch
 at their original capacities. -/
 theorem mul_convolve_left_coeffs_spec [Add R] (ops : FieldTower.Base B E) (base : B)
     (levels : Slice (Usize × alloc.vec.Vec (Usize × alloc.vec.Vec E))) (repr : E → R)
-    (t k s : Usize) (product : List R → List R → List R)
-    (child : ProductAt ops base levels repr (t.val - 1) s.val product)
+    (t k s : Usize) (product : List R → List R → List R) {P : E → Prop}
+    (child : ProductAt ops base levels repr P (t.val - 1) s.val product)
     (x y out high rest : Slice E) (i : Usize) (ht : 0 < t.val) (degreeFits : 2 * k.val ≤ Usize.max)
     (hx : x.length = k.val * s.val) (hy : y.length = k.val * s.val)
     (hout : out.length = k.val * s.val) (hpoly : out.length + high.length = (2 * k.val - 1) * s.val)
-    (hword : out.length + high.length ≤ Usize.max) (hrest : s.val - 1 ≤ rest.length) :
+    (hword : out.length + high.length ≤ Usize.max) (hrest : s.val - 1 ≤ rest.length)
+    (validX : AllCoeffs P x.val) (validY : AllCoeffs P y.val)
+    (validOut : AllCoeffs P out.val) (validHigh : AllCoeffs P high.val) :
     FieldTower.Tower.add_product_generic_loop1 ops ops.corecloneCloneInst ops.corecmpPartialEqInst
       base levels t x y out k s high rest i ⦃ result =>
         result.1.length = out.length ∧ result.2.1.length = high.length ∧ result.2.2.length = rest.length ∧
+        AllCoeffs P (result.1.val ++ result.2.1.val) ∧
         (result.1.val ++ result.2.1.val).map repr = convolveLeftCoeffs product k.val s.val (x.val.map repr) (y.val.map repr)
           (k.val - i.val) i.val ((out.val ++ high.val).map repr) ⦄ := by
   by_cases inside : i.val < k.val
   · have condition : i < k := inside
     rw [FieldTower.Tower.add_product_generic_loop1.eq_1, ite_eq_left condition]
     apply spec_bind (mul_convolve_right_coeffs_spec ops base levels repr t k s product child x y out high rest
-      i 0#usize ht degreeFits inside hx hy hout hpoly hword hrest)
-    rintro ⟨out1, high1, rest1⟩ ⟨out1Len, high1Len, rest1Len, rightValues⟩
+      i 0#usize ht degreeFits inside hx hy hout hpoly hword hrest validX validY validOut validHigh)
+    rintro ⟨out1, high1, rest1⟩ ⟨out1Len, high1Len, rest1Len, rightValid, rightValues⟩
     change out1.length = out.length at out1Len
     change high1.length = high.length at high1Len
     change rest1.length = rest.length at rest1Len
@@ -152,15 +166,16 @@ theorem mul_convolve_left_coeffs_spec [Add R] (ops : FieldTower.Base B E) (base 
     intro next hnext
     have nextVal : next.val = i.val + 1 := by simpa using hnext
     apply spec_mono (mul_convolve_left_coeffs_spec ops base levels repr t k s product child x y out1 high1 rest1 next
-      ht degreeFits hx hy (by omega) (by omega) (by omega) (by omega))
-    intro result ⟨outSize, highSize, restSize, values⟩
-    refine ⟨outSize.trans out1Len, highSize.trans high1Len, restSize.trans rest1Len, ?_⟩
+      ht degreeFits hx hy (by omega) (by omega) (by omega) (by omega)
+      validX validY rightValid.append_left rightValid.append_right)
+    intro result ⟨outSize, highSize, restSize, canonical, values⟩
+    refine ⟨outSize.trans out1Len, highSize.trans high1Len, restSize.trans rest1Len, canonical, ?_⟩
     have remaining : k.val - i.val = k.val - next.val + 1 := by omega
     rw [remaining, convolveLeftCoeffs, values, nextVal]
     simp only [rightValues, show (0#usize).val = 0 by simp, Nat.sub_zero]
   · have condition : ¬ i < k := inside
     rw [FieldTower.Tower.add_product_generic_loop1.eq_1, ite_eq_right condition]
-    refine (spec_ok _).mpr ⟨rfl, rfl, rfl, ?_⟩
+    refine (spec_ok _).mpr ⟨rfl, rfl, rfl, validOut.append validHigh, ?_⟩
     rw [show k.val - i.val = 0 by omega, convolveLeftCoeffs]
 termination_by k.val - i.val
 decreasing_by omega

@@ -8,7 +8,7 @@ open Aeneas.Std.alloc.vec (Vec)
 open Aeneas.Std.core.result.Result.Insts
 
 universe u v w
-variable {B : Type u} {E : Type v} {R : Type w}
+variable {B : Type u} {E : Type v} {R : Type w} {P : E → Prop}
 
 private theorem written_prefix (v : Vec E) (s : Slice E) (n : Usize) (h : s.val.length = n.val)
     (le : n.val ≤ v.val.length) : (v.val.setSlice! 0 s.val).take n.val = s.val := by
@@ -22,7 +22,7 @@ variable [Lean.Grind.CommRing R] [DecidableEq R]
 /-- The two length checks precede both decodes. Even a partial write
 on error leaves all the reusable buffer lengths intact. -/
 theorem apply_checks (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
-    (repr : E → R) (codec : CoefficientCodec R) (laws : CodecLaws base self.base repr codec)
+    (repr : E → R) (codec : CoefficientCodec R) (laws : CanonicalCodec base self.base repr codec P)
     (t : Tower R) (ht : t.Valid) (width : self.width.val = codec.width)
     (index : representedIndex self.index = indicesOf codec.width t)
     (fits : t.width * codec.width ≤ Usize.max) (buffers : BufferShape self t.width)
@@ -32,6 +32,7 @@ theorem apply_checks (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
       .error e → post (.Err e))
     (success : ∀ (ta da tb db capacity : Usize) (decoded : FieldTower.Tower B E),
       Reusable self decoded t.width →
+      AllCoeffs P (decoded.lhs.val.take da.val) → AllCoeffs P (decoded.rhs.val.take db.val) →
       checkOperands codec ((levelsOf t).map Prod.fst) left.val right.val =
         .ok ⟨ta.val, da.val, tb.val, db.val, (decoded.lhs.val.take da.val).map repr,
           (decoded.rhs.val.take db.val).map repr⟩ →
@@ -88,6 +89,7 @@ theorem apply_checks (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
         exact ⟨failure .NonCanonicalElement (by simp [checkOperands, hla, hlb, he]),
           rfl, rfl, rfl, rfl, lenX, rs, rest⟩
       | Ok _ =>
+        obtain ⟨vx, hx⟩ := hx
         change some (x'.val.map repr) = codec.decodeBytes left.val at hx
         simp only [bind_ok]
         apply spec_bind (Vec.index_mut_RangeTo_spec self.rhs ⟨db⟩ re)
@@ -107,6 +109,7 @@ theorem apply_checks (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
           simp only [bind_ok, CoreOpsTry_traitFromResidualResult.from_residual, bind_tc_ok, spec_ok]
           exact ⟨failure .NonCanonicalElement (by simp [checkOperands, hla, hlb, ← hx, he]), ready⟩
         | Ok _ =>
+          obtain ⟨vy, hy⟩ := hy
           change some (y'.val.map repr) = codec.decodeBytes right.val at hy
           simp only [bind_ok, lift]
           have ax : updated.lhs.val.take da.val = x'.val := by
@@ -115,7 +118,7 @@ theorem apply_checks (base : FieldTower.Base B E) (self : FieldTower.Tower B E)
           have ay : updated.rhs.val.take db.val = y'.val := by
             change (setY y').val.take _ = _
             rw [backY, written_prefix self.rhs y' db (ny.trans ly) re]
-          apply spec_bind (success ta da tb db _ updated ready
+          apply spec_bind (success ta da tb db _ updated ready (ax.symm ▸ vx) (ay.symm ▸ vy)
             (by simp only [checkOperands, hla, hlb, ← hx, ← hy, ax, ay]))
           rintro ⟨bytes, next⟩ result
           rw [Aeneas.Std.uncurry_apply_pair]

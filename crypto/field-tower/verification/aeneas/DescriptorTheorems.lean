@@ -16,13 +16,15 @@ open Aeneas Aeneas.Std Aeneas.Std.WP TowerSpec
 universe u v w
 
 -- Construction preserves the backend and supplies the exact sparse tower,
--- cached indices and working buffers. Failure reports the first descriptor error.
-example {B : Type u} {E : Type v} {R : Type w} [Lean.Grind.CommRing R] [DecidableEq R]
-    (base : FieldTower.Base B E) (b : B) (repr : E → R) (codec : CoefficientCodec R)
-    (codecLaws : CodecLaws base b repr codec) (arithmeticLaws : ArithmeticLaws base b repr)
+-- cached indices and working buffers. All retained coefficients are canonical.
+-- Failure reports the first descriptor error.
+example {B : Type u} {E : Type v} {R : Type w} {P : (coeff : E) → Prop}
+    [Lean.Grind.CommRing R] [DecidableEq R]
+    (base : FieldTower.Base B E) (b : B) (repr : (coeff : E) → R) (codec : CoefficientCodec R)
+    (codecLaws : CanonicalCodec base b repr codec P) (arithmeticLaws : CanonicalArithmetic base b repr P)
     (desc : Slice U8) :
     FieldTower.Tower.new base base.corecloneCloneInst base.corecmpPartialEqInst b desc ⦃ result =>
-      DescriptorResult b repr codec.width (parseDescriptor codec desc.val) result ⦄ :=
+      DescriptorResult b repr codec.width P (parseDescriptor codec desc.val) result ⦄ :=
   new_matches_spec base b repr codec codecLaws arithmeticLaws desc
 
 -- Lookup returns the base or the first matching cached extension,

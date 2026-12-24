@@ -1,5 +1,5 @@
 import Mod17
-import PublicSpec
+import ResidueSpec
 
 open Aeneas Aeneas.Std FieldTowerVerification
 open Aeneas.Std.alloc.vec (Vec)
@@ -68,5 +68,25 @@ private def checkBytes (desc a b : Slice U8) (op : FieldTower.FieldOp)
   checkBytes excessDegree bad wrong .Mul (.error .DegreeOverflow)
   checkBytes desc bad wrong .Add (.error .InvalidOperandWidth)
   checkBytes desc pair bad .Sub (.error .NonCanonicalElement)
+
+-- Exercise the actual dispatch at the native accumulator boundary and the
+-- first wide modulus. For p = 2^n + 1, squaring 2^n must give 1.
+private def checkSquare (p x : Slice U8) (expected : List U8) : IO Unit := do
+  let base := Slice.from [] (by simp)
+  match (runResidues p base .Mul x x).match with
+  | .ok (some (.Ok out)) =>
+    unless out.val == expected do
+      throw (IO.userError s!"Expected {expected.map UScalar.val}, got {out.val.map UScalar.val}")
+  | _ => throw (IO.userError "Residue tower rejected a valid square")
+
+#eval do
+  checkSquare (Slice.from [10#u8] (by simp; scalar_tac))
+    (Slice.from [7#u8] (by simp; scalar_tac)) [9#u8]
+  checkSquare (Slice.from [1#u8, 0#u8, 0#u8, 0#u8, 1#u8] (by simp; scalar_tac))
+    (Slice.from [0#u8, 0#u8, 0#u8, 0#u8, 1#u8] (by simp; scalar_tac))
+    [1#u8, 0#u8, 0#u8, 0#u8, 0#u8]
+  checkSquare (Slice.from [1#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 1#u8] (by simp; scalar_tac))
+    (Slice.from [0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 1#u8] (by simp; scalar_tac))
+    [1#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8, 0#u8]
 
 end FieldTowerExecutionChecks

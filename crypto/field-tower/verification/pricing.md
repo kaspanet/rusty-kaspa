@@ -1,6 +1,6 @@
-# Proposed field pricing for TN14
+# Field pricing for TN14
 
-**All 168 metered scripts within the benchmark budget reached the 2× target**, compared with 150 before the adjustment. The lowest median margin was 2.12× at 9 bytes and degree 32. All measurements are from one machine.
+In the recorded TN14 rerun, all 168 metered scripts within the benchmark budget reached the 2× target. Before the adjustment, 150 reached it. The lowest median margin was 2.12× at 9 bytes and degree 32. All measurements are from one machine.
 
 ## What changed
 
@@ -8,7 +8,11 @@ The [field opcodes](../../txscript/src/field.rs) charge for the selected backend
 
 Dense towers repeat the base product many times. Each dense quadratic layer multiplies the product count by six, so a degree-16 tower built from four such layers schedules 1,296 base products. In the [previous benchmark](https://github.com/michaelsutton/rusty-kaspa/blob/19a43d6fa17a03d4a1f6543d24415df73d9f5edf/crypto/field-tower/verification/pricing.md), all 18 cases below target used two or four limbs. The minimum was 1.69× at nine bytes and degree 32.
 
-**This proposal adds 25% to the base product charge on these two backends.** Rounding up before applying the count gives 273 units instead of 218 for two limbs and 705 instead of 564 for four. The fixed call and per-coefficient charges stay the same. So do definition, addition, subtraction and all other backends. A future price cut leaves previously sufficient budgets usable. Raising prices can make existing transactions exceed their committed budgets.
+The TN14 adjustment adds 25% to the base product charge on the two- and four-limb backends. Rounding up each product changes the two-limb charge from 218 to 273 units and the four-limb charge from 564 to 705 units. The fixed call and per-coefficient charges, definition, addition, subtraction and other backend rates retain their previous values. Raising prices can make existing transactions exceed their committed budgets.
+
+## Verified operation counts
+
+For a successfully constructed tower, Lean proves that the extracted `ResidueTower::operation_counts` selects the prefix of the requested byte width. It returns that prefix’s coefficient count and, for multiplication, the scheduled number of base products. A layer of degree $k$ with $n$ stored nonzero reduction terms multiplies the lower-level schedule by $k^2+(k-1)n$, with saturation at the counter’s maximum. The schedule uses a same-width multiplication before mixed-width shortcuts. Txscript’s unit formulas and the CPU margins below are separate from this theorem. [Count specification](aeneas/DescriptorSpec.lean), [production theorem statements](aeneas/ResidueTheorems.lean), [unit formulas](../../txscript/src/field.rs)
 
 ## Measurements
 

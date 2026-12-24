@@ -11,6 +11,8 @@ aeneas_tag=nightly-2026.12.23-6aaefc2
 lean_version=4.36.0
 rust_channel=nightly-2026-11-25
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+source "$script_dir/ruint-archives.sh"
+check_ruint_lock "$script_dir/../../../../Cargo.lock"
 cache=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-tower/aeneas-6aaefc2}
 mkdir -p -- "$cache/archives"
 cache=$(realpath -- "$cache")
@@ -47,15 +49,28 @@ unpack_release() {
     tar --extract --file "$cache/archives/${1##*/}" --directory "$3" --no-same-owner
 }
 
-# Preserve the published sources used by the historical limb proofs.
+# Cache the published sources used by the production and historical captures.
 cache_crate() {
-    local archive="$1-$2.crate" checksum
-    checksum=$(awk -v archive="$archive" '$2 == archive { print $1 }' "$script_dir/historical-limbs.sha256")
+    local archive="$1-$2.crate" checksum=${3:-} candidate
+    if [[ -z $checksum ]]; then
+        checksum=$(awk -v archive="$archive" '$2 == archive { print $1 }' "$script_dir/historical-limbs.sha256")
+    fi
     [[ $checksum =~ ^[a-f0-9]{64}$ ]] || die "Expected one pinned checksum for $archive."
+    if [[ ! -f $cache/archives/$archive ]]; then
+        for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/"$archive"; do
+            [[ -f $candidate ]] || continue
+            cp -- "$candidate" "$tmp/download"
+            check_archive "$checksum" "$tmp/download"
+            mv -- "$tmp/download" "$cache/archives/$archive"
+            break
+        done
+    fi
     cache_release "https://static.crates.io/crates/$1/$archive" "$checksum"
 }
 cache_crate crypto-bigint 0.5.2
 cache_crate subtle 2.6.1
+cache_crate ruint "$ruint_version" "$ruint_checksum"
+cache_crate ruint-macro "$ruint_macro_version" "$ruint_macro_checksum"
 
 lean_dir="lean-$lean_version-linux"
 if [[ ! -e $cache/bin ]]; then

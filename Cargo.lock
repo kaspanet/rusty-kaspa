@@ -3334,6 +3334,9 @@ dependencies = [
 [[package]]
 name = "kaspa-field-tower"
 version = "2.3.0"
+dependencies = [
+ "ruint",
+]
 
 [[package]]
 name = "kaspa-grpc-client"
@@ -4082,7 +4085,6 @@ dependencies = [
  "risc0-core",
  "risc0-zkp",
  "risc0-zkvm-platform",
- "ruint",
  "secp256k1",
  "serde",
  "serde-wasm-bindgen",
