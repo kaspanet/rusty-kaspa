@@ -70,9 +70,10 @@ mod keccak256 {
     #[inline(always)]
     pub(super) fn f1600(state: &mut [u64; 25]) {
         unsafe extern "C" {
-            fn KeccakF1600(state: &mut [u64; 25]);
+            // Kaspa's assembly exports use their own names so they can link alongside OpenSSL.
+            fn kaspa_keccak_f1600(state: &mut [u64; 25]);
         }
-        unsafe { KeccakF1600(state) }
+        unsafe { kaspa_keccak_f1600(state) }
     }
 }
 

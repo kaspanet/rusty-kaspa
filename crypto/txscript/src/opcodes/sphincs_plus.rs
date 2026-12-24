@@ -1,8 +1,10 @@
 use crate::TxScriptError;
-use slh_dsa::{
-    ParameterSet, Sha2_128f, Sha2_128s, Sha2_192f, Sha2_192s, Sha2_256f, Sha2_256s, Shake128f, Shake128s, Shake192f, Shake192s,
-    Shake256f, Shake256s, Signature, VerifyingKey, signature::Verifier,
-};
+use kaspa_consensus_core::mass::ScriptUnits;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod native;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+mod rustcrypto;
 
 /// Parameter-set tags for `OpSphincs`, assigned in FIPS 205 Table 2 order.
 ///
@@ -47,26 +49,33 @@ impl TryFrom<i64> for SphincsPlusParameterSet {
 }
 
 impl SphincsPlusParameterSet {
-    pub(super) fn verify(self, pubkey: &[u8], msg_hash: &[u8; 32], signature: &[u8]) -> Result<bool, TxScriptError> {
-        match self {
-            Self::Sha2_128s => verify_for::<Sha2_128s>(pubkey, msg_hash, signature),
-            Self::Shake128s => verify_for::<Shake128s>(pubkey, msg_hash, signature),
-            Self::Sha2_128f => verify_for::<Sha2_128f>(pubkey, msg_hash, signature),
-            Self::Shake128f => verify_for::<Shake128f>(pubkey, msg_hash, signature),
-            Self::Sha2_192s => verify_for::<Sha2_192s>(pubkey, msg_hash, signature),
-            Self::Shake192s => verify_for::<Shake192s>(pubkey, msg_hash, signature),
-            Self::Sha2_192f => verify_for::<Sha2_192f>(pubkey, msg_hash, signature),
-            Self::Shake192f => verify_for::<Shake192f>(pubkey, msg_hash, signature),
-            Self::Sha2_256s => verify_for::<Sha2_256s>(pubkey, msg_hash, signature),
-            Self::Shake256s => verify_for::<Shake256s>(pubkey, msg_hash, signature),
-            Self::Sha2_256f => verify_for::<Sha2_256f>(pubkey, msg_hash, signature),
-            Self::Shake256f => verify_for::<Shake256f>(pubkey, msg_hash, signature),
+    pub(super) const fn script_units(self) -> ScriptUnits {
+        // SHA2-128s targets 10 ms for a single-threaded 500,000-compute-mass
+        // transaction. The other prices scale by the Rust verifier benchmark ratios.
+        ScriptUnits(match self {
+            Self::Sha2_128s => 385_000,
+            Self::Shake128s => 1_436_054,
+            Self::Sha2_128f => 1_084_805,
+            Self::Shake128f => 4_361_910,
+            Self::Sha2_192s => 673_808,
+            Self::Shake192s => 2_153_558,
+            Self::Sha2_192f => 1_771_307,
+            Self::Shake192f => 6_653_744,
+            Self::Sha2_256s => 947_239,
+            Self::Shake256s => 3_160_142,
+            Self::Sha2_256f => 1_898_231,
+            Self::Shake256f => 6_575_013,
+        })
+    }
+
+    /// Verify a pure SLH-DSA signature over a 32-byte message with an empty context.
+    pub fn verify(self, pubkey: &[u8], msg_hash: &[u8; 32], signature: &[u8]) -> Result<bool, TxScriptError> {
+        cfg_if::cfg_if! {
+            if #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))] {
+                native::verify(self, pubkey, msg_hash, signature)
+            } else {
+                rustcrypto::verify(self, pubkey, msg_hash, signature)
+            }
         }
     }
-}
-
-fn verify_for<P: ParameterSet>(pubkey: &[u8], msg_hash: &[u8; 32], signature: &[u8]) -> Result<bool, TxScriptError> {
-    let pubkey = VerifyingKey::<P>::try_from(pubkey).map_err(|_| TxScriptError::InvalidSphincsPlusPublicKey)?;
-    let signature = Signature::<P>::try_from(signature).map_err(|_| TxScriptError::InvalidSphincsPlusSignature)?;
-    Ok(pubkey.verify(msg_hash, &signature).is_ok())
 }

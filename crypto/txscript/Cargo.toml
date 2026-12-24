@@ -5,7 +5,7 @@ rust-version.workspace = true
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-include.workspace = true
+include = ["src/**/*", "benches/**/*.rs", "build.rs"]
 license.workspace = true
 repository.workspace = true
 
@@ -50,7 +50,6 @@ serde-wasm-bindgen.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-slh-dsa.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 wasm-bindgen.workspace = true
@@ -58,6 +57,13 @@ workflow-wasm.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom_03 = { workspace = true, features = ["wasm_js"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+openssl-sys = { version = "0.9.117", features = ["vendored"] }
+rama-boring-sys = "=0.9.0"
+
+[target.'cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))'.dependencies]
+slh-dsa.workspace = true
 
 # Pull risc0-zkvm-platform directly with `export-syscalls` so it defines its
 # host stubs (e.g. sys_alloc_aligned as `unimplemented!()`); otherwise the symbol
@@ -77,8 +83,12 @@ criterion.workspace = true
 rayon.workspace = true
 kaspa-core.workspace = true
 serde_json.workspace = true
+slh-dsa.workspace = true
 smallvec.workspace = true
 wasm-bindgen-test.workspace = true
+
+[target.'cfg(any(unix, windows))'.dev-dependencies]
+libloading = "0.8.5"
 
 [[bench]]
 name = "zk_precompiles"
@@ -88,6 +98,10 @@ harness = false
 [[bench]]
 name = "pricing"
 path = "benches/pricing.rs"
+harness = false
+
+[[bench]]
+name = "slh_dsa"
 harness = false
 
 [[bench]]

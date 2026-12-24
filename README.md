@@ -17,13 +17,18 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
 
 
 ## Installation
+
+Cargo builds and statically links BoringSSL and OpenSSL for native Linux, macOS, and Windows builds.
+Prebuilt binaries bundle both libraries. WebAssembly uses the Rust `slh-dsa` crate.
+If you set `OPENSSL_NO_VENDOR=1`, use OpenSSL 3.5 or newer.
+
   <details>
   <summary>Building on Linux</summary>
 
-  1. Install general prerequisites
+  1. Install general prerequisites. Native builds require CMake 3.22 or later.
 
       ```bash
-      sudo apt install curl git build-essential libssl-dev pkg-config
+      sudo apt install curl git build-essential libssl-dev pkg-config cmake perl
       ```
 
   2. Install Protobuf (required for gRPC)
@@ -31,7 +36,7 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
       ```bash
       sudo apt install protobuf-compiler libprotobuf-dev #Required for gRPC
       ```
-  3. Install the clang toolchain (required for RocksDB and WASM secp256k1 builds)
+  3. Install the Clang toolchain for RocksDB, BoringSSL bindings, and WebAssembly secp256k1 builds.
 
       ```bash
       sudo apt-get install clang-format clang-tidy \
@@ -71,7 +76,12 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
   2. Install [Protocol Buffers](https://github.com/protocolbuffers/protobuf/releases/download/v21.10/protoc-21.10-win64.zip) and add the `bin` directory to your `Path`
 
 
-3. Install [LLVM-15.0.6-win64.exe](https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.6/LLVM-15.0.6-win64.exe)
+  3. For native x64 builds, install the [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/)
+     with the **Desktop development with C++** workload, [CMake](https://cmake.org/download/) 3.22 or later,
+     [NASM](https://www.nasm.us/), and [Perl](https://strawberryperl.com/).
+     Make sure `cmake`, `nasm`, and `perl` are on `PATH`.
+
+  4. Install [LLVM-15.0.6-win64.exe](https://github.com/llvm/llvm-project/releases/download/llvmorg-15.0.6/LLVM-15.0.6-win64.exe)
 
     Add the `bin` directory of the LLVM installation (`C:\Program Files\LLVM\bin`) to PATH
 
@@ -79,18 +89,18 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
 
     **IMPORTANT:** Due to C++ dependency configuration issues, LLVM `AR` installation on Windows may not function correctly when switching between WASM and native C++ code compilation (native `RocksDB+secp256k1` vs WASM32 builds of `secp256k1`). Unfortunately, manually setting `AR` environment variable also confuses C++ build toolchain (it should not be set for native but should be set for WASM32 targets). Currently, the best way to address this, is as follows: after installing LLVM on Windows, go to the target `bin` installation directory and copy or rename `LLVM_AR.exe` to `AR.exe`.
 
-  4. Install the [rust toolchain](https://rustup.rs/)
+  5. Install the [rust toolchain](https://rustup.rs/)
 
      If you already have rust installed, update it by running: `rustup update`
-  5. Install wasm-pack
+  6. Install wasm-pack
       ```bash
       cargo install wasm-pack
       ```
-  6. Install wasm32 target
+  7. Install wasm32 target
       ```bash
       rustup target add wasm32-unknown-unknown
       ```
-  7. Clone the repo
+  8. Clone the repo
       ```bash
       git clone https://github.com/kaspanet/rusty-kaspa
       cd rusty-kaspa
@@ -106,7 +116,8 @@ The [Crescendo Hardfork](docs/crescendo-guide.md) took place on May 5, 2025, at 
       ```bash
       brew install protobuf
       ```
-  2. Install llvm.
+  2. Install LLVM. For native builds, install CMake 3.22 or later (`brew install cmake`)
+     and make sure `perl` and `make` are on `PATH`.
 
       The default XCode installation of `llvm` does not support WASM build targets.
 To build WASM on MacOS you need to install `llvm` from homebrew (at the time of writing, the llvm version for MacOS is 16.0.1).

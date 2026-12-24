@@ -260,10 +260,10 @@ $L$oop::
 	DB	0F3h,0C3h		;repret
 __KeccakF1600	ENDP
 
-PUBLIC	KeccakF1600
+PUBLIC	kaspa_keccak_f1600
 
 ALIGN	32
-KeccakF1600	PROC PUBLIC
+kaspa_keccak_f1600	PROC PUBLIC
 	DB	243,15,30,250
 	mov	QWORD PTR[8+rsp],rdi	;WIN64 prologue
 	mov	QWORD PTR[16+rsp],rsi
@@ -327,11 +327,11 @@ $L$SEH_epilogue_KeccakF1600::
 	DB	0F3h,0C3h		;repret
 
 $L$SEH_end_KeccakF1600::
-KeccakF1600	ENDP
-PUBLIC	SHA3_absorb
+kaspa_keccak_f1600	ENDP
+PUBLIC	kaspa_sha3_absorb
 
 ALIGN	32
-SHA3_absorb	PROC PUBLIC
+kaspa_sha3_absorb	PROC PUBLIC
 	DB	243,15,30,250
 	mov	QWORD PTR[8+rsp],rdi	;WIN64 prologue
 	mov	QWORD PTR[16+rsp],rsi
@@ -427,11 +427,11 @@ $L$SEH_epilogue_SHA3_absorb::
 	DB	0F3h,0C3h		;repret
 
 $L$SEH_end_SHA3_absorb::
-SHA3_absorb	ENDP
-PUBLIC	SHA3_squeeze
+kaspa_sha3_absorb	ENDP
+PUBLIC	kaspa_sha3_squeeze
 
 ALIGN	32
-SHA3_squeeze	PROC PUBLIC
+kaspa_sha3_squeeze	PROC PUBLIC
 	DB	243,15,30,250
 	mov	QWORD PTR[8+rsp],rdi	;WIN64 prologue
 	mov	QWORD PTR[16+rsp],rsi
@@ -477,7 +477,7 @@ $L$oop_squeeze::
 	jnz	$L$oop_squeeze
 
 	mov	rcx,rdi
-	call	KeccakF1600
+	call	kaspa_keccak_f1600
 	mov	r8,rdi
 	mov	rcx,r14
 	jmp	$L$oop_squeeze
@@ -501,7 +501,7 @@ $L$SEH_epilogue_SHA3_squeeze::
 	DB	0F3h,0C3h		;repret
 
 $L$SEH_end_SHA3_squeeze::
-SHA3_squeeze	ENDP
+kaspa_sha3_squeeze	ENDP
 ALIGN	256
 	DQ	0,0,0,0,0,0,0,0
 

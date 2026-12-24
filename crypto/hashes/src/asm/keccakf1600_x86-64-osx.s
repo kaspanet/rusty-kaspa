@@ -263,10 +263,10 @@ L$oop:
 .cfi_endproc
 
 
-.globl	_KeccakF1600
+.globl	_kaspa_keccak_f1600
 
 .p2align	5
-_KeccakF1600:
+_kaspa_keccak_f1600:
 .cfi_startproc
 	.byte	0xf3,0x0f,0x1e,0xfa
 
@@ -333,10 +333,10 @@ _KeccakF1600:
 	.byte	0xf3,0xc3
 .cfi_endproc
 
-.globl	_SHA3_absorb
+.globl	_kaspa_sha3_absorb
 
 .p2align	5
-_SHA3_absorb:
+_kaspa_sha3_absorb:
 .cfi_startproc
 	.byte	0xf3,0x0f,0x1e,0xfa
 
@@ -432,10 +432,10 @@ L$done_absorb:
 	.byte	0xf3,0xc3
 .cfi_endproc
 
-.globl	_SHA3_squeeze
+.globl	_kaspa_sha3_squeeze
 
 .p2align	5
-_SHA3_squeeze:
+_kaspa_sha3_squeeze:
 .cfi_startproc
 	.byte	0xf3,0x0f,0x1e,0xfa
 
@@ -476,7 +476,7 @@ L$oop_squeeze:
 	jnz	L$oop_squeeze
 
 	movq	%rdi,%rcx
-	call	_KeccakF1600
+	call	_kaspa_keccak_f1600
 	movq	%rdi,%r8
 	movq	%r14,%rcx
 	jmp	L$oop_squeeze

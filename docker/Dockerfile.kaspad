@@ -1,11 +1,15 @@
 # ---------------------------------------- Chef image -------------------------------------------
-FROM rust:1.91-alpine3.23 AS chef
+FROM rust:1.95.0-alpine3.23 AS chef
 RUN apk --no-cache add \
   musl-dev \
   protobuf-dev \
   g++ \
   clang21-dev \
+  cmake \
+  git \
   linux-headers \
+  make \
+  perl \
   wasm-pack \
   openssl-dev
 RUN cargo install cargo-chef --locked
