@@ -1,8 +1,44 @@
-# Aeneas verification of field tower accumulation
+# Aeneas verification of the Rust field tower API
 
-[Charon](https://github.com/AeneasVerif/charon) reads the [Rust kernel](../../src/lib.rs) with overflow checks enabled. [Aeneas](https://github.com/AeneasVerif/aeneas) turns `Tower::add_product` and its dependencies into a Lean module called `FieldTower`. The generated function takes the coefficient operations as a parameter. It accumulates the product of its inputs into the supplied output.
+[Charon](https://github.com/AeneasVerif/charon) reads the [Rust crate](../../src/lib.rs) for `x86_64-unknown-linux-gnu` with overflow checks enabled. [Aeneas](https://github.com/AeneasVerif/aeneas) translates `Tower::new`, `Tower::apply`, `Tower::operation_counts` and their dependencies into Lean. The combined theorem starts with three arbitrary byte slices and a field operation. It requires termination and gives the result bytes or the specific Rust error.
+
+The proof of [`new_apply_matches`](EndToEnd.lean) assumes only the coefficient backend contracts. Construction supplies the degree bound and all buffer sizes. There is no script-size premise. The native and `ruint` implementations in txscript still need proofs of the coefficient operations.
 
 ## What Lean checks
+
+| Stage | Checked property | Review |
+| --- | --- | --- |
+| Descriptor | Degree cap, byte counts, low-first ordering, sparse coefficients and original indices, first error, reusable buffer sizes | [Specification](DescriptorSpec.lean) and [statements](DescriptorTheorems.lean) |
+| Level lookup | Exact prefix for each valid length, cached widths, degrees and saturating product counts, rejection otherwise | [Statements](DescriptorTheorems.lean) |
+| Coefficient bytes | Canonical decoding, encoding, both round trips, exact lengths and order | [Specification](CodecSpec.lean) and [statements](CodecTheorems.lean) |
+| Arithmetic | Zero extension, addition, subtraction, scalar and mixed-level multiplication in either order, fused accumulation at every depth | [Kernel and public guarantees](PublicTheorems.lean) and [mathematical guarantees](../TowerTheorems.lean) |
+| Public byte API | Result at the larger level, exact validation errors, reuse after success or error | [Specification](PublicSpec.lean) and [statements](PublicTheorems.lean) |
+| Backend contracts | Proved for Lean modulo 17 and a fixed-modulus Lean Montgomery model | [Arithmetic](BaseSpec.lean), [codec](CodecSpec.lean) and [Montgomery statements](MontgomeryTheorems.lean) |
+| Historical Rust library | Five x86-64 `crypto-bigint` functions for carry, borrow and little-endian decoding | [Limb statements](LimbTheorems.lean) |
+
+## Reading the byte theorem
+
+After the [standalone reading guide](../README.md#reading-guide), read `runTower`, `PublicResult` and `ByteResult` in [PublicSpec.lean](PublicSpec.lean), then [PublicTheorems.lean](PublicTheorems.lean). In `f ⦃ P ⦄`, the computation must finish successfully in the Aeneas semantics. Returning a Rust `Result::Err` is a successful computation reporting an error. A panic or divergence does not satisfy the theorem.
+
+On success the operand lengths identify two prefixes. The result uses the larger prefix and exactly the larger byte length. Each input and the output must be a concatenation of the specified canonical coefficient encodings. In every commutative target ring realizing that prefix, the decoded result evaluates to the requested operation on the two original values. [Uniqueness](../TowerUnique.lean) forces the entire coefficient vector. No primality or irreducibility premise is required.
+
+The descriptor starts at the base ring. Each degree byte `k` is followed by `k` full elements of the preceding level, with the constant coefficient first. An empty descriptor is valid. The following order of checks is part of the contract.
+
+1. A cumulative degree above 256 gives `DegreeOverflow`, even if the body is missing. For `k < 2` or insufficient remaining bytes, return `MalformedExtension`. A complete rule containing an invalid coefficient gives `NonCanonicalElement` before later rules are inspected.
+2. Check both operand lengths against the available levels. Either mismatch gives `InvalidOperandWidth` even when the other operand has a noncanonical coefficient.
+3. Decode the left operand, then the right. An invalid coefficient gives `NonCanonicalElement`. All calls from the constructor and public operation supply complete chunks.
+
+[`new_apply_error`](PublicProof.lean) gives the exact rejection result. [`apply_matches_tower`](PublicProof.lean) also describes the updated Rust tower. On either return path its backend, levels, index, coefficient width and buffer lengths satisfy the same invariants. A failed decode may have changed some buffer contents. The next call needs no assumptions about those contents.
+
+## How the arithmetic proof fits together
+
+- [DescriptorProof](DescriptorProof.lean), [DescriptorSparse](DescriptorSparse.lean) and [TowerLevels](TowerLevels.lean) identify the decoded tower and the lookup result. Each stored coefficient keeps its original index and lower-level width. Omitted coefficients are zero.
+- [ApplyChecks](ApplyChecks.lean) verifies validation and decoding. [ApplyArithmetic](ApplyArithmetic.lean) verifies all operation branches, including padding in the reused buffers. [MixedProduct](MixedProduct.lean), [MulBlocks](MulBlocks.lean) and [MulWrapper](MulWrapper.lean) show that multiplication by the smaller element acts separately on each block of the larger one.
+- [MulCorrect](MulCorrect.lean) inducts on the selected tower prefix. The generated `add_product` adds the standalone [`Tower.multiply`](../TowerProduct.lean) result to an arbitrary accumulator. Starting from zero gives the product. The kernel theorem accepts any valid depth and degree for which twice the width fits in `usize` and the slices satisfy the stated sizes. The public parser enforces `MAX_DEGREE = 256`, which implies the machine bound.
+- [Bounds](MulBounds.lean), [buffers](MulBuffers.lean) and [the general branch](MulGeneric.lean) justify arithmetic, indexing and scratch reuse. At width `n = k * s`, the low powers stay in the output. The high powers use `(k - 1) * s` cleared slots and the recursive child needs `s - 1` more. The sum is `n - 1`. Every call preserves the scratch length.
+- [Convolution](MulConvolution.lean) accumulates products at `i + j`. [Descending reduction](MulReduction.lean) adds each retained rule term to `m - k + i < m`. [Convolution evaluation](MulConvolutionMath.lean), [sparse evaluation](MulSparseMath.lean) and [reduction evaluation](MulReductionMath.lean) track the live part of the polynomial. [MulModel](MulModel.lean) uses uniqueness to identify the full accumulated remainder.
+
+## Base case and checked arithmetic
 
 [Proofs.lean](Proofs.lean) connects the generated code to the same mathematical definitions used by the standalone proofs.
 
@@ -25,9 +61,23 @@ The [loop proof](QuadraticLoop.lean) uses the checked reduction index to update 
 
 [The Mod17 corollary](QuadraticWitness.lean) constructs the sparse rule and supplies the arithmetic laws for the [Lean backend over integers modulo 17](Mod17.lean). The inputs, rule coefficients and initial accumulator are universally quantified. The production native and `ruint` implementations still need their own proofs.
 
-[Two execution checks](Examples.lean) run the generated function with the Mod17 backend and nonzero initial output and scratch. For the [two-level Rust fixture](../../tests/tower.rs), adding the square of `[0,0,0,1]` to `[2,4,6,8]` gives `[5,7,6,8]`. For the sparse relation $X^3=1+X^2$, adding the square of $X^2$ to `[16,5,7]` gives `[0,6,8]`. These checks exercise recursive calls and descending reduction on specific inputs. The general recursive case remains open.
+[Two execution checks](Examples.lean) run the generated function with the Mod17 backend and nonzero initial output and scratch. For the [two-level Rust fixture](../../tests/tower.rs), adding the square of `[0,0,0,1]` to `[2,4,6,8]` gives `[5,7,6,8]`. For the sparse relation $X^3=1+X^2$, adding the square of $X^2$ to `[16,5,7]` gives `[0,6,8]`. These checks exercise recursive calls and descending reduction on specific inputs.
 
-The [standalone multiplication theorem](../TowerProduct.lean) covers every valid tower. The remaining Rust branches need an equivalence proof for arbitrary initial output and scratch.
+## Backend boundary
+
+[ArithmeticLaws](BaseSpec.lean) require a representation in a commutative ring with decidable equality. Zero, addition, subtraction, multiplication and fused multiply-add must succeed with their ring meanings. Cloning preserves meaning and `ne` reflects inequality. [CodecLaws](CodecSpec.lean) require a fixed positive width, canonical decoding on full chunks and appending the canonical encoding when the new length fits. These laws concern individual coefficient calls.
+
+- [Modulo 17](Mod17.lean) supplies a Lean implementation. [BaseWitness](BaseWitness.lean) and [CodecWitness](CodecWitness.lean) prove the contracts. The resulting `mod17_new_apply` has no backend or size premises.
+- [MontgomerySpec](MontgomerySpec.lean) models a positive modulus fitting the limb array, a positive coprime radix and a low-limb cancellation parameter. [MontgomeryTheorems](MontgomeryTheorems.lean) covers existence of that parameter for odd moduli and power-of-two radices, reduction and its range, storage, retrieval, addition, subtraction, multiplication and canonical little-endian bytes. [MontgomeryBackend](MontgomeryBackend.lean) uses reduced words at one fixed modulus. [MontgomeryPublic](MontgomeryPublic.lean) proves the byte API for this model when the positive byte width can represent the residue range. Both backend contracts are discharged.
+- [LimbTheorems](LimbTheorems.lean) concerns actual functions from the historical `crypto-bigint` library. The multiplication helpers return the two halves of a complete product plus two addends. Addition returns its low word and carry. Subtraction returns the wrapped low word and borrow mask. These results quantify over every input word. For every exact-width slice of `8 * n` bytes, the generated `Uint::from_le_slice` returns the correct little-endian integer and each limb equals the value of its eight-byte chunk. [The padded input theorem](MontgomeryTheorems.lean) composes that reader with a mathematical range check and conversion into Montgomery form. It assumes the buffer contains the input followed by zeros.
+
+The [current txscript backends](../../../txscript/src/field/coefficients.rs) use ordinary residues in native integers and `ruint`. A production refinement must restrict coefficients to canonical values at a common modulus. For example, the native addition relies on the second operand being below the modulus, while the generic laws quantify over every member of the coefficient type. A proof must show that zero and decoding establish this invariant, that all arithmetic and cloning preserve it, and that byte conversion agrees with the canonical little-endian codec. The historical Montgomery proofs are independent of those implementations.
+
+[`operation_counts_matches_prefix`](DescriptorTheorems.lean) verifies the public `operation_counts` wrapper. It returns the selected degree and the scheduled base multiplication count before any mixed-width shortcut. Addition and subtraction report zero products. An unknown width gives `InvalidOperandWidth`. Modulus validation and dispatch, mapping errors to script errors and opcode pricing remain outside the proof. Actual allocation and stack limits are outside the Aeneas memory model.
+
+## Why the Rust code uses explicit loops
+
+The pinned translator can follow slice operations and explicit loops through the parser, sparse term selection and mixed-level arithmetic. The corresponding iterator chains and closures introduce unsupported dependencies. The helpers keep the generated loop bodies separate, including the generic recursive branch of `add_product`. The constructor uses checked multiplication with a maximum fallback because translating `saturating_mul` directly produces unresolved axioms. It propagates a descriptor decoding error explicitly because using `?` there fixes the generated tower result to a single Lean universe.
 
 ## Reproduce
 
@@ -52,12 +102,23 @@ less "$out/FieldTower.lean"
 
 The output includes the source hash and tool versions in `provenance.txt`, the intermediate representation in `field_tower.llbc`, and extraction logs. These are build products. The proof sources and setup scripts live in Git.
 
-The pinned release uses `-loops-to-rec`. With the default loop translation, Lean cannot establish monotonicity of a recursive call inside the convolution loop. Recursive loop translation lets Lean accept the generated recursive definitions unchanged. Termination for the remaining branches still needs a proof.
+Setup also caches the published `crypto-bigint 0.5.2` and `subtle 2.6.1` source archives. [extract-limbs.sh](extract-limbs.sh) checks their SHA-256 digests against [historical-limbs.sha256](historical-limbs.sha256) before translating the selected functions with default features disabled. To inspect these sources and generated bodies, run
 
-## Remaining work
+```sh
+limbs=$(mktemp -d)/limbs
+crypto/field-tower/verification/aeneas/extract-limbs.sh "$limbs"
+less "$limbs/Muladd.lean"
+```
 
-1. Prove the generic convolution loop accumulates exactly the products with `i+j=m`. Show that descending sparse reduction preserves the live prefix of the [dense reference calculation](../TowerReduction.lean). Rust accumulates low powers directly in the output and clears the high-power scratch segment before computing the unreduced coefficients.
-2. Prove the scratch and slice bounds, termination and output equality by induction on the tower depth. A recursive level of width `n=k*s` reserves `(k-1)*s` slots for its high powers, and its child of width `s` needs at most `s-1` slots by the same argument. The planned bound is `n-1` slots, which is the caller's allocation. The checked machine arithmetic still needs justification.
-3. Connect the decoded tower, caller preconditions and production coefficient operations to these hypotheses. The parser, mixed-width shortcut in `apply`, native and `ruint` backends and opcode pricing lie outside this extraction.
+The pinned release uses `-loops-to-rec` for mutual recursion between the convolution loop and the multiplication kernel. The runner checks the unchanged translations and handwritten proofs with warnings treated as errors. It checks generated body and theorem ownership, rejects local axioms and proof placeholders, and audits the dependencies of the listed entry points against `propext`, `Classical.choice` and `Quot.sound`. [Examples](Examples.lean) execute the extracted functions on recursive and sparse products, mixed operands and invalid inputs. Trust includes Lean’s kernel, the Rust MIR capture, Aeneas translation and its Rust library models. [Anneal](../README.md) runs independently.
 
-The proofs rely on Charon’s translation of Rust MIR, Aeneas’s functional translation and its models of Rust library operations. [Anneal](../README.md) checks its own claims separately under its own toolchain.
+## Historical Montgomery diagnostics
+
+The following optional commands isolate the remaining translation failures in the old library. Each expects a new output directory and exits unsuccessfully with the pinned translator. Inspect the generated `charon.log` and `aeneas.log`.
+
+```sh
+crypto/field-tower/verification/aeneas/probe-montgomery.sh "$(mktemp -d)/reduce" reduction
+crypto/field-tower/verification/aeneas/probe-montgomery.sh "$(mktemp -d)/encode" encoding
+```
+
+For `montgomery_reduction`, the translator reports an unimplemented case in the inner loop at `src/uint/modular/reduction.rs` lines 32–36. For `Uint::write_le_bytes`, it reports an internal error at `core::iter::Iterator`. These diagnostic attempts are separate from the passing verification suite.

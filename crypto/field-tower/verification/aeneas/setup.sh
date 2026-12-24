@@ -10,6 +10,7 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 aeneas_tag=nightly-2026.12.23-6aaefc2
 lean_version=4.36.0
 rust_channel=nightly-2026-11-25
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 cache=${AENEAS_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/kaspa-field-tower/aeneas-6aaefc2}
 mkdir -p -- "$cache/archives"
 cache=$(realpath -- "$cache")
@@ -29,8 +30,8 @@ check_archive() {
     [[ ${sum%% *} == "$1" ]] || die "SHA-256 mismatch for $2."
 }
 
-unpack_release() {
-    local url=$1 checksum=$2 staging=$3 archive
+cache_release() {
+    local url=$1 checksum=$2 archive
     archive="$cache/archives/${url##*/}"
     if [[ ! -f $archive ]]; then
         curl --fail --silent --show-error --location --retry 2 --output "$tmp/download" "$url"
@@ -39,8 +40,22 @@ unpack_release() {
     else
         check_archive "$checksum" "$archive"
     fi
-    tar --extract --file "$archive" --directory "$staging" --no-same-owner
 }
+
+unpack_release() {
+    cache_release "$1" "$2"
+    tar --extract --file "$cache/archives/${1##*/}" --directory "$3" --no-same-owner
+}
+
+# Preserve the published sources used by the historical limb proofs.
+cache_crate() {
+    local archive="$1-$2.crate" checksum
+    checksum=$(awk -v archive="$archive" '$2 == archive { print $1 }' "$script_dir/historical-limbs.sha256")
+    [[ $checksum =~ ^[a-f0-9]{64}$ ]] || die "Expected one pinned checksum for $archive."
+    cache_release "https://static.crates.io/crates/$1/$archive" "$checksum"
+}
+cache_crate crypto-bigint 0.5.2
+cache_crate subtle 2.6.1
 
 lean_dir="lean-$lean_version-linux"
 if [[ ! -e $cache/bin ]]; then
@@ -95,7 +110,7 @@ while IFS=$'\t' read -r name url rev; do
     mv -T -- "$tmp/$name" "$dest"
 done < "$tmp/packages"
 
-printf 'import Aeneas\n' > "$tmp/Check.lean"
+printf 'import Aeneas\nimport Mathlib.Data.Nat.ModEq\n' > "$tmp/Check.lean"
 if ! lake env lean "$tmp/Check.lean" >/dev/null 2>&1; then
     find Aeneas* -type f -name '*.lean' -exec awk '
         /^[[:space:]]*((public|meta)[[:space:]]+)*import[[:space:]]/ {
@@ -107,7 +122,7 @@ if ! lake env lean "$tmp/Check.lean" >/dev/null 2>&1; then
     ' {} + | sort -u > "$tmp/modules"
     mapfile -t modules < "$tmp/modules"
     (( ${#modules[@]} )) || die "No cacheable imports found in $backend."
-    lake exe cache get "${modules[@]}"
+    lake exe cache get Mathlib.Data.Nat.ModEq "${modules[@]}"
 fi
 lake env printenv LEAN_PATH > "$tmp/leanpath"
 LEAN_PATH=$(<"$tmp/leanpath") lean "$tmp/Check.lean"

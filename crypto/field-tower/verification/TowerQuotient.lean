@@ -1,27 +1,9 @@
 import TowerModel
 
-namespace TowerSpec
+namespace TowerSpec.Tower
 
 universe u
-
-/-- Polynomial expressions whose generators are bounded by the tower depth. -/
-inductive Term (R : Type u) (depth : Nat) where
-  | const (value : R)
-  | gen (index : Fin depth)
-  | add (left right : Term R depth)
-  | mul (left right : Term R depth)
-  | neg (term : Term R depth)
-
 variable {R S : Type u} [Lean.Grind.CommRing R] [Lean.Grind.CommRing S]
-
-def Term.eval {depth : Nat} (f : RingMap R S) (x : Nat → S) : Term R depth → S
-  | .const value => f.toFun value
-  | .gen index => x index.val
-  | .add left right => left.eval f x + right.eval f x
-  | .mul left right => left.eval f x * right.eval f x
-  | .neg term => -(term.eval f x)
-
-namespace Tower
 
 /-- Equality in every commutative ring model satisfying the tower relations. -/
 def semanticSetoid (t : Tower R) : Setoid (Term R t.depth) where
@@ -99,5 +81,4 @@ theorem mul_add (a b c : t.Algebra) : mul a (add b c) = add (mul a b) (mul a c) 
   exact Lean.Grind.Semiring.left_distrib _ _ _
 
 end Algebra
-end Tower
-end TowerSpec
+end TowerSpec.Tower

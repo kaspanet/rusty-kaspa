@@ -33,10 +33,10 @@ private theorem eval_scale (t : Tower R) (f : RingMap R S) (x : Nat → S) (c : 
   induction t generalizing a with
   | base =>
     cases a <;> simp [eval, f.map_zero, f.map_mul, Lean.Grind.Semiring.zero_mul]
-  | step lower rows ih =>
+  | step lower coeffs ih =>
     simp only [eval, blocks_map, List.map_map]
     change TowerLaws.evalFrom (x lower.depth) 0
-      ((blocks lower.width rows.length a).map (fun row => lower.eval f x (row.map (· * c)))) = _
+      ((blocks lower.width coeffs.length a).map (fun block => lower.eval f x (block.map (· * c)))) = _
     simp only [ih]
     exact evalFrom_scale (lower.eval f x) (x lower.depth) (f.toFun c) 0 _
 

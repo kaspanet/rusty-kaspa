@@ -3,7 +3,7 @@ Mathematical laws for scalar multiplication, quadratic multiplication and one de
 The ring operations here are abstract. The statements do not model Rust
 decoding, indexing, scratch storage, or the representation of base elements.
 -/
-import Lean
+import TowerSpec
 
 namespace TowerLaws
 
@@ -114,11 +114,6 @@ theorem reductionTermPower (X high rᵢ : R) (shift i : Nat) :
     (rᵢ * high) * X ^ (shift + i) = high * X ^ shift * (rᵢ * X ^ i) := by
   rw [Lean.Grind.Semiring.pow_add]
   grind
-
-/-- Evaluate coefficients in increasing powers, starting at the specified exponent. -/
-def evalFrom (X : R) (i : Nat) : List R → R
-  | [] => 0
-  | rᵢ :: rest => rᵢ * X ^ i + evalFrom X (i + 1) rest
 
 private theorem evalFrom_shift (X high : R) (shift i : Nat) (r : List R) :
     evalFrom X (shift + i) (r.map (fun rᵢ => rᵢ * high)) =

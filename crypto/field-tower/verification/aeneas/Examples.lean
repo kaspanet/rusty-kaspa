@@ -1,4 +1,5 @@
 import Mod17
+import PublicSpec
 
 open Aeneas Aeneas.Std FieldTowerVerification
 open Aeneas.Std.alloc.vec (Vec)
@@ -36,5 +37,36 @@ private def checkAccumulateSquare (label : String) (levels : Slice (Usize × Vec
     (Slice.from [0, 0, 1] (by simp; scalar_tac))
     (Slice.from [16, 5, 7] (by simp; scalar_tac))
     (Slice.from [11, 11] (by simp; scalar_tac)) [0, 6, 8]
+
+private def checkBytes (desc a b : Slice U8) (op : FieldTower.FieldOp)
+    (expected : Except FieldTower.TowerError (List U8)) : IO Unit := do
+  match (runTower mod17 () desc op a b).match, expected with
+  | .ok (.Ok out), .ok bytes =>
+    unless out.val == bytes do
+      throw (IO.userError s!"Expected {bytes.map UScalar.val}, got {out.val.map UScalar.val}")
+  | .ok (.Err .DegreeOverflow), .error .DegreeOverflow
+  | .ok (.Err .MalformedExtension), .error .MalformedExtension
+  | .ok (.Err .InvalidOperandWidth), .error .InvalidOperandWidth
+  | .ok (.Err .NonCanonicalElement), .error .NonCanonicalElement => pure ()
+  | _, _ => throw (IO.userError "Unexpected result from the generated tower byte API")
+
+#eval do
+  let desc := Slice.from [2#u8, 3#u8, 0#u8, 2#u8, 1#u8, 1#u8, 0#u8, 0#u8] (by simp; scalar_tac)
+  let top := Slice.from [0#u8, 0#u8, 0#u8, 1#u8] (by simp; scalar_tac)
+  let pair := Slice.from [1#u8, 2#u8] (by simp; scalar_tac)
+  let scalar := Slice.from [3#u8] (by simp; scalar_tac)
+  let bad := Slice.from [17#u8] (by simp; scalar_tac)
+  let short := Slice.from [2#u8, 17#u8] (by simp; scalar_tac)
+  let excessDegree := Slice.from [3#u8, 0#u8, 0#u8, 0#u8, 86#u8] (by simp; scalar_tac)
+  let wrong := Slice.from [1#u8, 2#u8, 3#u8] (by simp; scalar_tac)
+  checkBytes desc top top .Mul (.ok [3#u8, 3#u8, 0#u8, 0#u8])
+  checkBytes desc scalar pair .Mul (.ok [3#u8, 6#u8])
+  checkBytes desc pair top .Add (.ok [1#u8, 2#u8, 0#u8, 1#u8])
+  checkBytes desc pair top .Sub (.ok [1#u8, 2#u8, 0#u8, 16#u8])
+  checkBytes desc top pair .Sub (.ok [16#u8, 15#u8, 0#u8, 1#u8])
+  checkBytes short bad wrong .Mul (.error .MalformedExtension)
+  checkBytes excessDegree bad wrong .Mul (.error .DegreeOverflow)
+  checkBytes desc bad wrong .Add (.error .InvalidOperandWidth)
+  checkBytes desc pair bad .Sub (.error .NonCanonicalElement)
 
 end FieldTowerExecutionChecks

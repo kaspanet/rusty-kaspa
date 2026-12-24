@@ -43,22 +43,23 @@ def toTerm (t : Tower R) {depth : Nat} (bound : t.depth ≤ depth) (xs : List R)
     Term R depth :=
   match t with
   | .base => .const (xs.headD 0)
-  | .step lower rows =>
+  | .step lower coeffs =>
     have generatorBound : lower.depth < depth := Nat.lt_of_succ_le bound
     Term.polynomial (.gen ⟨lower.depth, generatorBound⟩) 0
-      ((blocks lower.width rows.length xs).map fun row =>
-        lower.toTerm (Nat.le_of_lt generatorBound) row)
+      ((blocks lower.width coeffs.length xs).map fun block =>
+        lower.toTerm (Nat.le_of_lt generatorBound) block)
 
 theorem eval_toTerm (t : Tower R) {depth : Nat} (bound : t.depth ≤ depth) (xs : List R)
     (f : RingMap R S) (x : Nat → S) :
     (t.toTerm bound xs).eval f x = t.eval f x xs := by
   induction t generalizing xs with
   | base => rfl
-  | step lower rows ih =>
+  | step lower coeffs ih =>
     rw [toTerm, Term.eval_polynomial, eval]
     simp only [Term.eval, List.map_map, Function.comp_def, ih]
 
-/-- Encode a coefficient vector in its own tower's quotient. -/
+/-- Interpret coefficients as a polynomial expression in the quotient.
+This map produces an algebra element. Byte serialization belongs to Rust. -/
 def encode (t : Tower R) (xs : List R) : t.Algebra :=
   Algebra.ofTerm (t.toTerm (Nat.le_refl _) xs)
 
@@ -67,7 +68,9 @@ theorem eval_encode (t : Tower R) (xs : List R)
     Algebra.eval f x h (t.encode xs) = t.eval f x xs := by
   rw [encode, Algebra.eval_ofTerm, eval_toTerm]
 
-/-- A product has the tower's full coefficient width and represents multiplication in the quotient. -/
+/-- Specify a candidate product independently of the multiplication algorithm.
+All three lists must have full width, since evaluation can ignore extra entries.
+`Algebra.mul` forms the product of the two polynomial expressions. -/
 def CorrectProduct (t : Tower R) (lhs rhs result : List R) : Prop :=
   t.Valid ∧ lhs.length = t.width ∧ rhs.length = t.width ∧ result.length = t.width ∧
     t.encode result = Algebra.mul (t.encode lhs) (t.encode rhs)

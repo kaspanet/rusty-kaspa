@@ -23,12 +23,12 @@ private theorem represented_at (repr : E → R) (xs : List E) (i : Nat) (hi : i 
 private theorem loop0_done (baseInst : FieldTower.Base B E) (base : B)
     (out : Slice E) (terms : Vec (Usize × Vec E)) (high : E) (term : Usize)
     (reached : terms.val.length ≤ term.val) (post : Slice E → Prop) (satisfied : post out) :
-    FieldTower.Tower.add_product_loop0 baseInst base out terms high term ⦃ result => post result ⦄ := by
+    FieldTower.Tower.add_product_loop baseInst base out terms high term ⦃ result => post result ⦄ := by
   have finished : ¬ term < terms.len := by
     change ¬ term.val < terms.len.val
     rw [alloc.vec.Vec.len_val]
     exact Nat.not_lt_of_ge reached
-  rw [FieldTower.Tower.add_product_loop0.eq_1, ite_eq_right finished]
+  rw [FieldTower.Tower.add_product_loop.eq_1, ite_eq_right finished]
   exact (spec_ok _).mpr satisfied
 
 private theorem loop0_step (baseInst : FieldTower.Base B E) (base : B) (repr : E → R)
@@ -42,9 +42,9 @@ private theorem loop0_step (baseInst : FieldTower.Base B E) (base : B) (repr : E
     (post : Slice E → Prop)
     (proceed : ∀ updated : Slice E, updated.val.map repr =
       (out.val.map repr).set index.val (((out.val.map repr)[index.val]?).getD 0 + c * repr high) →
-        FieldTower.Tower.add_product_loop0 baseInst base updated terms high next
+        FieldTower.Tower.add_product_loop baseInst base updated terms high next
           ⦃ result => post result ⦄) :
-    FieldTower.Tower.add_product_loop0 baseInst base out terms high term ⦃ result => post result ⦄ := by
+    FieldTower.Tower.add_product_loop baseInst base out terms high term ⦃ result => post result ⦄ := by
   obtain ⟨termBound, hentry⟩ := List.getElem?_eq_some_iff.mp entry
   have loopBound : term < terms.len := by
     change term.val < terms.len.val
@@ -53,7 +53,7 @@ private theorem loop0_step (baseInst : FieldTower.Base B E) (base : B) (repr : E
   have coeffWidth : coefficients.val.length = 1 := by
     simpa using congrArg List.length hcoeff
   have coeffBound : (0#usize).val < coefficients.val.length := by simp [coeffWidth]
-  rw [FieldTower.Tower.add_product_loop0.eq_1, ite_eq_left loopBound]
+  rw [FieldTower.Tower.add_product_loop.eq_1, ite_eq_left loopBound]
   apply spec_bind (vec_index terms term termBound)
   intro row hrow
   rw [hrow, hentry]
@@ -94,9 +94,9 @@ private theorem loop0_at (baseInst : FieldTower.Base B E) (base : B) (repr : E �
     (post : Slice E → Prop)
     (proceed : ∀ updated : Slice E, updated.val.map repr =
       [d₀, d₁].set i (([d₀, d₁][i]?).getD 0 + c * repr high) →
-        FieldTower.Tower.add_product_loop0 baseInst base updated terms high next
+        FieldTower.Tower.add_product_loop baseInst base updated terms high next
           ⦃ result => post result ⦄) :
-    FieldTower.Tower.add_product_loop0 baseInst base out terms high term ⦃ result => post result ⦄ := by
+    FieldTower.Tower.add_product_loop baseInst base out terms high term ⦃ result => post result ⦄ := by
   rw [List.getElem?_map] at entry
   cases actual : terms.val[term.val]? with
   | none => simp [actual] at entry
@@ -123,7 +123,7 @@ theorem add_product_loop0_spec [DecidableEq R]
     (hout : out.val.map repr = [d₀, d₁])
     (hterms : terms.val.map (fun p => (p.1.val, p.2.val.map repr)) =
       TowerSpec.sparse [[r₀], [r₁]]) :
-    FieldTower.Tower.add_product_loop0 BaseInst base out terms high 0#usize
+    FieldTower.Tower.add_product_loop BaseInst base out terms high 0#usize
       ⦃ result => result.val.map repr = [d₀ + r₀ * repr high, d₁ + r₁ * repr high] ⦄ := by
   let represented := terms.val.map (fun p => (p.1.val, p.2.val.map repr))
   change represented = _ at hterms

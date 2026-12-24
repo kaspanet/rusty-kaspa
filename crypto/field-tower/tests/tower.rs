@@ -18,6 +18,16 @@ fn scales_and_multiplies_in_a_recursive_tower() {
 }
 
 #[test]
+fn promotes_addition_and_subtraction_to_the_larger_level() {
+    let mut tower = Tower::new(Mod17, &[2, 3, 0, 2, 1, 1, 0, 0]).unwrap();
+    let pair = [1, 2];
+    let xy = [0, 0, 0, 1];
+    assert_eq!(tower.apply(FieldOp::Add, &pair, &xy).unwrap(), [1, 2, 0, 1]);
+    assert_eq!(tower.apply(FieldOp::Sub, &pair, &xy).unwrap(), [1, 2, 0, 16]);
+    assert_eq!(tower.apply(FieldOp::Sub, &xy, &pair).unwrap(), [16, 15, 0, 1]);
+}
+
+#[test]
 fn reduces_dense_and_sparse_quadratics() {
     // (4 + 5x)(6 + 8x) = 24 + 62x + 40x² before reduction.
     for (descriptor, expected) in [([2, 4, 5], [14, 7]), ([2, 4, 0], [14, 11]), ([2, 0, 5], [7, 7]), ([2, 0, 0], [7, 11])] {
@@ -28,6 +38,8 @@ fn reduces_dense_and_sparse_quadratics() {
 
 #[test]
 fn rejects_bad_descriptors_and_operands() {
+    // A truncated rule is rejected before examining its first coefficient.
+    assert!(matches!(Tower::new(Mod17, &[2, 17]), Err(TowerError::MalformedExtension)));
     assert!(matches!(Tower::new(Mod17, &[2, 3]), Err(TowerError::MalformedExtension)));
     assert!(matches!(Tower::new(Mod17, &[2, 17, 0]), Err(TowerError::NonCanonicalElement)));
 
@@ -35,6 +47,8 @@ fn rejects_bad_descriptors_and_operands() {
     assert_eq!(tower.apply(FieldOp::Mul, &[17], &[1, 2]), Err(TowerError::NonCanonicalElement));
     assert_eq!(tower.apply(FieldOp::Mul, &[1], &[1, 17]), Err(TowerError::NonCanonicalElement));
     assert_eq!(tower.apply(FieldOp::Mul, &[1], &[1, 2, 3]), Err(TowerError::InvalidOperandWidth));
+    // Both widths are checked before the first operand is decoded.
+    assert_eq!(tower.apply(FieldOp::Add, &[17], &[1, 2, 3]), Err(TowerError::InvalidOperandWidth));
 }
 
 #[test]
@@ -124,6 +138,8 @@ fn accepts_eight_quadratic_layers_and_rejects_nine() {
 #[test]
 fn rejects_degree_258_from_two_layers() {
     let mut descriptor = vec![3, 0, 0, 0, 86];
+    // The degree cap is checked before reading the new layer.
+    assert!(matches!(Tower::new(Mod17, &descriptor), Err(TowerError::DegreeOverflow)));
     descriptor.extend([0; 258]);
     assert!(matches!(Tower::new(Mod17, &descriptor), Err(TowerError::DegreeOverflow)));
 }

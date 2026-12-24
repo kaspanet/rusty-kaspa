@@ -6,9 +6,6 @@ universe u
 
 variable {R S : Type u} [Lean.Grind.CommRing R] [Lean.Grind.CommRing S]
 
-/-- A full-width coefficient vector at a tower level. -/
-abbrev Element (t : Tower R) := { xs : List R // xs.length = t.width }
-
 def zeroElement (t : Tower R) : t.Element :=
   ⟨List.replicate t.width 0, List.length_replicate⟩
 
@@ -21,7 +18,7 @@ private theorem eval_zip_add (t : Tower R) (f : RingMap R S) (x : Nat → S)
   induction t generalizing a b with
   | base =>
     cases a <;> cases b <;> simp_all [eval, f.map_zero, f.map_add, Lean.Grind.Semiring.add_zero]
-  | step lower rows ih =>
+  | step lower coeffs ih =>
     let g := lower.eval f x
     let X := x lower.depth
     have sumBlocks (n i : Nat) (a b : List R) (h : a.length = b.length) :
@@ -40,7 +37,7 @@ private theorem eval_zip_add (t : Tower R) (f : RingMap R S) (x : Nat → S)
             g (a.take lower.width) + g (b.take lower.width) := ih _ _ ht
         rw [addHead, stepIH _ _ _ hd]
         grind
-    exact sumBlocks rows.length 0 a b h
+    exact sumBlocks coeffs.length 0 a b h
 
 theorem eval_addElement (t : Tower R) (f : RingMap R S) (x : Nat → S) (a b : t.Element) :
     t.eval f x (t.addElement a b).val = t.eval f x a.val + t.eval f x b.val :=

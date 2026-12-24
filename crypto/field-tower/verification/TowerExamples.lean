@@ -1,7 +1,39 @@
 import TowerDescriptor
-import TowerModel
+import TowerUnique
 
 namespace TowerSpec
+
+/-! ## Squaring X over F₅ with X² = 2
+
+The list `[a, b]` represents a + bX. The expected square of `[0, 1]` is `[2, 0]`.
+-/
+
+-- Over F₅ the rule X² = 2 has no root in the base ring. Evaluations must
+-- allow extension rings for the product specification to say anything here.
+private def fin5Tower : Tower (Fin 5) := .step .base [[2], [0]]
+private def X : fin5Tower.Element := ⟨[0, 1], rfl⟩
+private theorem fin5_valid : fin5Tower.Valid := by
+  simp [fin5Tower, Tower.Valid, Tower.width]
+
+example : Tower.fromFlat [(2, [2, 0])] = some fin5Tower := rfl
+example : ∀ x : Fin 5, x ^ 2 ≠ 2 := by decide
+
+-- Check both what the algorithm returns and which answers the specification accepts.
+private theorem fin5_square : (fin5Tower.multiply fin5_valid X X).val = [2, 0] := by decide
+
+example (result : List (Fin 5)) :
+    fin5Tower.CorrectProduct [0, 1] [0, 1] result ↔ result = [2, 0] := by
+  rw [← fin5_square]
+  exact Tower.correctProduct_iff_eq_multiply fin5Tower fin5_valid X X result
+
+-- Evaluation alone ignores a trailing entry. The width check rejects it.
+example {S : Type} [Lean.Grind.CommRing S] (f : RingMap (Fin 5) S) (x : Nat → S) :
+    fin5Tower.eval f x [2, 0, 1] = fin5Tower.eval f x [2, 0] := rfl
+
+example : ¬ fin5Tower.CorrectProduct [0, 1] [0, 1] [2, 0, 1] := by
+  simp [Tower.CorrectProduct, fin5Tower, Tower.width]
+
+/-! ## Coefficient order in two quadratic layers -/
 
 private def fin9Tower : Tower (Fin 9) :=
   .step (.step .base [[0], [0]]) [[1, 1], [0, 0]]
@@ -42,6 +74,7 @@ theorem eval_two_quadratic_levels {R S : Type u} [Lean.Grind.CommRing R] [Lean.G
   simp only [TowerLaws.evalFrom]
   grind
 
+/-! ## The QM31 descriptor and the square of its second generator -/
 
 private def qm31Descriptor : List (Nat × List (Fin 2147483647)) :=
   [(2, [2147483646, 0]), (2, [2, 1, 0, 0])]
@@ -56,7 +89,7 @@ example : (Tower.fromFlat qm31Descriptor).map Tower.width = some 4 := by decide
 example :
     (Tower.fromFlat qm31Descriptor).bind (fun t => match t with
       | .base => none
-      | .step _ rows => (sparse rows).head?) = some (0, [2, 1]) := by decide
+      | .step _ coeffs => (sparse coeffs).head?) = some (0, [2, 1]) := by decide
 
 example :
     (Tower.fromFlat (R := Fin 2147483647) [(2, [2147483646, 0]), (2, [2, 1, 0])]).isNone := by decide
@@ -83,6 +116,14 @@ theorem qm31_realizes_iff {S : Type} [Lean.Grind.CommRing S]
           TowerLaws.evalFrom (x 0) 0 [f.toFun 0, f.toFun 0]] ↔ _
   simp only [TowerLaws.evalFrom, mapMinusOne, mapTwo, f.map_zero, f.map_one, true_and]
   grind
+
+private theorem qm31_valid : qm31Tower.Valid := by
+  simp [qm31Tower, Tower.Valid, Tower.width]
+
+-- The third basis vector represents the second generator u, so u² = 2 + i.
+example :
+    (qm31Tower.multiply qm31_valid ⟨[0, 0, 1, 0], rfl⟩ ⟨[0, 0, 1, 0], rfl⟩).val =
+      [2, 1, 0, 0] := by decide
 
 end TowerSpec
 

@@ -22,27 +22,46 @@ unset LEAN_SYSROOT LEAN_SRC_PATH
 export LEAN_PATH="$build_dir/olean:$(<"$tool_home/leanpath")"
 
 "$script_dir/extract.sh" "$build_dir/model"
+"$script_dir/extract-limbs.sh" "$build_dir/limbs"
+(
+    cd -- "$build_dir/limbs"
+    "$lean" -DwarningAsError=true -o "$build_dir/olean/Muladd.olean" Muladd.lean
+)
 (
     cd -- "$build_dir/model"
     "$lean" -DwarningAsError=true -o "$build_dir/olean/FieldTower.olean" FieldTower.lean
 )
+tower_modules=(
+    TowerSpec TowerLaws TowerShape TowerBlocks TowerSparse TowerDescriptor TowerModel TowerQuotient TowerEncoding
+    TowerConvolution TowerRemainder TowerReduction TowerElements TowerSubtraction TowerProduct TowerShortcuts TowerNormalForm
+    TowerExtensionSpec TowerOperators TowerRecurrence TowerExtension TowerUnique TowerExamples TowerTheorems TowerAdditionalTheorems
+)
 (
     cd -- "$script_dir/.."
-    for module in TowerLaws TowerShape TowerBlocks TowerSparse TowerDescriptor TowerModel TowerExamples TowerQuotient TowerEncoding \
-        TowerConvolution TowerRemainder TowerReduction TowerElements TowerProduct TowerShortcuts TowerNormalForm \
-        TowerExtensionSpec TowerOperators TowerRecurrence TowerExtension TowerUnique; do
+    for module in "${tower_modules[@]}"; do
         "$lean" -DwarningAsError=true -o "$build_dir/olean/$module.olean" "$module.lean"
     done
 )
 cd -- "$build_dir"
-for module in Proofs Mod17 QuadraticLoop Quadratic QuadraticWitness; do
+modules=(
+    Proofs Mod17 QuadraticLoop Quadratic QuadraticWitness BaseSpec BaseWitness
+    CodecSpec VectorProofs CodecProofs CodecRefinement CodecResidue CodecWitness CodecTheorems
+    DescriptorSpec DescriptorSparse LevelProof TowerLevels DescriptorProof DescriptorTheorems
+    AddSubProof ScaleProof ApplySpec PublicSpec PublicMath ApplyChecks
+    LimbProofs LimbSub LimbDecode LimbTheorems
+    MontgomerySpec MontgomeryProofs MontgomeryBackend MontgomeryTheorems
+    MulBounds MulLoopSpec MulBuffers MulConvolution MulReduction MulGeneric
+    MulEvaluation MulSparseMath MulConvolutionMath MulReductionMath MulModel MulCorrect
+    MixedProduct MulBlocks MulWrapper ApplyArithmetic PublicProof EndToEnd PublicTheorems MontgomeryPublic
+)
+for module in "${modules[@]}"; do
     cp -- "$script_dir/$module.lean" "$module.lean"
     "$lean" -DwarningAsError=true -o "$build_dir/olean/$module.olean" "$module.lean"
 done
 
-cat >Audit.lean <<'LEAN'
-import Proofs
-import QuadraticWitness
+# Include every checked module, even if the end-to-end proof only uses some of its lemmas.
+printf 'import %s\n' "${tower_modules[@]}" "${modules[@]}" >Audit.lean
+cat >>Audit.lean <<'LEAN'
 import Lean
 
 open Lean Elab Command
@@ -51,11 +70,21 @@ run_cmd do
   let env ← getEnv
   let some modelId := env.getModuleIdx? `FieldTower
     | throwError "Missing FieldTower module"
-  let some mod17Id := env.getModuleIdx? `Mod17
-    | throwError "Missing Mod17 module"
-  let kernel := `FieldTower.Tower.add_product
-  unless env.getModuleIdxFor? kernel == some modelId && env.hasExposedBody kernel do
-    throwError "Missing body for FieldTower.Tower.add_product"
+  let methods := #[`FieldTower.Tower.new, `FieldTower.Tower.decode, `FieldTower.Tower.encode,
+    `FieldTower.Tower.level, `FieldTower.Tower.operation_counts,
+    `FieldTower.Tower.apply, `FieldTower.Tower.apply_decoded,
+    `FieldTower.Tower.mul, `FieldTower.Tower.add_product, `FieldTower.Tower.add_product_generic,
+    `FieldTower.Tower.scale, `FieldTower.Tower.add_sub, `FieldTower.Base.add_mul.default]
+  for method in methods do
+    unless env.getModuleIdxFor? method == some modelId && env.hasExposedBody method do
+      throwError m!"Missing generated body {method}"
+  let some limbId := env.getModuleIdx? `Muladd
+    | throwError "Missing crypto-bigint translation"
+  let limbs := #[`Reduction.uint.modular.reduction.muladdcarry, `Reduction.limb.add.Limb.adc,
+    `Reduction.limb.mul.Limb.mac, `Reduction.limb.sub.Limb.sbb, `Reduction.uint.encoding.Uint.from_le_slice]
+  for method in limbs do
+    unless env.getModuleIdxFor? method == some limbId && env.hasExposedBody method do
+      throwError m!"Missing generated limb function {method}"
   let permitted := #[`propext, `Classical.choice, `Quot.sound]
   let proofs := #[
     (`Proofs, `FieldTowerVerification.reduction_index_spec),
@@ -64,29 +93,57 @@ run_cmd do
     (`Proofs, `FieldTowerVerification.add_product_base_matches_tower),
     (`QuadraticLoop, `FieldTowerVerification.add_product_loop0_spec),
     (`Quadratic, `FieldTowerVerification.add_product_quadratic_matches_tower),
-    (`QuadraticWitness, `FieldTowerVerification.add_product_mod17_quadratic_matches_tower)]
-  let mut auditedModules := #[modelId, mod17Id]
+    (`QuadraticWitness, `FieldTowerVerification.add_product_mod17_quadratic_matches_tower),
+    (`CodecRefinement, `FieldTowerVerification.decode_after_encode),
+    (`CodecRefinement, `FieldTowerVerification.encode_after_decode),
+    (`DescriptorProof, `FieldTowerVerification.new_matches_spec),
+    (`TowerLevels, `FieldTowerVerification.level_matches_tower_prefix),
+    (`TowerLevels, `FieldTowerVerification.operation_counts_matches_prefix),
+    (`MulCorrect, `FieldTowerVerification.add_product_matches_tower),
+    (`PublicProof, `FieldTowerVerification.new_apply_error),
+    (`MulWrapper, `FieldTowerVerification.mul_matches_tower),
+    (`PublicProof, `FieldTowerVerification.apply_matches_tower),
+    (`EndToEnd, `FieldTowerVerification.new_apply_matches),
+    (`EndToEnd, `FieldTowerVerification.new_apply_script_size),
+    (`EndToEnd, `FieldTowerVerification.mod17_new_apply),
+    (`LimbProofs, `FieldTowerVerification.muladdcarry_spec),
+    (`LimbProofs, `FieldTowerVerification.limb_adc_spec),
+    (`LimbProofs, `FieldTowerVerification.limb_mac_spec),
+    (`LimbSub, `FieldTowerVerification.limb_sbb_spec),
+    (`LimbDecode, `FieldTowerVerification.uint_from_le_slice_spec),
+    (`MontgomeryProofs, `FieldTowerVerification.Montgomery.reduce_spec),
+    (`MontgomeryBackend, `FieldTowerVerification.Montgomery.read_padded_montgomery),
+    (`MontgomeryBackend, `FieldTowerVerification.Montgomery.model_arithmetic_laws),
+    (`MontgomeryBackend, `FieldTowerVerification.Montgomery.model_codec_laws),
+    (`MontgomeryPublic, `FieldTowerVerification.Montgomery.model_new_apply),
+    (`MontgomeryPublic, `FieldTowerVerification.Montgomery.model_new_apply_script_size)]
   for (moduleName, proof) in proofs do
     let some moduleId := env.getModuleIdx? moduleName
       | throwError m!"Missing module {moduleName}"
     unless env.getModuleIdxFor? proof == some moduleId do
       throwError m!"Missing theorem {proof} from {moduleName}"
     let some (.thmInfo _) := env.find? proof | throwError m!"Expected theorem {proof}"
-    auditedModules := auditedModules.push moduleId
+  let mut auditedModules := #[modelId, limbId]
+  for modStr in (← IO.FS.readFile "modules.txt").splitOn "\n" do
+    if !modStr.isEmpty then
+      let some moduleId := env.getModuleIdx? modStr.toName | throwError m!"Missing module {modStr}"
+      auditedModules := auditedModules.push moduleId
   for (decl, info) in env.constants do
     if (env.getModuleIdxFor? decl).any auditedModules.contains then
       if let .axiomInfo _ := info then
         throwError m!"Unexpected axiom declaration {decl}"
-  for decl in (proofs.map Prod.snd).push kernel do
+      if info.type.hasSorry || (info.value? (allowOpaque := true)).any Expr.hasSorry then
+        throwError m!"Unresolved proof in {decl}"
+  for decl in methods ++ limbs ++ proofs.map Prod.snd do
     let axioms ← collectAxioms decl
     for ax in axioms do
       unless permitted.contains ax do
         throwError m!"{decl} depends on unexpected axiom {ax}"
     logInfo m!"{decl} axioms {axioms}"
 LEAN
-# This audit checks the named proof entry points and the generated routine.
+printf '%s\n' "${tower_modules[@]}" "${modules[@]}" >modules.txt
 "$lean" -DwarningAsError=true Audit.lean
 
-printf '%s\n' 'Evaluating generated quadratic and cubic examples.'
+printf '%s\n' 'Evaluating generated multiplication and byte API examples.'
 cp -- "$script_dir/Examples.lean" Examples.lean
 "$lean" -DwarningAsError=true Examples.lean

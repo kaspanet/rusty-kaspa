@@ -97,31 +97,36 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
         // Each level has 1 byte k and then the k coefficients of r(x).
         // The coefficient r_0 is first. Each coefficient is an element of the previous level.
         // [SEC1 §2.1.2] and [FIPS197 (4.3)] also identify a field by its reduction polynomial.
-        while let [k, rest @ ..] = desc {
+        while !desc.is_empty() {
+            let k = desc[0] as usize;
+            let rest = &desc[1..];
             // [HAC 2.207] The degree of the new level over Z_p is `degree` * k.
             // r(x) has the same byte length as an element of the new level.
-            let k = *k as usize;
-            let next = degree.checked_mul(k).filter(|&degree| degree <= MAX_DEGREE).ok_or(TowerError::DegreeOverflow)?;
-            let len = next.saturating_mul(width);
+            let Some(next) = degree.checked_mul(k) else {
+                return Err(TowerError::DegreeOverflow);
+            };
+            if next > MAX_DEGREE {
+                return Err(TowerError::DegreeOverflow);
+            }
+            let len = saturating_width(next, width);
             // [HAC §2.6.3] The degree k must be 2 or more. If k = 1, the new level is equal to the previous level.
             if k < 2 || rest.len() < len {
                 return Err(TowerError::MalformedExtension);
             }
             // Decode r(x) and retain each nonzero coefficient with its power.
+            let (rule, tail) = rest.split_at(len);
             lhs.resize(next, zero.clone());
-            Self::decode(&base, width, &rest[..len], &mut lhs)?;
-            let terms: Terms<E> = lhs
-                .chunks_exact(degree)
-                .enumerate()
-                .filter(|(_, c)| c.iter().any(|v| *v != zero))
-                .map(|(i, c)| (i, c.to_vec()))
-                .collect();
+            #[allow(clippy::question_mark, reason = "Aeneas fixes the error return of ? to a single Lean universe here")]
+            if let Err(error) = Self::decode(&base, width, rule, &mut lhs) {
+                return Err(error);
+            }
+            let terms = Self::sparse_terms(&lhs, degree, &zero);
             // Convolution uses k² products, and reduction uses one per high power and nonzero term.
-            products = products.saturating_mul((k * k + (k - 1) * terms.len()) as u128);
+            products = saturating_products(products, (k * k + (k - 1) * terms.len()) as u128);
             index.push(LevelIndex { width: len, degree: next, products });
             levels.push((k, terms));
             degree = next;
-            desc = &rest[len..];
+            desc = tail;
         }
         // Reuse the descriptor decoding buffer for the left operand.
         lhs.resize(degree, zero.clone());
@@ -131,15 +136,44 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
         Ok(Self { base, width, levels, index, lhs, rhs: vec![zero.clone(); degree], result: vec![zero; degree], scratch })
     }
 
+    fn sparse_terms(mut coefficients: &[E], degree: usize, zero: &E) -> Terms<E> {
+        let mut terms = Vec::new();
+        let mut i = 0;
+        while !coefficients.is_empty() {
+            let (row, rest) = coefficients.split_at(degree);
+            if Self::nonzero_row(row, zero) {
+                terms.push((i, row.to_vec()));
+            }
+            coefficients = rest;
+            i += 1;
+        }
+        terms
+    }
+
+    fn nonzero_row(row: &[E], zero: &E) -> bool {
+        let mut i = 0;
+        while i < row.len() {
+            if row[i] != *zero {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn level(&self, width: usize) -> Result<(usize, usize, u128), TowerError> {
         if width == self.width {
             return Ok((0, 1, 1));
         }
-        self.index
-            .iter()
-            .enumerate()
-            .find_map(|(i, level)| (level.width == width).then_some((i + 1, level.degree, level.products)))
-            .ok_or(TowerError::InvalidOperandWidth)
+        let mut i = 0;
+        while i < self.index.len() {
+            let level = &self.index[i];
+            if level.width == width {
+                return Ok((i + 1, level.degree, level.products));
+            }
+            i += 1;
+        }
+        Err(TowerError::InvalidOperandWidth)
     }
 
     /// Returns the base coefficient count and the scheduled base multiplication count for this operand width.
@@ -153,57 +187,107 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
         Ok((degree, count))
     }
 
+    // Write each base coefficient in increasing order of powers.
+    fn encode(base: &B, e: &[E], capacity: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut index = 0;
+        while index < e.len() {
+            base.encode(&e[index], &mut bytes);
+            index += 1;
+        }
+        bytes
+    }
+
     // [HAC §2.6.3] Each coefficient is one base element. The coefficient of the
     // lowest power is first, as in starkware-libs/stwo@ba9e179f6ed3 crates/stwo/src/core/fields/qm31.rs:42-44.
-    fn decode(base: &B, width: usize, bytes: &[u8], out: &mut [E]) -> Result<(), TowerError> {
-        for (bytes, coefficient) in bytes.chunks_exact(width).zip(out) {
-            *coefficient = base.decode(bytes).ok_or(TowerError::NonCanonicalElement)?;
+    fn decode(base: &B, width: usize, mut bytes: &[u8], out: &mut [E]) -> Result<(), TowerError> {
+        assert!(width != 0, "chunk size must be non-zero");
+        let mut index = 0;
+        while index < out.len() && width <= bytes.len() {
+            let (chunk, rest) = bytes.split_at(width);
+            let Some(coefficient) = base.decode(chunk) else {
+                return Err(TowerError::NonCanonicalElement);
+            };
+            out[index] = coefficient;
+            bytes = rest;
+            index += 1;
         }
         Ok(())
     }
 
     /// Applies an operation to encoded operands. The result has the higher of the two operand levels.
     pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TowerError> {
-        let ((ta, da, _), (tb, db, _)) = (self.level(a.len())?, self.level(b.len())?);
+        let (ta, da, _) = self.level(a.len())?;
+        let (tb, db, _) = self.level(b.len())?;
+        Self::decode(&self.base, self.width, a, &mut self.lhs[..da])?;
+        Self::decode(&self.base, self.width, b, &mut self.rhs[..db])?;
+        Ok(self.apply_decoded(op, (ta, da), (tb, db), a.len().max(b.len())))
+    }
+
+    fn apply_decoded(&mut self, op: FieldOp, (ta, da): (usize, usize), (tb, db): (usize, usize), capacity: usize) -> Vec<u8> {
         let degree = da.max(db);
-        let lhs = &mut self.lhs[..degree];
-        let rhs = &mut self.rhs[..degree];
         let result = &mut self.result[..degree];
-        Self::decode(&self.base, self.width, a, &mut lhs[..da])?;
-        Self::decode(&self.base, self.width, b, &mut rhs[..db])?;
         match op {
             FieldOp::Add | FieldOp::Sub => {
                 // [HAC 2.210], [HAC 2.211] A lower-level element embeds as a constant polynomial.
-                lhs[da..].fill_with(|| self.base.zero());
-                rhs[db..].fill_with(|| self.base.zero());
-                for ((x, y), out) in lhs.iter().zip(rhs.iter()).zip(result.iter_mut()) {
-                    *out = if matches!(op, FieldOp::Add) { self.base.add(x, y) } else { self.base.sub(x, y) };
-                }
+                let lhs = &mut self.lhs[..degree];
+                let rhs = &mut self.rhs[..degree];
+                Self::zero_fill(&self.base, &mut lhs[da..]);
+                Self::zero_fill(&self.base, &mut rhs[db..]);
+                Self::add_sub(&self.base, matches!(op, FieldOp::Sub), lhs, rhs, result);
             }
             FieldOp::Mul => {
-                // A lower-level element scales every coefficient of the wider one.
-                let (short, wide) = if ta <= tb { (&lhs[..da], &rhs[..db]) } else { (&rhs[..db], &lhs[..da]) };
-                let stride = short.len();
-                if stride == 1 {
-                    for (value, out) in wide.iter().zip(result.iter_mut()) {
-                        *out = self.base.mul(&short[0], value);
-                    }
+                let lhs = &self.lhs[..da];
+                let rhs = &self.rhs[..db];
+                if ta <= tb {
+                    Self::mul(&self.base, &self.levels, ta, lhs, rhs, result, &mut self.scratch);
                 } else {
-                    let depth = ta.min(tb);
-                    let scratch = &mut self.scratch[..stride - 1];
-                    result.fill_with(|| self.base.zero());
-                    for (value, out) in wide.chunks_exact(stride).zip(result.chunks_exact_mut(stride)) {
-                        Self::add_product(&self.base, &self.levels, depth, short, value, out, scratch);
-                    }
+                    Self::mul(&self.base, &self.levels, tb, rhs, lhs, result, &mut self.scratch);
                 }
             }
         }
+        Self::encode(&self.base, result, capacity)
+    }
 
-        let mut bytes = Vec::with_capacity(a.len().max(b.len()));
-        for value in result {
-            self.base.encode(value, &mut bytes);
+    fn zero_fill(base: &B, out: &mut [E]) {
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = base.zero();
+            i += 1;
         }
-        Ok(bytes)
+    }
+
+    fn add_sub(base: &B, subtract: bool, x: &[E], y: &[E], out: &mut [E]) {
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = if subtract { base.sub(&x[i], &y[i]) } else { base.add(&x[i], &y[i]) };
+            i += 1;
+        }
+    }
+
+    fn scale(base: &B, scalar: &E, wide: &[E], out: &mut [E]) {
+        let mut i = 0;
+        while i < out.len() {
+            out[i] = base.mul(scalar, &wide[i]);
+            i += 1;
+        }
+    }
+
+    // A lower-level element scales every coefficient of the wider one.
+    fn mul(base: &B, levels: &[(usize, Terms<E>)], depth: usize, short: &[E], wide: &[E], out: &mut [E], scratch: &mut [E]) {
+        let stride = short.len();
+        if stride == 1 {
+            Self::scale(base, &short[0], wide, out);
+            return;
+        }
+        let scratch = &mut scratch[..stride - 1];
+        Self::zero_fill(base, out);
+        let mut start = 0;
+        while start < wide.len() {
+            let end = start + stride;
+            Self::add_product(base, levels, depth, short, &wide[start..end], &mut out[start..end], scratch);
+            start = end;
+        }
     }
 
     // Accumulate a product of two elements from the same level directly into out.
@@ -217,7 +301,8 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
             return;
         }
 
-        let (k, terms) = &levels[t - 1];
+        let level = &levels[t - 1];
+        let (k, terms) = level;
         let k = *k;
         if t == 1 && k == 2 {
             // [HAC 2.196] (a + bx)(c + dx) = ac + (ad + bc)x + bd r(x).
@@ -236,6 +321,22 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
             return;
         }
 
+        Self::add_product_generic(base, levels, t, x, y, out, scratch, level);
+    }
+
+    #[inline]
+    fn add_product_generic(
+        base: &B,
+        levels: &[(usize, Terms<E>)],
+        t: usize,
+        x: &[E],
+        y: &[E],
+        out: &mut [E],
+        scratch: &mut [E],
+        level: &(usize, Terms<E>),
+    ) {
+        let (k, terms) = level;
+        let k = *k;
         let stride = x.len() / k;
         let (high, rest) = scratch.split_at_mut((k - 1) * stride);
         let mut index = 0;
@@ -285,6 +386,18 @@ impl<B: Base<E = E>, E: Clone + PartialEq> Tower<B, E> {
         let split = low.len();
         if offset < split { &mut low[offset..offset + stride] } else { &mut high[offset - split..offset - split + stride] }
     }
+}
+
+#[inline]
+#[allow(clippy::manual_saturating_arithmetic, reason = "Aeneas models checked_mul but leaves saturating_mul opaque")]
+fn saturating_width(a: usize, b: usize) -> usize {
+    a.checked_mul(b).unwrap_or(usize::MAX)
+}
+
+#[inline]
+#[allow(clippy::manual_saturating_arithmetic, reason = "Aeneas models checked_mul but leaves saturating_mul opaque")]
+fn saturating_products(a: u128, b: u128) -> u128 {
+    a.checked_mul(b).unwrap_or(u128::MAX)
 }
 
 // For i < k <= m, the reduction target is strictly below m and will be processed later if it is at least k.

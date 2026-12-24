@@ -1,0 +1,13 @@
+name = "field-tower"
+defaultTargets = ["Tower"]
+
+[[lean_lib]]
+name = "Tower"
+# Only the standalone proofs. The Rust translations require their own toolchains.
+roots = [
+  "TowerAdditionalTheorems", "TowerBlocks", "TowerConvolution", "TowerDescriptor", "TowerElements",
+  "TowerEncoding", "TowerExamples", "TowerExtension", "TowerExtensionSpec",
+  "TowerLaws", "TowerModel", "TowerNormalForm", "TowerOperators", "TowerProduct",
+  "TowerQuotient", "TowerRecurrence", "TowerReduction", "TowerRemainder",
+  "TowerShape", "TowerShortcuts", "TowerSparse", "TowerSubtraction", "TowerSpec", "TowerTheorems", "TowerUnique",
+]

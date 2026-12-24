@@ -44,9 +44,10 @@ cd -- "$crate_dir"
     sha256sum src/lib.rs
 } >"$output_dir/provenance.txt"
 
-# Select the actual generic method and its reachable dependencies from the unmodified crate.
+# Select the generic byte API and its reachable dependencies from the crate.
 if ! "$charon" rustc --preset=aeneas --sysroot=default --error-on-warnings \
-    --start-from crate::Tower::add_product --dest-file "$output_dir/field_tower.llbc" \
+    --start-from crate::Tower::new --start-from crate::Tower::apply \
+    --start-from crate::Tower::operation_counts --dest-file "$output_dir/field_tower.llbc" \
     -- src/lib.rs --crate-name=field_tower --crate-type=lib --edition=2024 \
     --target=x86_64-unknown-linux-gnu -C overflow-checks=yes --out-dir "$output_dir/rust" \
     >"$output_dir/charon.log" 2>&1; then
@@ -63,10 +64,16 @@ if ! "$aeneas" -backend lean -namespace FieldTower -dest "$output_dir" -no-progr
 fi
 
 model="$output_dir/FieldTower.lean"
-if ! grep -qx 'namespace FieldTower' "$model" || ! grep -qE '^def Tower\.add_product([[:space:]]|$)' "$model"; then
-    printf '%s\n' 'The expected FieldTower.Tower.add_product definition is missing.' >&2
+if ! grep -qx 'namespace FieldTower' "$model"; then
+    printf '%s\n' 'The generated model is missing the FieldTower namespace.' >&2
     exit 1
 fi
+for method in new decode encode level operation_counts apply mul add_product; do
+    if ! grep -qE "^def Tower\\.$method([[:space:]]|$)" "$model"; then
+        printf 'The generated model is missing FieldTower.Tower.%s.\n' "$method" >&2
+        exit 1
+    fi
+done
 if grep -nE '^[[:space:]]*(axiom|opaque)[[:space:]]|(^|[^[:alnum:]_])(sorry|admit)($|[^[:alnum:]_])' "$model"; then
     printf '%s\n' 'The generated model contains unresolved definitions or proof placeholders.' >&2
     exit 1

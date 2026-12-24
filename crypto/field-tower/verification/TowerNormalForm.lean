@@ -10,7 +10,7 @@ omit [Lean.Grind.CommRing R] in
 private theorem basePrefix (t : Tower R) : (Tower.base : Tower R).IsPrefix t := by
   induction t with
   | base => exact .refl
-  | step lower rows ih => exact .step ih
+  | step lower coeffs ih => exact .step ih
 
 private def padElement {p t : Tower R} (h : p.IsPrefix t) (ht : t.Valid) (v : p.Element) :
     t.Element :=
@@ -32,13 +32,13 @@ private theorem eval_constElement (t : Tower R) (ht : t.Valid) (c : R)
   rw [constElement, eval_padElement]
   rfl
 
-private theorem length_flatten_rows {A : Type u} {width : Nat} {rows : List (List A)}
-    (h : ∀ row ∈ rows, row.length = width) : rows.flatten.length = rows.length * width := by
-  induction rows with
+private theorem length_flatten_blocks {A : Type u} {width : Nat} {chunks : List (List A)}
+    (h : ∀ block ∈ chunks, block.length = width) : chunks.flatten.length = chunks.length * width := by
+  induction chunks with
   | nil => simp
-  | cons row rows ih =>
+  | cons block chunks ih =>
     rw [List.flatten_cons, List.length_append, List.length_cons, Nat.succ_mul,
-      h row (List.mem_cons_self ..), ih (fun r member => h r (List.mem_cons_of_mem row member)),
+      h block (List.mem_cons_self ..), ih (fun r member => h r (List.mem_cons_of_mem block member)),
       Nat.add_comm]
 
 private theorem evalFrom_zeros (X : S) (start count : Nat) :
@@ -49,37 +49,37 @@ private theorem evalFrom_zeros (X : S) (start count : Nat) :
     simp only [List.replicate_succ, TowerLaws.evalFrom, ih,
       Lean.Grind.Semiring.zero_mul, Lean.Grind.Semiring.add_zero]
 
-private theorem exists_topGenerator (lower : Tower R) (rows : List (List R))
-    (ht : (Tower.step lower rows).Valid) :
-    ∃ v : (Tower.step lower rows).Element,
+private theorem exists_topGenerator (lower : Tower R) (coeffs : List (List R))
+    (ht : (Tower.step lower coeffs).Valid) :
+    ∃ v : (Tower.step lower coeffs).Element,
       ∀ (T : Type u) [Lean.Grind.CommRing T] (f : RingMap R T) (x : Nat → T),
-        (Tower.step lower rows).eval f x v.val = x lower.depth := by
+        (Tower.step lower coeffs).eval f x v.val = x lower.depth := by
   let lowZero := lower.zeroElement
   let lowOne := constElement lower ht.1 1
-  let generatorRows :=
-    lowZero.val :: lowOne.val :: List.replicate (rows.length - 2) lowZero.val
-  have count : generatorRows.length = rows.length := by
+  let generatorCoeffs :=
+    lowZero.val :: lowOne.val :: List.replicate (coeffs.length - 2) lowZero.val
+  have count : generatorCoeffs.length = coeffs.length := by
     have degree := ht.2.1
-    simp only [generatorRows, List.length_cons, List.length_replicate]
+    simp only [generatorCoeffs, List.length_cons, List.length_replicate]
     omega
-  have eachWidth : ∀ row ∈ generatorRows, row.length = lower.width := by
-    intro row member
-    simp only [generatorRows, List.mem_cons, List.mem_replicate] at member
+  have eachWidth : ∀ coeff ∈ generatorCoeffs, coeff.length = lower.width := by
+    intro coeff member
+    simp only [generatorCoeffs, List.mem_cons, List.mem_replicate] at member
     rcases member with rfl | rfl | ⟨_, rfl⟩
     · exact lowZero.property
     · exact lowOne.property
     · exact lowZero.property
-  have len : generatorRows.flatten.length = (Tower.step lower rows).width := by
-    rw [length_flatten_rows eachWidth, count, width]
-  have split := blocks_of_rows eachWidth
+  have len : generatorCoeffs.flatten.length = (Tower.step lower coeffs).width := by
+    rw [length_flatten_blocks eachWidth, count, width]
+  have split := blocks_of_flatten eachWidth
   rw [count] at split
-  refine ⟨⟨generatorRows.flatten, len⟩, ?_⟩
+  refine ⟨⟨generatorCoeffs.flatten, len⟩, ?_⟩
   intro T _ f x
   change TowerLaws.evalFrom (x lower.depth) 0
-    ((blocks lower.width rows.length generatorRows.flatten).map (fun r => lower.eval f x r)) =
+    ((blocks lower.width coeffs.length generatorCoeffs.flatten).map (fun r => lower.eval f x r)) =
       x lower.depth
   rw [split]
-  simp only [generatorRows, List.map_cons, List.map_replicate, lowZero, lowOne,
+  simp only [generatorCoeffs, List.map_cons, List.map_replicate, lowZero, lowOne,
     eval_zeroElement, eval_constElement, f.map_one, TowerLaws.evalFrom, evalFrom_zeros,
     Lean.Grind.Semiring.zero_mul, Lean.Grind.Semiring.add_zero, Lean.Grind.AddCommMonoid.zero_add,
     Lean.Grind.Semiring.one_mul, Lean.Grind.Semiring.pow_succ, Lean.Grind.Semiring.pow_zero]
@@ -89,7 +89,7 @@ private theorem exists_generator (t : Tower R) (ht : t.Valid) (index : Fin t.dep
       t.eval f x v.val = x index.val := by
   induction t with
   | base => exact Fin.elim0 index
-  | step lower rows ih =>
+  | step lower coeffs ih =>
     by_cases smaller : index.val < lower.depth
     · obtain ⟨v, hv⟩ := ih ht.1 ⟨index.val, smaller⟩
       refine ⟨padElement (.step .refl) ht v, ?_⟩
@@ -100,9 +100,10 @@ private theorem exists_generator (t : Tower R) (ht : t.Valid) (index : Fin t.dep
         have bound : index.val < lower.depth + 1 := index.isLt
         omega
       rw [outer]
-      exact exists_topGenerator lower rows ht
+      exact exists_topGenerator lower coeffs ht
 
-private theorem exists_termElement (t : Tower R) (ht : t.Valid) (term : Term R t.depth) :
+/-- Every polynomial expression has a full-width representation in all compatible rings. -/
+theorem exists_termElement (t : Tower R) (ht : t.Valid) (term : Term R t.depth) :
     ∃ v : t.Element, ∀ (T : Type u) [Lean.Grind.CommRing T] (f : RingMap R T) (x : Nat → T),
       t.Realizes f x → t.eval f x v.val = term.eval f x := by
   induction term with
@@ -142,6 +143,7 @@ theorem exists_element (t : Tower R) (ht : t.Valid) (a : t.Algebra) :
   rw [eval_encode]
   exact hv T f x model
 
+#print axioms exists_termElement
 #print axioms exists_element
 
 end TowerSpec.Tower
