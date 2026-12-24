@@ -837,6 +837,9 @@ impl IbdFlow {
     }
 
     async fn sync_new_utxo_set(&mut self, consensus: &ConsensusProxy, pruning_point: Hash) -> Result<(), ProtocolError> {
+        if consensus.async_get_header(pruning_point).await?.version >= BLOCK_VERSION_PQ {
+            return self.sync_pruning_point_quhash(consensus, pruning_point).await;
+        }
         // A better solution could be to create a copy of the old utxo state for some sort of fallback rather than delete it.
         consensus.async_clear_pruning_utxo_set().await; // this deletes the old pruning utxoset and also sets the pruning utxo as invalidated
         self.sync_pruning_point_utxoset(consensus, pruning_point).await?;
