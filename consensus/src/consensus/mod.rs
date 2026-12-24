@@ -2,6 +2,7 @@ pub mod cache_policy_builder;
 pub mod ctl;
 pub mod factory;
 mod quhash_export;
+pub(crate) mod quhash_import;
 pub mod services;
 pub mod storage;
 pub mod test_consensus;

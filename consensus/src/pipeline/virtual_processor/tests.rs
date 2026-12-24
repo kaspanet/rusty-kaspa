@@ -865,6 +865,7 @@ async fn quhash_pruning_follows_the_retention_root() {
     use std::time::Duration;
 
     let mut config = ConfigBuilder::new(TESTNET14_PARAMS)
+        .enable_sanity_checks()
         .skip_proof_of_work()
         .edit_consensus_params(|p| {
             p.finality_depth = 4;
