@@ -39,7 +39,7 @@ pub const OP_1_NEGATE_VAL: u8 = 0x81;
 
 const SPHINCS_PLUS_SCRIPT_UNITS: ScriptUnits = ScriptUnits(200_000);
 // This charge is based on empirical WOTS+C verification and block pricing benchmarks.
-const WOTS_C_SCRIPT_UNITS: ScriptUnits = ScriptUnits(112_000);
+const WOTS_C_SCRIPT_UNITS: ScriptUnits = ScriptUnits(139_000);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum OpCond {
@@ -1603,18 +1603,6 @@ opcode_list! {
     opcode OpPubKeyHash<0xfd, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpPubKey<0xfe, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
     opcode OpInvalidOpCode<0xff, 1>(self, vm) Err(TxScriptError::InvalidOpcode(format!("{self:?}")))
-}
-
-// converts an opcode from the list of Op0 to Op16 to its associated value
-#[allow(clippy::borrowed_box)]
-pub fn to_small_int<T: VerifiableTransaction, Reused: SigHashReusedValues>(opcode: &Box<dyn OpCodeImplementation<T, Reused>>) -> u8 {
-    let value = opcode.value();
-    if value == codes::OpFalse {
-        return 0;
-    }
-
-    assert!((codes::OpTrue..codes::Op16).contains(&value), "expected op codes between from the list of Op0 to Op16");
-    value - (codes::OpTrue - 1)
 }
 
 #[cfg(test)]

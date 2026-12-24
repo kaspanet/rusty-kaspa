@@ -10,7 +10,7 @@ use ark_snark::SNARK;
 use criterion::{BenchmarkId, Criterion, SamplingMode, black_box, criterion_group, criterion_main};
 use kaspa_addresses::{Address, Prefix, Version};
 use kaspa_consensus_core::config::params::MAINNET_PARAMS;
-use kaspa_consensus_core::constants::{SOMPI_PER_KASPA, TRANSIENT_BYTE_TO_MASS_FACTOR};
+use kaspa_consensus_core::constants::SOMPI_PER_KASPA;
 use kaspa_consensus_core::hashing::sighash::{
     SigHashReusedValuesSync, SigHashReusedValuesUnsync, calc_ecdsa_signature_hash, calc_schnorr_signature_hash,
 };
@@ -885,13 +885,7 @@ fn build_wots_c_fixed_hash_tx_with_rounds(nonce: u32, rounds: usize) -> (Transac
     let spk = pay_to_script_hash_script(&redeem_script);
     let signature_script = new_p2sh_signature_script(redeem_script, signature_push);
     let (tx, entries) = build_single_input_tx_with_compute_budget(nonce, spk, signature_script, ComputeBudget(0));
-    let mut tx = build_budgeted_charged_tx("wots_c_fixed_hash_max_size", &tx, &entries);
-
-    // Fill the size allowance with payload bytes that the script never reads.
-    let padding = BLOCK_TRANSIENT_MASS_LIMIT.saturating_sub(transient_mass(&tx)) / TRANSIENT_BYTE_TO_MASS_FACTOR;
-    tx.payload.resize(padding as usize, 0);
-    tx.finalize();
-    (tx, entries)
+    (build_budgeted_charged_tx("wots_c_fixed_hash_max_checks", &tx, &entries), entries)
 }
 
 fn build_hash_storm_single_tx(nonce: u32, builder: RoundTxBuilder) -> (usize, (Transaction, Vec<UtxoEntry>)) {
@@ -1998,12 +1992,13 @@ fn build_sha256_storm_single_tx_block() -> BenchBlock {
     single_tx_block("sha256_storm_single_tx", tx, entries)
 }
 
-fn build_wots_c_fixed_hash_max_size_block() -> BenchBlock {
+fn build_wots_c_fixed_hash_max_checks_block() -> BenchBlock {
     let (rounds, (tx, entries)) = build_hash_storm_single_tx(0, build_wots_c_fixed_hash_tx_with_rounds);
     assert!(fits_block_mass(&tx), "fixed-hash WOTS+C transaction exceeds block mass limits");
-    assert_eq!(transient_mass(&tx), BLOCK_TRANSIENT_MASS_LIMIT, "fixed-hash WOTS+C transaction should fill the size allowance");
-    eprintln!("wots_c_fixed_hash_max_size: {rounds} WOTS+C verifications");
-    single_tx_block("wots_c_fixed_hash_max_size", tx, entries)
+    let (next, _) = build_wots_c_fixed_hash_tx_with_rounds(0, rounds + 1);
+    assert!(compute_mass(&next) > BLOCK_COMPUTE_MASS_LIMIT, "another WOTS+C verification fits the compute budget");
+    eprintln!("wots_c_fixed_hash_max_checks: {rounds} WOTS+C verifications");
+    single_tx_block("wots_c_fixed_hash_max_checks", tx, entries)
 }
 
 fn build_large_push_dup_cat_block() -> BenchBlock {
@@ -2096,7 +2091,7 @@ fn bench_blocks() -> &'static [BenchBlock] {
             build_schnorr_block(),
             build_wots_c_sighash_p2sh_block(),
             build_wots_c_sighash_p2sh_1in2_block(),
-            build_wots_c_fixed_hash_max_size_block(),
+            build_wots_c_fixed_hash_max_checks_block(),
             build_ecdsa_block(),
             build_introspection_cat_substr_math_block(),
             build_blake2b_storm_block(),
