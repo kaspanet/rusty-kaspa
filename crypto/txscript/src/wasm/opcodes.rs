@@ -282,7 +282,7 @@ pub enum Opcodes {
     OpFieldAdd = 0xe1,
     OpFieldSub = 0xe2,
     OpFieldMul = 0xe3,
-    OpHashChain = 0xe4,
+    OpMerkleFold = 0xe4,
     OpFieldDefine = 0xe5,
     OpUnknown230 = 0xe6,
     OpUnknown231 = 0xe7,

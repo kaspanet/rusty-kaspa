@@ -115,7 +115,7 @@ fn structured_script(rng: &mut StdRng) -> Vec<u8> {
             push(&mut s, &index.to_le_bytes());
             push(&mut s, &(steps as u16).to_le_bytes());
             s.push([OpFalse, Op1, Op2, Op3][rng.gen_range(0..4)]);
-            s.extend([OpHashChain, OpDrop]);
+            s.extend([OpMerkleFold, OpDrop]);
             continue;
         }
         for _ in 0..2 {
@@ -184,12 +184,12 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
                     push(&mut s, &[0xff, 0xff, 0x0f])
                 }
                 s.push([OpFalse, Op1, Op2, Op3, Op4, Op1Negate][rng.gen_range(0..6)]);
-                s.push(OpHashChain);
+                s.push(OpMerkleFold);
             }
             10 => s.push(OpBlake2s),
             11 => s.push([OpDup, OpOver, OpSwap, OpDrop, OpRot, Op2Dup, OpNip][rng.gen_range(0..7)]),
             12 => s.push([OpIf, OpElse, OpEndIf, OpNotIf][rng.gen_range(0..4)]),
-            _ => s.push(OpHashChain),
+            _ => s.push(OpMerkleFold),
         }
     }
     s

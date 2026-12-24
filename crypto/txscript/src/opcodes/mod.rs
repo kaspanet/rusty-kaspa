@@ -1627,7 +1627,7 @@ opcode_list! {
         field_op(vm, FieldOp::Mul)
     }
 
-    opcode OpHashChain<0xe4, 1>(self, vm) {
+    opcode OpMerkleFold<0xe4, 1>(self, vm) {
         if !vm.pq_opcodes_enabled {
             return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
         }
@@ -1887,7 +1887,7 @@ mod test {
             opcodes::OpFieldAdd::empty().expect("Should accept empty"),
             opcodes::OpFieldSub::empty().expect("Should accept empty"),
             opcodes::OpFieldMul::empty().expect("Should accept empty"),
-            opcodes::OpHashChain::empty().expect("Should accept empty"),
+            opcodes::OpMerkleFold::empty().expect("Should accept empty"),
             opcodes::OpFieldDefine::empty().expect("Should accept empty"),
             opcodes::OpUnknown230::empty().expect("Should accept empty"),
             opcodes::OpUnknown231::empty().expect("Should accept empty"),

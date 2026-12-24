@@ -1305,119 +1305,119 @@
     "HASH_CHAIN 0x20 0xa2747d040f38393a41f0c38821341861416f2810dedd5b1507887a8f6d0ec2fc EQUAL",
     "PQ",
     "OK",
-    "OpHashChain without prefix or siblings hashes x repeatedly"
+    "OpMerkleFold without prefix or siblings hashes x repeatedly"
   ],
   [
     "0 0x20 0x1111111111111111111111111111111111111111111111111111111111111111 0x40 0x22222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333 2 2 1",
     "HASH_CHAIN 0x20 0x1728a45bdecc45e61193d4be12eade065b7f545992afc9e8ac47bdb880476759 EQUAL",
     "PQ",
     "OK",
-    "OpHashChain walks a Merkle branch, index bit k puts sibling k on the left"
+    "OpMerkleFold walks a Merkle branch, index bit k puts sibling k on the left"
   ],
   [
     "0 'abc' 0 0 1 0",
     "HASH_CHAIN 0x03 0xbddd81 EQUAL",
     "PQ",
     "OK",
-    "OpHashChain tag 0 is BLAKE2b-256, cut to the width of x"
+    "OpMerkleFold tag 0 is BLAKE2b-256, cut to the width of x"
   ],
   [
     "0 'abc' 0 0 1 2",
     "HASH_CHAIN 0x03 0x6437b3 EQUAL",
     "PQ",
     "OK",
-    "OpHashChain tag 2 is BLAKE3, cut to the width of x"
+    "OpMerkleFold tag 2 is BLAKE3, cut to the width of x"
   ],
   [
     "0 'abc' 0 0 1 3",
     "HASH_CHAIN 0x03 0xba7816 EQUAL",
     "PQ",
     "OK",
-    "OpHashChain tag 3 is SHA-256, cut to the width of x"
+    "OpMerkleFold tag 3 is SHA-256, cut to the width of x"
   ],
   [
     "0x4c 0x56 0x0101010101010101010101010101010100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002020202020202020202020202020202020200000000 0x10 0x07070707070707070707070707070707 0 3 2 3",
     "HASH_CHAIN 0x10 0x14dd7413ddac04848fe9857da374d0cc EQUAL",
     "PQ",
     "OK",
-    "OpHashChain chain mode writes index + j into the last 4 prefix bytes, as SLH-DSA sets the hash address"
+    "OpMerkleFold chain mode writes index + j into the last 4 prefix bytes, as SLH-DSA sets the hash address"
   ],
   [
     "0x4c 0x56 0x0101010101010101010101010101010100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002020202020202020202020202020000000000000000 0x10 0x07070707070707070707070707070707 0x20 0x0808080808080808080808080808080809090909090909090909090909090909 5 2 3",
     "HASH_CHAIN 0x10 0x7e65bd645d922499cb7923f54365637c EQUAL",
     "PQ",
     "OK",
-    "OpHashChain tree mode writes height k+1 and index >> (k+1) into the last 8 prefix bytes, as SLH-DSA sets tree height and index"
+    "OpMerkleFold tree mode writes height k+1 and index >> (k+1) into the last 8 prefix bytes, as SLH-DSA sets tree height and index"
   ],
   [
     "0 'abc' 0 0 0 1",
     "HASH_CHAIN 'abc' EQUAL",
     "PQ",
     "OK",
-    "OpHashChain with zero steps returns x"
+    "OpMerkleFold with zero steps returns x"
   ],
   [
     "0 'abc' 0 0 1 4",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain rejects an unknown hash tag"
+    "OpMerkleFold rejects an unknown hash tag"
   ],
   [
     "0 0 0 0 1 1",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain rejects an empty x"
+    "OpMerkleFold rejects an empty x"
   ],
   [
     "0 0x21 0x111111111111111111111111111111111111111111111111111111111111111111 0 0 1 1",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain rejects an x wider than 32 bytes"
+    "OpMerkleFold rejects an x wider than 32 bytes"
   ],
   [
     "0 'abc' 'xyz' 0 2 1",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain siblings must be steps times the width of x"
+    "OpMerkleFold siblings must be steps times the width of x"
   ],
   [
     "'abc' 'abc' 0 0 1 1",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain chain mode needs a prefix of at least 4 bytes"
+    "OpMerkleFold chain mode needs a prefix of at least 4 bytes"
   ],
   [
     "'abcdefg' 'abc' 'xyz' 0 1 1",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain tree mode needs a prefix of at least 8 bytes"
+    "OpMerkleFold tree mode needs a prefix of at least 8 bytes"
   ],
   [
     "'abcd' 'abc' 0 0x05 0x0000000001 1 1",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain addresses must fit in 32 bits"
+    "OpMerkleFold addresses must fit in 32 bits"
   ],
   [
     "0 'abc' 0 -1 1 1",
     "HASH_CHAIN",
     "PQ",
     "UNKNOWN_ERROR",
-    "OpHashChain rejects a negative index"
+    "OpMerkleFold rejects a negative index"
   ],
   [
     "",
     "HASH_CHAIN",
     "PQ",
     "INVALID_STACK_OPERATION",
-    "OpHashChain errors on empty stack"
+    "OpMerkleFold errors on empty stack"
   ],
   [
     "0x10 0x00000000000000000100000000000000 0x10 0x00000000000000000100000000000000",

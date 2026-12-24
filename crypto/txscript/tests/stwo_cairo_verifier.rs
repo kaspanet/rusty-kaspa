@@ -1466,7 +1466,7 @@ fn merkle_path(g: &mut G, at: usize, depth: u32) {
     g.swap();
     g.num(depth as i64);
     g.num(1);
-    g.op(OpHashChain, 6, Some(32));
+    g.op(OpMerkleFold, 6, Some(32));
 }
 
 fn fri_twiddles(base: Pt, step: u32, circle: bool) -> Vec<Vec<u32>> {
