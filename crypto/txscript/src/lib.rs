@@ -2310,22 +2310,37 @@ mod tests {
         // The w = 32 verification charge plus one unit for the result.
         let verification_units = ScriptUnits(112_001);
 
-        let verify = |signature: &[u8], msg_hash: &[u8], pubkey: &[u8], limit: ScriptUnits| -> ScriptBuilderResult<_> {
-            let script = ScriptBuilder::new().add_data(signature)?.add_data(msg_hash)?.add_data(pubkey)?.add_op(OpWotsC)?.drain();
-            let mut vm = TxScriptEngine::<VerifiableTransactionMock, _>::from_script_with_script_units_limit(
-                &script,
-                &reused_values,
-                &cache,
-                limit,
-                Default::default(),
-            )
-            .with_pq_opcodes(true);
-            let result = vm.execute();
-            assert_eq!(vm.used_sig_ops(), 0);
-            Ok(result)
-        };
+        let verify_with_tag =
+            |signature: &[u8], msg_hash: &[u8], pubkey: &[u8], limit: ScriptUnits, tag: Option<i64>| -> ScriptBuilderResult<_> {
+                let mut builder = ScriptBuilder::new();
+                builder.add_data(signature)?.add_data(msg_hash)?.add_data(pubkey)?;
+                if let Some(tag) = tag {
+                    builder.add_i64(tag)?;
+                }
+                let script = builder.add_op(OpWotsC)?.drain();
+                let mut vm = TxScriptEngine::<VerifiableTransactionMock, _>::from_script_with_script_units_limit(
+                    &script,
+                    &reused_values,
+                    &cache,
+                    limit,
+                    Default::default(),
+                )
+                .with_pq_opcodes(true);
+                let result = vm.execute();
+                assert_eq!(vm.used_sig_ops(), 0);
+                Ok(result)
+            };
+        let verify =
+            |signature: &[u8], msg_hash: &[u8], pubkey: &[u8], limit| verify_with_tag(signature, msg_hash, pubkey, limit, Some(0));
 
         assert_eq!(verify(&signature, &msg_hash, &pubkey, verification_units)?, Ok(()));
+        for tag in [-1, 1, 256] {
+            assert_eq!(
+                verify_with_tag(&signature, &msg_hash, &pubkey, verification_units, Some(tag))?,
+                Err(TxScriptError::InvalidWotsCParameterSet(tag))
+            );
+        }
+        assert_match!(verify_with_tag(&signature, &msg_hash, &pubkey, verification_units, None)?, Err(TxScriptError::NumberTooBig(_)));
         assert_match!(
             verify(&signature, &msg_hash, &pubkey, ScriptUnits(111_999))?,
             Err(TxScriptError::ExceededCommittedScriptUnits { used: 112_000, limit: 111_999 })

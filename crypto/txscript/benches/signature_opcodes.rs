@@ -6,7 +6,7 @@ use kaspa_consensus_core::tx::PopulatedTransaction;
 use kaspa_txscript::{
     EngineFlags, TxScriptEngine,
     caches::Cache,
-    opcodes::codes::{OpCheckSigFromStack, OpWotsC},
+    opcodes::codes::{OpCheckSigFromStack, OpFalse, OpWotsC},
     script_builder::ScriptBuilder,
 };
 use kaspa_utils::hex::FromHex;
@@ -93,7 +93,7 @@ fn bench_wots_c_width<const DIGIT_BITS: usize>(group: &mut BenchmarkGroup<'_, Wa
     });
 }
 
-fn signature_script(opcode: u8, signature: &[u8], msg_hash: &[u8; 32], pubkey: &[u8]) -> Vec<u8> {
+fn signature_script(opcodes: &[u8], signature: &[u8], msg_hash: &[u8; 32], pubkey: &[u8]) -> Vec<u8> {
     ScriptBuilder::new()
         .add_data(signature)
         .unwrap()
@@ -101,7 +101,7 @@ fn signature_script(opcode: u8, signature: &[u8], msg_hash: &[u8; 32], pubkey: &
         .unwrap()
         .add_data(pubkey)
         .unwrap()
-        .add_op(opcode)
+        .add_ops(opcodes)
         .unwrap()
         .drain()
 }
@@ -113,7 +113,7 @@ fn benchmark_signature_opcodes(c: &mut Criterion) {
         decode(include_str!("../src/opcodes/test-data/wots-c-valid.hex")).try_into().unwrap();
     let wots_c_pubkey: [u8; wots_c::PUBLIC_KEY_SIZE] =
         decode(include_str!("../src/opcodes/test-data/wots-c-public-key.hex")).try_into().unwrap();
-    let wots_c_script = signature_script(OpWotsC, &wots_c_signature, &msg_hash, &wots_c_pubkey);
+    let wots_c_script = signature_script(&[OpFalse, OpWotsC], &wots_c_signature, &msg_hash, &wots_c_pubkey);
 
     let secp = Secp256k1::new();
     let secret_key = SecretKey::from_slice(&[1; 32]).unwrap();
@@ -121,7 +121,7 @@ fn benchmark_signature_opcodes(c: &mut Criterion) {
     let schnorr_msg = Message::from_digest(msg_hash);
     let schnorr_signature = secp.sign_schnorr_no_aux_rand(&schnorr_msg, &keypair);
     let schnorr_pubkey = keypair.x_only_public_key().0;
-    let schnorr_script = signature_script(OpCheckSigFromStack, schnorr_signature.as_ref(), &msg_hash, &schnorr_pubkey.serialize());
+    let schnorr_script = signature_script(&[OpCheckSigFromStack], schnorr_signature.as_ref(), &msg_hash, &schnorr_pubkey.serialize());
 
     let slh_signing_key = SigningKey::<Sha2_128s>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
     let slh_signature = slh_signing_key.sign(&msg_hash);

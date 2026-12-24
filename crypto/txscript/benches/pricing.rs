@@ -302,7 +302,7 @@ fn build_wots_c_sighash_p2sh_tx<const INPUTS: usize>(
             .unwrap()
             .add_data(&key.public_key)
             .unwrap()
-            .add_op(codes::OpWotsC)
+            .add_ops(&[codes::OpFalse, codes::OpWotsC])
             .unwrap()
             .drain()
     });
@@ -873,12 +873,12 @@ fn build_wots_c_fixed_hash_tx_with_rounds(nonce: u32, rounds: usize) -> (Transac
     let key = WotsKey::new(nonce, 2);
     let mut redeem = new_script_builder();
     redeem.add_data(&WOTS_C_FIXED_MSG_HASH).unwrap().add_data(&key.public_key).unwrap();
-    // Reuse the same three operands for each check. The last check consumes
-    // them and leaves its result as the sole stack element.
+    // Reuse the signature, hash, and key, and push tag 0 for each check.
+    // The last check consumes the operands and leaves only its result.
     for _ in 1..rounds {
-        redeem.add_ops(&[codes::Op3Dup, codes::OpWotsC, codes::OpVerify]).unwrap();
+        redeem.add_ops(&[codes::Op3Dup, codes::OpFalse, codes::OpWotsC, codes::OpVerify]).unwrap();
     }
-    redeem.add_op(codes::OpWotsC).unwrap();
+    redeem.add_ops(&[codes::OpFalse, codes::OpWotsC]).unwrap();
     let redeem_script = redeem.drain();
     let signature = key.sign(&WOTS_C_FIXED_MSG_HASH);
     let signature_push = new_script_builder().add_data(&signature).unwrap().drain();

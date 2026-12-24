@@ -1551,6 +1551,12 @@ opcode_list! {
         if !vm.pq_opcodes_enabled {
             return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
         }
+        // Tag 0 selects w = 32, the only parameter set currently supported.
+        // The tag lets us add more parameter sets in the future.
+        let [tag]: [i64; 1] = vm.dstack.pop_items()?;
+        if tag != 0 {
+            return Err(TxScriptError::InvalidWotsCParameterSet(tag));
+        }
         let [signature, msg_hash, pubkey] = vm.dstack.pop_raw()?;
         let msg_hash = msg_hash.as_slice().try_into()
             .map_err(|_| TxScriptError::InvalidState("message hash must be 32 bytes".to_string()))?;
