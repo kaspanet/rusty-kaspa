@@ -149,6 +149,9 @@ impl PruningProcessor {
         let retention_checkpoint = pruning_point_read.retention_checkpoint().unwrap();
         let retention_period_root = pruning_point_read.retention_period_root().unwrap();
         let pruning_meta_read = self.pruning_meta_stores.read();
+        if pruning_meta_read.is_in_transitional_ibd_state() {
+            return false;
+        }
         let pruning_utxoset_position = pruning_meta_read.utxoset_position().unwrap();
         drop(pruning_point_read);
         drop(pruning_meta_read);
@@ -166,10 +169,6 @@ impl PruningProcessor {
                 return false;
             }
         }
-        // The following two checks are implicitly checked in advance_pruning_utxoset, and hence can theoretically
-        // be skipped if that function was called. As these checks are cheap, we  perform them regardless
-        // as to not complicate the logic.
-
         // If the latest pruning point is the result of an IBD catchup, it is guaranteed that the headers selected tip
         // is pruning_depth on top of it
         // but crucially it is not guaranteed *virtual* is of sufficient depth above it
@@ -178,14 +177,6 @@ impl PruningProcessor {
         if !self.confirm_pruning_depth_below_virtual(pruning_point) {
             return false;
         }
-        let pruning_meta_read = self.pruning_meta_stores.read();
-
-        // don't prune if in a transitional ibd state.
-        if pruning_meta_read.is_in_transitional_ibd_state() {
-            return false;
-        }
-
-        drop(pruning_meta_read);
         trace!(
             "retention_checkpoint: {:?} | retention_period_root: {} | pruning_point: {}",
             retention_checkpoint, retention_period_root, pruning_point
@@ -276,7 +267,7 @@ impl PruningProcessor {
         }
 
         // A QuHash commitment also depends on the retained queue, not just the live UTXO set.
-        // TODO(QuHash): Verify the pruning-point UTXO set against its queue using the snapshot verifier.
+        // TODO(QuHash): Verify the retained queue against the header and compare its live entries with the pruning-point UTXO set.
         if self.config.enable_sanity_checks && self.config.block_version() == BLOCK_VERSION {
             info!("Performing a sanity check that the new UTXO set has the expected UTXO commitment");
             self.assert_utxo_commitment(new_pruning_point);
@@ -437,17 +428,21 @@ impl PruningProcessor {
             }
 
             // Keep the retention root's entire head frame, even if its cursor skips a prefix.
-            // TODO(QuHash): During migration, check whether the retention root has a queue.
-            let active_frame_write = (self.config.block_version() == BLOCK_VERSION_PQ).then(|| {
-                let first_seq = self.block_queue_store.block_cursor(retention_period_root).unwrap().first_seq();
+            // Catch-up may choose a retention root before the imported point with only a header.
+            let active_frame_write = if self.config.block_version() == BLOCK_VERSION_PQ
+                && let Some(cursor) = self.block_queue_store.block_cursor(retention_period_root).optional().unwrap()
+            {
+                let first_seq = cursor.first_seq();
                 let mut active = self.active_frame_store.write();
                 active.prune_below(&mut batch, first_seq).unwrap();
                 // The RocksDB store scans the bounded frame cache once under the pruning lock. Even the smallest
                 // frame costs three units, so a 100 MiB budget at 49 bytes per unit bounds the scan to ~713k keys.
                 // TODO(QuHash): Evaluate segmented pruning to limit worst-case lock time.
                 self.frame_data_store.prune_below(&mut batch, first_seq).unwrap();
-                active
-            });
+                Some(active)
+            } else {
+                None
+            };
 
             // Flush the batch to the DB
             self.db.write(batch).unwrap();

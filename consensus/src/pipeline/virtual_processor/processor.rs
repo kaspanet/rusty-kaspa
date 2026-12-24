@@ -331,8 +331,14 @@ impl VirtualStateProcessor {
     }
 
     fn resolve_virtual(self: &Arc<Self>) {
-        let pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
         let virtual_read = self.virtual_stores.upgradable_read();
+        // Lock virtual before checking the IBD state. Otherwise catch-up could replace the sink
+        // between the check and resolution, leaving a queued relay task without a sink cursor.
+        // TODO(QuHash): Decide whether to keep this check here or gate virtual processing earlier.
+        if self.pruning_meta_stores.read().is_in_transitional_ibd_state() {
+            return;
+        }
+        let pruning_point = self.pruning_point_store.read().pruning_point().unwrap();
         let prev_state = virtual_read.state.get().unwrap();
         let finality_point = self.virtual_finality_point(&prev_state.ghostdag_data, pruning_point);
 
