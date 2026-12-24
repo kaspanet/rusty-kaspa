@@ -7,7 +7,7 @@ use kaspa_consensus_core::KType;
 use kaspa_database::prelude::{StoreError, StoreResult};
 use rocksdb::WriteBatch;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "baseline-debugging"))]
 use super::records::{LeafScore, collect_scores};
 use super::records::{NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
@@ -38,7 +38,7 @@ pub trait UmcTreeStoreReader<T: Clone, S: Score> {
 
     /// All leaf scores of a published state in leaf order; costs O(n). An unknown
     /// version is a `DataInconsistency` error, never an empty vector.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "baseline-debugging"))]
     fn scores(&self, k: KType, version: u64) -> StoreResult<Vec<LeafScore<T, S>>> {
         let Some(metadata) = self.metadata(k, version)? else {
             return Err(StoreError::DataInconsistency(format!("unknown umc version {version} (k {k})")));

@@ -12,6 +12,8 @@ use kaspa_database::prelude::StoreError;
 use kaspa_hashes::{BlockHash, Hash};
 use num_traits::Zero;
 
+#[cfg(feature = "baseline-debugging")]
+use crate::processes::dagknight::DagknightCounters;
 use crate::{
     model::{
         services::reachability::{MTReachabilityService, ReachabilityService},
@@ -43,6 +45,9 @@ pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone
     store: Arc<UmcTreeStores<Hash, SignedWork>>,
     /// Work the root minimum may fall short of.
     deficit: SignedWork,
+    /// Where the applied-arrival counter is recorded, when enabled.
+    #[cfg(feature = "baseline-debugging")]
+    counters: Option<Arc<DagknightCounters>>,
 }
 
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R> {
@@ -53,7 +58,21 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         store: Arc<UmcTreeStores<Hash, SignedWork>>,
         deficit: SignedWork,
     ) -> Self {
-        Self { headers_store, reachability_service, store, deficit }
+        Self {
+            headers_store,
+            reachability_service,
+            store,
+            deficit,
+            #[cfg(feature = "baseline-debugging")]
+            counters: None,
+        }
+    }
+
+    /// Records the applied-arrival counter of each vote into `counters`.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn with_counters(mut self, counters: Arc<DagknightCounters>) -> Self {
+        self.counters = Some(counters);
+        self
     }
 
     /// The vote's arrival run, oldest first: the virtual mergeset's blues
@@ -113,6 +132,11 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let subgroup_key = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
         let resume = self.speculative_resume(tree, &subgroup_key, sp, events, committed);
+        #[cfg(feature = "baseline-debugging")]
+        if let Some(counters) = &self.counters {
+            counters.record_speculative_stats(resume.run.len() as u64, resume.extends != committed);
+        }
+
         if resume.run.is_empty() {
             // The subgroup's previous run already carries this vote's arrivals while the view's content key is not registered: the state the entry points at answers, and nothing publishes.
             let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("speculative qualification read failed");

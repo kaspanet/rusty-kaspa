@@ -516,6 +516,27 @@ fn print_stats(src_consensus: &Consensus, hashes: &[Hash], delay: f64, bps: f64,
         snapshot.total_voting_blocks,
         snapshot.avg_voting_blocks_per_call(),
     );
+    #[cfg(feature = "baseline-debugging")]
+    info!(
+        "[UMC tree vote baseline] baseline_accepted_tree_rejected={} ({:.2}%), \
+          baseline_rejected_tree_accepted={} ({:.2}%)",
+        snapshot.baseline_accepted_tree_rejected,
+        snapshot.baseline_accepted_tree_rejected_percentage(),
+        snapshot.baseline_rejected_tree_accepted,
+        snapshot.baseline_rejected_tree_accepted_percentage(),
+    );
+    #[cfg(feature = "baseline-debugging")]
+    info!(
+        "[UMC speculative] total_calls={}, from_speculative={}, from_committed={}, hit_rate={:.1}%, \
+          estimated_effort_saved={}, estimated_effort_total={}, effort_saved={:.1}%",
+        snapshot.total_calls,
+        snapshot.total_from_speculative,
+        snapshot.total_from_committed,
+        snapshot.speculative_hit_rate(),
+        snapshot.total_zone_blocks - snapshot.total_applied_blocks,
+        snapshot.total_zone_blocks,
+        snapshot.effort_saved(),
+    );
     num_txs
 }
 

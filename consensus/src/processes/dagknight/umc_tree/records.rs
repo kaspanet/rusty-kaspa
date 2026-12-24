@@ -11,7 +11,7 @@ use num_traits::Zero;
 use zerocopy::byteorder::big_endian::{I64, U16, U64};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "baseline-debugging"))]
 use kaspa_database::prelude::StoreResult;
 use kaspa_hashes::Hash;
 use kaspa_math::Uint192;
@@ -432,7 +432,7 @@ pub(crate) fn min_opt<S: Score>(a: Option<S>, b: Option<S>) -> Option<S> {
 /// node's pending addition down to its leaves. An absent root yields an empty vector.
 /// `load` supplies an owned record per reference; a missing or failing load aborts
 /// the walk with its error.
-#[cfg(test)]
+#[cfg(any(test, feature = "baseline-debugging"))]
 pub fn collect_scores<T: Clone, S: Score>(
     root: Option<NodeRef>,
     mut load: impl FnMut(NodeRef) -> StoreResult<NodeRecord<T, S>>,

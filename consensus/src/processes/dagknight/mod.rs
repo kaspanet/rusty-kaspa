@@ -16,7 +16,7 @@ pub mod rank_search;
 pub mod stores;
 pub mod tie_breaking;
 pub mod topology_iterator;
-#[cfg(test)]
+#[cfg(any(test, feature = "baseline-debugging"))]
 mod umc_baseline;
 pub mod umc_tree;
 mod umc_tree_voter;
@@ -40,12 +40,45 @@ pub struct DagknightCounters {
     total_calls: AtomicU64,
     /// Total voting blocks (blues + reds, excluding grays) across all voting calls
     total_voting_blocks: AtomicU64,
+    /// Total voting blocks the tree votes actually applied, beyond what the resumed speculative states already covered
+    #[cfg(feature = "baseline-debugging")]
+    total_applied_blocks: AtomicU64,
+    /// Total voting blocks of the voted zones, the effort a from-scratch vote would spend
+    #[cfg(feature = "baseline-debugging")]
+    total_zone_blocks: AtomicU64,
+    /// Votes answered from or extended on the side's published speculative state
+    #[cfg(feature = "baseline-debugging")]
+    total_from_speculative: AtomicU64,
+    /// Votes rebuilt from the selected parent's committed state
+    #[cfg(feature = "baseline-debugging")]
+    total_from_committed: AtomicU64,
+    /// Baseline accepted, tree rejected
+    #[cfg(feature = "baseline-debugging")]
+    baseline_accepted_tree_rejected: AtomicU64,
+    /// Baseline rejected, tree accepted
+    #[cfg(feature = "baseline-debugging")]
+    baseline_rejected_tree_accepted: AtomicU64,
 }
 
 impl DagknightCounters {
     /// A counters struct with every counter at zero.
     pub fn new() -> Self {
-        Self { total_calls: AtomicU64::new(0), total_voting_blocks: AtomicU64::new(0) }
+        Self {
+            total_calls: AtomicU64::new(0),
+            total_voting_blocks: AtomicU64::new(0),
+            #[cfg(feature = "baseline-debugging")]
+            total_applied_blocks: AtomicU64::new(0),
+            #[cfg(feature = "baseline-debugging")]
+            total_zone_blocks: AtomicU64::new(0),
+            #[cfg(feature = "baseline-debugging")]
+            total_from_speculative: AtomicU64::new(0),
+            #[cfg(feature = "baseline-debugging")]
+            total_from_committed: AtomicU64::new(0),
+            #[cfg(feature = "baseline-debugging")]
+            baseline_accepted_tree_rejected: AtomicU64::new(0),
+            #[cfg(feature = "baseline-debugging")]
+            baseline_rejected_tree_accepted: AtomicU64::new(0),
+        }
     }
 
     /// Record voting performance statistics from a single vote.
@@ -54,11 +87,54 @@ impl DagknightCounters {
         self.total_voting_blocks.fetch_add(voting_blocks, Ordering::Relaxed);
     }
 
+    /// Record how much of a vote's run the tree actually applied (the arrivals beyond what the resumed speculative state already covered) and whether the run resumed the side's published speculative state or rebuilt from the committed anchor.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn record_speculative_stats(&self, applied_blocks: u64, from_speculative: bool) {
+        self.total_applied_blocks.fetch_add(applied_blocks, Ordering::Relaxed);
+        if from_speculative {
+            self.total_from_speculative.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.total_from_committed.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Record the voted zone's voting blocks: the effort a from-scratch vote would spend on it.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn record_zone_blocks(&self, zone_blocks: u64) {
+        self.total_zone_blocks.fetch_add(zone_blocks, Ordering::Relaxed);
+    }
+
+    /// Record a directional disagreement between the baseline and the tree vote.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn record_baseline_disagreement(&self, baseline_accepted: bool, tree_accepted: bool) {
+        match (baseline_accepted, tree_accepted) {
+            (true, false) => {
+                self.baseline_accepted_tree_rejected.fetch_add(1, Ordering::Relaxed);
+            }
+            (false, true) => {
+                self.baseline_rejected_tree_accepted.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {} // agreement — no-op
+        }
+    }
+
     /// Take a point-in-time snapshot of all counters.
     pub fn snapshot(&self) -> DagknightCountersSnapshot {
         DagknightCountersSnapshot {
             total_calls: self.total_calls.load(Ordering::Relaxed),
             total_voting_blocks: self.total_voting_blocks.load(Ordering::Relaxed),
+            #[cfg(feature = "baseline-debugging")]
+            total_applied_blocks: self.total_applied_blocks.load(Ordering::Relaxed),
+            #[cfg(feature = "baseline-debugging")]
+            total_zone_blocks: self.total_zone_blocks.load(Ordering::Relaxed),
+            #[cfg(feature = "baseline-debugging")]
+            total_from_speculative: self.total_from_speculative.load(Ordering::Relaxed),
+            #[cfg(feature = "baseline-debugging")]
+            total_from_committed: self.total_from_committed.load(Ordering::Relaxed),
+            #[cfg(feature = "baseline-debugging")]
+            baseline_accepted_tree_rejected: self.baseline_accepted_tree_rejected.load(Ordering::Relaxed),
+            #[cfg(feature = "baseline-debugging")]
+            baseline_rejected_tree_accepted: self.baseline_rejected_tree_accepted.load(Ordering::Relaxed),
         }
     }
 }
@@ -68,11 +144,58 @@ impl DagknightCounters {
 pub struct DagknightCountersSnapshot {
     pub total_calls: u64,
     pub total_voting_blocks: u64,
+    /// Voting blocks the tree votes actually applied
+    #[cfg(feature = "baseline-debugging")]
+    pub total_applied_blocks: u64,
+    /// Voting blocks of the voted zones, the effort a from-scratch vote would spend
+    #[cfg(feature = "baseline-debugging")]
+    pub total_zone_blocks: u64,
+    /// Votes answered from or extended on the side's published speculative state
+    #[cfg(feature = "baseline-debugging")]
+    pub total_from_speculative: u64,
+    /// Votes rebuilt from the selected parent's committed state
+    #[cfg(feature = "baseline-debugging")]
+    pub total_from_committed: u64,
+    /// Calls where the baseline accepted and the tree rejected
+    #[cfg(feature = "baseline-debugging")]
+    pub baseline_accepted_tree_rejected: u64,
+    /// Calls where the baseline rejected and the tree accepted
+    #[cfg(feature = "baseline-debugging")]
+    pub baseline_rejected_tree_accepted: u64,
 }
 
 impl DagknightCountersSnapshot {
     /// Average voting blocks per voting call.
     pub fn avg_voting_blocks_per_call(&self) -> f64 {
         if self.total_calls == 0 { 0.0 } else { self.total_voting_blocks as f64 / self.total_calls as f64 }
+    }
+
+    /// Share of the votes answered from the side's published speculative state, in percent.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn speculative_hit_rate(&self) -> f64 {
+        let total = self.total_from_speculative + self.total_from_committed;
+        if total == 0 { 0.0 } else { 100.0 * self.total_from_speculative as f64 / total as f64 }
+    }
+
+    /// Estimated share of the zone effort the persisted states (committed chain plus speculative runs) saved the votes from applying, in percent.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn effort_saved(&self) -> f64 {
+        if self.total_zone_blocks == 0 {
+            0.0
+        } else {
+            100.0 * (self.total_zone_blocks - self.total_applied_blocks) as f64 / self.total_zone_blocks as f64
+        }
+    }
+
+    /// Percentage of calls where the baseline accepted and the tree rejected.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn baseline_accepted_tree_rejected_percentage(&self) -> f64 {
+        if self.total_calls == 0 { 0.0 } else { self.baseline_accepted_tree_rejected as f64 / self.total_calls as f64 * 100.0 }
+    }
+
+    /// Percentage of calls where the baseline rejected and the tree accepted.
+    #[cfg(feature = "baseline-debugging")]
+    pub fn baseline_rejected_tree_accepted_percentage(&self) -> f64 {
+        if self.total_calls == 0 { 0.0 } else { self.baseline_rejected_tree_accepted as f64 / self.total_calls as f64 * 100.0 }
     }
 }
