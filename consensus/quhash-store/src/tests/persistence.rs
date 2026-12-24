@@ -229,3 +229,21 @@ fn active_frames_and_spends_reopen_together() {
     assert_eq!(active.active_tail(1).unwrap(), child.cursor.tail_hash);
     assert!(DbSpendSetStore::new(db).is_spent(&digest(7)).unwrap());
 }
+
+#[test]
+fn clear_spend_markers_in_batch() {
+    let dir = get_kaspa_tempdir();
+    let db = open_spend_db(dir.path(), true);
+    let mut spends = DbSpendSetStore::new(db.clone());
+
+    let mut batch = WriteBatch::default();
+    let markers = [digest(0), digest(127), digest(255)];
+    spends.apply_spends(&mut batch, SpendDiff { added: markers.into_iter().collect(), ..Default::default() }).unwrap();
+    db.write(batch).unwrap();
+
+    let mut batch = WriteBatch::default();
+    spends.clear_batch(&mut batch);
+    assert!(spends.is_spent_batch(&markers).all(Result::unwrap));
+    db.write(batch).unwrap();
+    assert!(!spends.is_spent_batch(&markers).any(Result::unwrap));
+}

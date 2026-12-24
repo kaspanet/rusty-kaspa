@@ -16,6 +16,10 @@ impl DbBlockQueueStore {
     pub fn new(db: Arc<DB>, cache_policy: CachePolicy) -> Self {
         Self { access: CachedDbAccess::new(db, cache_policy, DatabaseStorePrefixes::QuHashBlockQueue.into()) }
     }
+
+    pub fn clear_batch(&self, batch: &mut WriteBatch) -> StoreResult<()> {
+        self.access.delete_all(BatchDbWriter::new(batch))
+    }
 }
 
 impl BlockQueueStore for DbBlockQueueStore {

@@ -33,6 +33,12 @@ impl DbSpendSetStore {
         Self { db }
     }
 
+    /// Reset the old sink's markers when starting a new pruning-point import.
+    pub fn clear_batch(&mut self, batch: &mut WriteBatch) {
+        // The upper bound is exclusive and sorts after every fixed-width digest.
+        batch.delete_range_cf(&self.cf(), &[][..], &[u8::MAX; Hash384::SIZE + 1][..]);
+    }
+
     fn cf(&self) -> Arc<BoundColumnFamily<'_>> {
         self.db.cf_handle(Self::CF_NAME).expect("SpendSet column family must be registered when opening the consensus database")
     }
