@@ -311,10 +311,13 @@ fn compile(p: &Prog, debug: bool) -> (Vec<u8>, Vec<String>, usize) {
                 push_data(&mut s, &[0; 31]);
                 s.push(OpCat);
             }
-            Ins::Check(_, _, label) => match debug {
-                true => fail(&mut s, label),
-                false => s.push(OpEqualVerify),
-            },
+            Ins::Check(_, _, label) => {
+                if debug {
+                    fail(&mut s, label)
+                } else {
+                    s.push(OpEqualVerify)
+                }
+            }
             Ins::Checkpoint(v, label) => {
                 push_data(&mut s, &p.val[*v]);
                 fail(&mut s, label);

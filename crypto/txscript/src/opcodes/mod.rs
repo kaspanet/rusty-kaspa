@@ -1653,9 +1653,10 @@ opcode_list! {
             return fail(format!("{} bytes of siblings for {steps} steps of {n} bytes", data.len()));
         }
         if !prefix.is_empty() {
-            let (need, fits) = match tree {
-                true => (8, index <= u32::MAX as u64 && steps <= u32::MAX as usize),
-                false => (4, index.saturating_add(steps as u64) <= 1 << 32),
+            let (need, fits) = if tree {
+                (8, index <= u32::MAX as u64 && steps <= u32::MAX as usize)
+            } else {
+                (4, index.saturating_add(steps as u64) <= 1 << 32)
             };
             if prefix.len() < need || !fits {
                 return fail(format!("hash chain prefix of {} bytes cannot hold addresses from {index} over {steps} steps", prefix.len()));
@@ -1667,26 +1668,24 @@ opcode_list! {
         let mut x = x.to_vec();
         let p = prefix.len();
         for k in 0..steps {
-            x = match tree {
-                true => {
-                    if p > 0 {
-                        prefix[p - 8..p - 4].copy_from_slice(&(k as u32 + 1).to_be_bytes());
-                        prefix[p - 4..].copy_from_slice(&(index.checked_shr(k as u32 + 1).unwrap_or(0) as u32).to_be_bytes());
-                    }
-                    let sibling = &data[k * n..(k + 1) * n];
-                    match k < 64 && (index >> k) & 1 == 1 {
-                        true => hash.hash([&prefix, sibling, &x]),
-                        false => hash.hash([&prefix, &x, sibling]),
-                    }
+            let digest = if tree {
+                if p > 0 {
+                    prefix[p - 8..p - 4].copy_from_slice(&(k as u32 + 1).to_be_bytes());
+                    prefix[p - 4..].copy_from_slice(&(index.checked_shr(k as u32 + 1).unwrap_or(0) as u32).to_be_bytes());
                 }
-                false => {
-                    if p > 0 {
-                        prefix[p - 4..].copy_from_slice(&((index + k as u64) as u32).to_be_bytes());
-                    }
-                    hash.hash([&prefix, &x, &[]])
+                let sibling = &data[k * n..(k + 1) * n];
+                if k < 64 && (index >> k) & 1 == 1 {
+                    hash.hash([&prefix, sibling, &x])
+                } else {
+                    hash.hash([&prefix, &x, sibling])
                 }
-            }[..n]
-                .to_vec();
+            } else {
+                if p > 0 {
+                    prefix[p - 4..].copy_from_slice(&((index + k as u64) as u32).to_be_bytes());
+                }
+                hash.hash([&prefix, &x, &[]])
+            };
+            x = digest[..n].to_vec();
         }
         vm.dstack.push(x.into())
     }

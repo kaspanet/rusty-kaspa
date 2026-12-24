@@ -406,9 +406,8 @@ mod tests {
             let pairs: &[(usize, usize)] = if small { &[(1, 1), (2, 2), (6, 6), (1, 6), (6, 2)] } else { &[(1, 1), (2, 2), (1, 2)] };
             for i in 0..if small { 60 } else { 12 } {
                 for &(da, db) in pairs {
-                    let mut pick = |k: usize, d: usize| match i < 9 {
-                        true => encode(p, &vec![edges[k % 3].clone(); d]),
-                        false => random_element(&mut rng, p, d),
+                    let mut pick = |k: usize, d: usize| {
+                        if i < 9 { encode(p, &vec![edges[k % 3].clone(); d]) } else { random_element(&mut rng, p, d) }
                     };
                     let (a, b) = (pick(i / 3, da), pick(i, db));
                     for op in [FieldOp::Add, FieldOp::Sub, FieldOp::Mul] {

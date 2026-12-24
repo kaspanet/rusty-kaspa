@@ -178,9 +178,10 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
                 push(&mut s, &data);
                 let index: u32 = rng.r#gen();
                 push(&mut s, &index.to_le_bytes()[..rng.gen_range(0..5)]);
-                match rng.gen_bool(0.9) {
-                    true => push(&mut s, &(steps as u32).to_le_bytes()[..2]),
-                    false => push(&mut s, &[0xff, 0xff, 0x0f]),
+                if rng.gen_bool(0.9) {
+                    push(&mut s, &(steps as u32).to_le_bytes()[..2])
+                } else {
+                    push(&mut s, &[0xff, 0xff, 0x0f])
                 }
                 s.push([OpFalse, Op1, Op2, Op3, Op4, Op1Negate][rng.gen_range(0..6)]);
                 s.push(OpHashChain);
