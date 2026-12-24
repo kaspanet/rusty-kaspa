@@ -8,8 +8,9 @@ use std::thread::JoinHandle;
 use super::miner::{LaneProducer, Miner, MinerOptions, NativeLaneProducer};
 
 use kaspa_consensus::config::Config;
-use kaspa_consensus::consensus::Consensus;
+use kaspa_consensus::consensus::{Consensus, factory::configure_consensus_db};
 use kaspa_consensus_core::block::Block;
+use kaspa_consensus_core::constants::BLOCK_VERSION_PQ;
 use kaspa_database::prelude::ConnBuilder;
 use kaspa_database::utils::DbLifetime;
 use kaspa_database::{create_permanent_db, create_temp_db};
@@ -99,6 +100,9 @@ impl KaspaNetworkSimulator {
             }
             if let Some(rocksdb_mem_budget) = rocksdb_mem_budget {
                 builder = builder.with_mem_budget(rocksdb_mem_budget);
+            }
+            if self.config.block_version() == BLOCK_VERSION_PQ {
+                builder = configure_consensus_db(builder, true);
             }
             let (lifetime, db) = match (i == 0, &self.output_dir, rocksdb_stats, rocksdb_stats_period_sec) {
                 (true, Some(dir), true, Some(rocksdb_stats_period_sec)) => {

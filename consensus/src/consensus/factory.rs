@@ -272,7 +272,7 @@ pub struct Factory {
 
 /// Every v8 consensus DB includes SpendSet, even while MuHash is active. A staging
 /// DB is new even though it skips genesis. Never recreate a missing family on restart.
-pub(crate) fn configure_consensus_db<P, S>(builder: ConnBuilder<P, false, S, i32>, is_new: bool) -> ConnBuilder<P, false, S, i32> {
+pub fn configure_consensus_db<P, S>(builder: ConnBuilder<P, false, S, i32>, is_new: bool) -> ConnBuilder<P, false, S, i32> {
     builder
         .with_column_family(SpendSetStore::CF_NAME, SpendSetStore::configure_cf)
         .with_create_if_missing(is_new)

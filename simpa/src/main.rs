@@ -171,10 +171,11 @@ fn main() {
     // Print package name and version
     info!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
 
-    main_impl(args);
+    let params = if args.testnet11 { SIMNET_PARAMS } else { DEVNET_PARAMS };
+    main_impl(args, params);
 }
 
-fn main_impl(mut args: Args) {
+fn main_impl(mut args: Args, mut params: Params) {
     let rt = tokio::runtime::Runtime::new().unwrap();
 
     let stop_perf_monitor = args.perf_metrics.then(|| {
@@ -206,7 +207,6 @@ fn main_impl(mut args: Args) {
         );
     }
     args.bps = if args.testnet11 { TenBps::bps() as f64 } else { args.bps };
-    let mut params = if args.testnet11 { SIMNET_PARAMS } else { DEVNET_PARAMS };
     params.crescendo_activation = ForkActivation::always();
     params.coinbase_maturity = 200;
     params.storage_mass_parameter = 10_000;
@@ -279,6 +279,15 @@ fn main_impl(mut args: Args) {
                 args.long_payload,
             )
             .run(until);
+        #[cfg(test)]
+        if args.test_pruning {
+            // Shutdown can interrupt the pruning-point commitment scan.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while consensus.pruning_point() == config.genesis.hash || !consensus.is_pruning_stable().unwrap() {
+                assert!(std::time::Instant::now() < deadline, "pruning did not advance and settle");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         consensus.shutdown(handles);
         (consensus, lifetime)
     };
@@ -574,6 +583,7 @@ mod tests {
         kaspa_core::log::try_init_logger(&args.log_level);
         // As we log the panic, we want to set it up after the logger
         kaspa_core::panic::configure_panic();
-        main_impl(args);
+        let params = Params { pq_activation: ForkActivation::always(), ..SIMNET_PARAMS };
+        main_impl(args, params);
     }
 }
