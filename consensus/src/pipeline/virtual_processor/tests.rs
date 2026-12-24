@@ -709,15 +709,131 @@ fn quhash_restart_checks_the_sink_commitment() {
     TestConsensus::with_db(db, &config, async_channel::unbounded().0);
 }
 
-#[test]
-fn quhash_rejects_catchup_before_replacing_virtual() {
-    let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
-    let consensus = TestConsensus::new(&config);
-    let candidate = 1.into();
-    assert!(consensus.intrusive_pruning_point_store_writes(candidate, candidate, VecDeque::from([candidate])).is_err());
-    assert_eq!(consensus.pruning_point(), config.genesis.hash);
-    assert_eq!(consensus.get_sink(), config.genesis.hash);
-    assert!(!consensus.is_consensus_in_transitional_ibd_state());
+#[tokio::test]
+async fn quhash_restarts_and_retries_pruning_point_virtual_installation() {
+    use crate::model::stores::{
+        pruning::PruningStoreReader,
+        virtual_state::{UtxoCommitment, VirtualStateStoreReader},
+    };
+    use kaspa_consensus_core::errors::{consensus::ConsensusError, pruning::PruningImportError};
+    use kaspa_quhash::wire::{encode_link, encode_metadata};
+
+    let config = ConfigBuilder::new(TESTNET14_PARAMS).skip_proof_of_work().build();
+    let (_lifetime, db) = TestConsensus::create_temp_db();
+    let mut ctx = TestContext::new(TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0));
+    for _ in 0..3 {
+        ctx.build_block_template_row(0..1).validate_and_insert_row().await.assert_valid_utxo_tip();
+    }
+
+    // The pruning-point header commits to these UTXOs, before applying its own coinbase.
+    let pruning_utxos = ctx.consensus.get_virtual_utxos(None, 100, false);
+    assert!(!pruning_utxos.is_empty());
+    ctx.build_block_template_row(0..1).validate_and_insert_row().await.assert_valid_utxo_tip();
+    let pruning_point = ctx.consensus.get_sink();
+    let expected_utxos = ctx.consensus.get_virtual_utxos(None, 100, false);
+    assert_ne!(pruning_utxos, expected_utxos);
+    let expected_state = ctx.consensus.virtual_stores.read().state.get().unwrap();
+    let cursor = ctx.consensus.block_queue_store.block_cursor(pruning_point).unwrap();
+    let tail = ctx.consensus.active_frame_store.read().active_tail(cursor.next_seq - 1).unwrap();
+
+    let advance_from_genesis = || {
+        ctx.consensus.intrusive_pruning_point_store_writes(
+            config.genesis.hash,
+            pruning_point,
+            pruning_point,
+            VecDeque::from([pruning_point]),
+        )
+    };
+    // A target that virtual already processed no longer needs pruning catch-up.
+    assert!(matches!(advance_from_genesis(), Err(ConsensusError::PruningPointAlreadyUtxoValid)));
+    assert_eq!(ctx.consensus.pruning_point_store.read().pruning_point().unwrap(), config.genesis.hash);
+    assert_eq!(ctx.consensus.block_queue_store.block_cursor(pruning_point).unwrap(), cursor);
+
+    // Simulate the same target before virtual has validated its body.
+    let mut batch = rocksdb::WriteBatch::default();
+    ctx.consensus.statuses_store.write().set_batch(&mut batch, pruning_point, BlockStatus::StatusUTXOPendingVerification).unwrap();
+    ctx.consensus.block_queue_store.delete_batch(&mut batch, pruning_point).unwrap();
+    db.write(batch).unwrap();
+    advance_from_genesis().unwrap();
+    // A second writer validated the same path before the first committed.
+    assert!(matches!(advance_from_genesis(), Err(ConsensusError::UnexpectedPruningPoint)));
+    assert_eq!(ctx.consensus.pruning_point_store.read().pruning_point_index().unwrap(), 1);
+    drop(ctx);
+
+    let config = config.to_builder().skip_adding_genesis().build();
+    let reopen = || TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
+    let consensus = reopen();
+    assert!(!consensus.is_pruning_smt_stable());
+    assert!(!consensus.is_pruning_utxoset_stable());
+    let placeholder = consensus.virtual_stores.read().state.get().unwrap();
+    assert_eq!(placeholder.parents, [pruning_point]);
+    assert_eq!(consensus.get_sink(), pruning_point);
+    assert!(matches!(placeholder.utxo_commitment, UtxoCommitment::QuHash(hash) if hash == Hash::default()));
+    assert!(consensus.block_queue_store.block_cursor(pruning_point).optional().unwrap().is_none());
+    assert!(matches!(
+        consensus.virtual_processor().import_quhash_pruning_point(pruning_point),
+        Err(PruningImportError::InvalidQuHash(_))
+    ));
+
+    // Reuse the retained frames to serve the exact opening of P. The SMT from
+    // the uninterrupted run is already in place.
+    consensus.set_pruning_smt_stable_flag(true);
+    let mut bytes = vec![];
+    for seq in (cursor.first_seq()..cursor.next_seq).rev() {
+        let hash = consensus.active_frame_store.read().active_tail(seq).unwrap();
+        let frame = consensus.frame_data_store.frame(seq, hash).unwrap();
+        bytes.extend_from_slice(&encode_link(&frame));
+        bytes.extend_from_slice(frame.event_bytes());
+    }
+    let mut import = consensus.open_quhash_import(pruning_point).unwrap();
+    assert!(consensus.open_quhash_import(pruning_point).is_err());
+    import.begin_queue(&encode_metadata(&cursor)).unwrap();
+    import.append_queue(&bytes).unwrap();
+    assert_eq!(import.begin_utxo_range(), Some(0..128));
+    import.append_utxos(&pruning_utxos).unwrap();
+    import.end_utxo_range().unwrap();
+    drop(import);
+
+    // Simulate interruption between installation and the index reset.
+    let imported = Cursor { next_seq: cursor.frame_count, ..cursor };
+    let mut batch = rocksdb::WriteBatch::default();
+    consensus.block_queue_store.insert_batch(&mut batch, pruning_point, imported).unwrap();
+    db.write(batch).unwrap();
+
+    consensus.virtual_processor().import_quhash_pruning_point(pruning_point).unwrap();
+    assert!(!consensus.is_pruning_utxoset_stable());
+    drop(consensus);
+
+    // A crash after installation but before publication must allow the same state to be installed again.
+    let consensus = reopen();
+    assert!(consensus.is_pruning_smt_stable());
+    assert!(!consensus.is_pruning_utxoset_stable());
+    let mut import = consensus.open_quhash_import(pruning_point).unwrap();
+    assert_eq!(import.queue_start(), None);
+    assert_eq!(import.begin_utxo_range(), None);
+    let reset = std::cell::Cell::new(false);
+    import
+        .finish(&|| {
+            assert!(!consensus.is_pruning_utxoset_stable());
+            assert_eq!(consensus.get_virtual_utxos(None, 100, false), expected_utxos);
+            reset.set(true);
+        })
+        .unwrap();
+    assert!(reset.get());
+    assert!(consensus.is_pruning_utxoset_stable());
+    let installed_state = consensus.virtual_stores.read().state.get().unwrap();
+    assert_eq!(installed_state.utxo_commitment.hash(), expected_state.utxo_commitment.hash());
+    assert_eq!(installed_state.seq_commit, expected_state.seq_commit);
+    assert_eq!(consensus.get_virtual_utxos(None, 100, false), expected_utxos);
+    assert_eq!(consensus.block_status(pruning_point), BlockStatus::StatusUTXOValid);
+    assert_eq!(consensus.pruning_meta_stores.read().utxoset_position().unwrap(), pruning_point);
+    assert_eq!(consensus.active_frame_store.read().active_tail(imported.next_seq - 1).unwrap(), tail);
+
+    drop(consensus);
+    let consensus = reopen();
+    assert!(consensus.is_pruning_utxoset_stable());
+    assert_eq!(consensus.pruning_point_store.read().pruning_point().unwrap(), pruning_point);
+    assert_eq!(consensus.get_virtual_utxos(None, 100, false), expected_utxos);
 }
 
 #[cfg(feature = "devnet-prealloc")]

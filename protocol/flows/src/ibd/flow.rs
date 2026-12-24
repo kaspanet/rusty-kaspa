@@ -9,6 +9,7 @@ use kaspa_consensus_core::{
     BlockHashSet,
     api::BlockValidationFuture,
     block::Block,
+    errors::consensus::ConsensusError,
     header::Header,
     pruning::{PruningPointsList, PruningProofMetadata},
     trusted::TrustedBlock,
@@ -203,7 +204,9 @@ impl IbdFlow {
                         self.sync_new_utxo_set(&session, pruning_point).await?;
                         // Note that pruning of old data will only occur once virtual has caught up sufficiently far
                     }
-
+                    Err(ProtocolError::ConsensusError(ConsensusError::PruningPointAlreadyUtxoValid)) => {
+                        info!("Pruning point {} already validated, syncing block bodies", negotiation_output.syncer_pruning_point);
+                    }
                     Err(e) => {
                         warn!("IBD catchup from peer {} was unsuccessful ({})", self.router, e);
                         return Err(e);
