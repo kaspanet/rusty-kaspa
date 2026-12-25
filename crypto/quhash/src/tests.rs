@@ -44,6 +44,22 @@ fn record_and_initial_cursor_vectors() {
 }
 
 #[test]
+fn bucket_histogram_finds_first_nonempty_bucket() {
+    let mut histogram = BucketHistogram::default();
+    let first = Bucket::from_byte(0);
+    let last = Bucket::from_byte(255);
+    histogram.increment(first);
+    histogram.increment(last);
+    assert_eq!(histogram.first_nonempty_bucket(), Some(0));
+    assert!(histogram.try_decrement(first));
+    assert!(!histogram.try_decrement(first));
+    assert_eq!(histogram.first_nonempty_bucket(), Some(127));
+    assert!(histogram.try_decrement(last));
+    assert_eq!(histogram.first_nonempty_bucket(), None);
+    assert!(histogram.is_empty());
+}
+
+#[test]
 fn event_tag_commits_to_outpoint_prefix_and_kind() {
     let digest = record(0);
     for first in 0..=u8::MAX {
@@ -53,7 +69,7 @@ fn event_tag_commits_to_outpoint_prefix_and_kind() {
         for (event, kind, sign) in [(Event::create(id, digest), EventKind::Create, 1), (Event::spend(id, digest), EventKind::Spend, 0)]
         {
             assert_eq!(event.kind(), kind);
-            assert_eq!(event.bucket(), first >> 1);
+            assert_eq!(event.bucket().index(), usize::from(first >> 1));
             let mut state = hasher(PAGE);
             state.write_len(1).update(&[(first & 0xfe) | sign]).update(digest.as_bytes());
             assert_eq!(page_hash(&[event]), finalize(&state));

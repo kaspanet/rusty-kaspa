@@ -2,6 +2,7 @@
 
 use crate::{
     consensus::{
+        quhash_import::ImportIndex,
         services::{ConsensusServices, DbParentsManager, DbPruningPointManager},
         storage::ConsensusStorage,
     },
@@ -13,6 +14,7 @@ use crate::{
             past_pruning_points::PastPruningPointsStoreReader,
             pruning::PruningStoreReader,
             pruning_samples::PruningSamplesStoreReader,
+            quhash::FrameDataStore as DbFrameDataStore,
             reachability::{DbReachabilityStore, ReachabilityStoreReader, StagingReachabilityStore},
             relations::StagingRelationsStore,
             selected_chain::{SelectedChainStore, SelectedChainStoreReader},
@@ -32,16 +34,18 @@ use kaspa_consensus_core::{
     blockhash::ORIGIN,
     blockstatus::BlockStatus::StatusHeaderOnly,
     config::Config,
-    constants::{BLOCK_VERSION, BLOCK_VERSION_PQ},
+    constants::BLOCK_VERSION_PQ,
+    network::NetworkType,
     pruning::{PruningPointProof, PruningPointTrustedData},
     trusted::ExternalGhostdagData,
     utxo::UtxoAccumulator,
 };
 use kaspa_consensusmanager::SessionLock;
 use kaspa_core::{debug, info, trace, warn};
-use kaspa_database::prelude::{BatchDbWriter, DB, MemoryWriter, StoreResultExt};
+use kaspa_database::prelude::{BatchDbWriter, CachePolicy, ConnBuilder, DB, MemoryWriter, StoreResultExt};
 use kaspa_hashes::{Hash, ZERO_HASH};
 use kaspa_muhash::MuHash;
+use kaspa_quhash::{Bucket, BucketHistogram, frame_root, link_frame};
 use kaspa_quhash_store::{ActiveFrameStore, BlockQueueStore, FrameDataStore};
 use kaspa_utils::iter::IterExtensions;
 use parking_lot::RwLockUpgradableReadGuard;
@@ -149,6 +153,9 @@ impl PruningProcessor {
         let retention_checkpoint = pruning_point_read.retention_checkpoint().unwrap();
         let retention_period_root = pruning_point_read.retention_period_root().unwrap();
         let pruning_meta_read = self.pruning_meta_stores.read();
+        if pruning_meta_read.is_in_transitional_ibd_state() {
+            return false;
+        }
         let pruning_utxoset_position = pruning_meta_read.utxoset_position().unwrap();
         drop(pruning_point_read);
         drop(pruning_meta_read);
@@ -166,10 +173,6 @@ impl PruningProcessor {
                 return false;
             }
         }
-        // The following two checks are implicitly checked in advance_pruning_utxoset, and hence can theoretically
-        // be skipped if that function was called. As these checks are cheap, we  perform them regardless
-        // as to not complicate the logic.
-
         // If the latest pruning point is the result of an IBD catchup, it is guaranteed that the headers selected tip
         // is pruning_depth on top of it
         // but crucially it is not guaranteed *virtual* is of sufficient depth above it
@@ -178,14 +181,6 @@ impl PruningProcessor {
         if !self.confirm_pruning_depth_below_virtual(pruning_point) {
             return false;
         }
-        let pruning_meta_read = self.pruning_meta_stores.read();
-
-        // don't prune if in a transitional ibd state.
-        if pruning_meta_read.is_in_transitional_ibd_state() {
-            return false;
-        }
-
-        drop(pruning_meta_read);
         trace!(
             "retention_checkpoint: {:?} | retention_period_root: {} | pruning_point: {}",
             retention_checkpoint, retention_period_root, pruning_point
@@ -275,11 +270,18 @@ impl PruningProcessor {
             drop(pruning_meta_write);
         }
 
-        // A QuHash commitment also depends on the retained queue, not just the live UTXO set.
-        // TODO(QuHash): Verify the pruning-point UTXO set against its queue using the snapshot verifier.
-        if self.config.enable_sanity_checks && self.config.block_version() == BLOCK_VERSION {
-            info!("Performing a sanity check that the new UTXO set has the expected UTXO commitment");
-            self.assert_utxo_commitment(new_pruning_point);
+        if self.config.enable_sanity_checks {
+            let net = self.config.net;
+            if self.config.block_version() < BLOCK_VERSION_PQ {
+                info!("Performing a sanity check that the new UTXO set has the expected UTXO commitment");
+                self.assert_utxo_commitment(new_pruning_point);
+            } else if matches!(
+                (net.network_type, net.suffix),
+                (NetworkType::Devnet | NetworkType::Simnet, _) | (NetworkType::Testnet, Some(14))
+            ) {
+                // TODO(QuHash): Reconsider this network restriction based on the cost of a full queue scan.
+                return self.assert_quhash_commitment(new_pruning_point);
+            }
         }
         true
     }
@@ -294,6 +296,59 @@ impl PruningProcessor {
         }
         assert_eq!(multiset.finalize(), commitment, "Updated pruning point utxo set does not match the header utxo commitment");
         info!("Pruning point UTXO commitment was verified correctly (sanity test)");
+    }
+
+    fn assert_quhash_commitment(&self, pruning_point: Hash) -> bool {
+        info!("Verifying the new pruning point QuHash commitment (sanity test)");
+        // Use a temporary import index and bypass the frame cache for this full scan.
+        let (_lifetime, index_db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let frames = DbFrameDataStore::new(self.db.clone(), CachePolicy::Empty);
+
+        let meta = self.pruning_meta_stores.read();
+        let cursor = self.block_queue_store.block_cursor(pruning_point).unwrap();
+        let commitment = self.headers_store.get_header(pruning_point).unwrap().utxo_commitment;
+        assert_eq!(cursor.commitment(), commitment, "Pruning point cursor does not match the header");
+
+        let mut histogram = BucketHistogram::default();
+        let mut index = ImportIndex::new(&index_db, &mut histogram);
+        let mut tail = cursor.tail_hash;
+        let mut count = 0u64;
+        for seq in (cursor.first_seq()..cursor.next_seq).rev() {
+            if self.is_consensus_exiting.load(Ordering::Relaxed) {
+                return false;
+            }
+            let frame = frames.frame(seq, tail).unwrap();
+
+            // Hash the whole frame, including the consumed prefix. Only active events affect liveness.
+            let events = frame.events();
+            let root = frame_root(events).unwrap();
+            assert_eq!(root, frame.frame_root(), "QuHash frame root mismatch at {seq}");
+            assert_eq!(link_frame(&frame.prev_tail(), events.len(), &root), tail, "QuHash link mismatch at {seq}");
+            tail = frame.prev_tail();
+            count = count.strict_add(events.len() as u64);
+
+            let skip = if seq == cursor.first_seq() { cursor.skip as usize } else { 0 };
+            assert!(skip < events.len());
+            let mut batch = WriteBatch::default();
+            index.record_events([&events[skip..]], &mut batch, |_| {}).unwrap();
+            index_db.write(batch).unwrap();
+        }
+        assert_eq!(tail, cursor.head_hash);
+        assert_eq!(count, cursor.length.strict_add(cursor.skip));
+
+        // The local UTXO iterator visits each outpoint exactly once. Membership and equal counts
+        // suffice, so unlike a resumable import we never need to delete matched index entries.
+        for row in meta.utxo_set.outpoint_range(ZERO_HASH, None, None) {
+            if self.is_consensus_exiting.load(Ordering::Relaxed) {
+                return false;
+            }
+            let (outpoint, entry) = row.unwrap();
+            let bucket = Bucket::from_byte(outpoint.transaction_id.as_bytes()[0]);
+            index.consume_utxo(bucket, &outpoint, &entry).unwrap();
+        }
+        assert!(histogram.is_empty(), "Missing live UTXOs at pruning point {pruning_point}");
+        info!("Pruning point QuHash commitment was verified correctly (sanity test)");
+        true
     }
 
     fn prune(&self, new_pruning_point: Hash, retention_period_root: Hash) {
@@ -437,17 +492,21 @@ impl PruningProcessor {
             }
 
             // Keep the retention root's entire head frame, even if its cursor skips a prefix.
-            // TODO(QuHash): During migration, check whether the retention root has a queue.
-            let active_frame_write = (self.config.block_version() == BLOCK_VERSION_PQ).then(|| {
-                let first_seq = self.block_queue_store.block_cursor(retention_period_root).unwrap().first_seq();
+            // Catch-up may choose a retention root before the imported point with only a header.
+            let active_frame_write = if self.config.block_version() >= BLOCK_VERSION_PQ
+                && let Some(cursor) = self.block_queue_store.block_cursor(retention_period_root).optional().unwrap()
+            {
+                let first_seq = cursor.first_seq();
                 let mut active = self.active_frame_store.write();
                 active.prune_below(&mut batch, first_seq).unwrap();
                 // The RocksDB store scans the bounded frame cache once under the pruning lock. Even the smallest
                 // frame costs three units, so a 100 MiB budget at 49 bytes per unit bounds the scan to ~713k keys.
                 // TODO(QuHash): Evaluate segmented pruning to limit worst-case lock time.
                 self.frame_data_store.prune_below(&mut batch, first_seq).unwrap();
-                active
-            });
+                Some(active)
+            } else {
+                None
+            };
 
             // Flush the batch to the DB
             self.db.write(batch).unwrap();
@@ -503,7 +562,7 @@ impl PruningProcessor {
 
                 // Prune data related to block bodies and UTXO state
                 // TODO(QuHash): Prune both stores for blocks in the migration period.
-                if self.config.block_version() == BLOCK_VERSION_PQ {
+                if self.config.block_version() >= BLOCK_VERSION_PQ {
                     self.block_queue_store.delete_batch(&mut batch, current).unwrap();
                 } else {
                     self.utxo_multisets_store.delete_batch(&mut batch, current).unwrap();
@@ -755,5 +814,34 @@ impl PruningProcessor {
         assert_eq!(count, expected_count, "SMT pruning sanity: active lane count mismatch");
         assert_eq!(root, expected_root, "SMT pruning sanity: lanes root mismatch after pruning");
         info!("SMT root was rebuilt successfully following pruning");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::consensus::{test_consensus::TestConsensus, utxo_set_override::seed_quhash_genesis};
+    use kaspa_consensus_core::{
+        config::{ConfigBuilder, params::TESTNET14_PARAMS},
+        header::Header,
+        quhash::hash_utxo,
+        tx::{ScriptPublicKey, TransactionOutpoint, UtxoEntry},
+    };
+    use kaspa_quhash::QueueUpdate;
+
+    #[test]
+    #[should_panic(expected = "Missing live UTXOs at pruning point")]
+    fn quhash_sanity_detects_missing_utxo() {
+        let outpoint = TransactionOutpoint::new(1.into(), 0);
+        let entry = UtxoEntry::new(7, ScriptPublicKey::default(), 0, false, None);
+        let seed = QueueUpdate::seeded([(outpoint.transaction_id, hash_utxo(&outpoint, &entry))]);
+        let mut config = ConfigBuilder::new(TESTNET14_PARAMS).build();
+        config.params.genesis.utxo_commitment = seed.cursor.commitment();
+        config.params.genesis.hash = Header::from(&config.genesis).hash;
+        let consensus = TestConsensus::new(&config);
+        seed_quhash_genesis(&consensus, &[(outpoint, entry)], seed);
+
+        assert!(consensus.pruning_processor.assert_quhash_commitment(config.genesis.hash));
+        consensus.pruning_meta_stores.write().utxo_set.clear().unwrap();
+        consensus.pruning_processor.assert_quhash_commitment(config.genesis.hash);
     }
 }

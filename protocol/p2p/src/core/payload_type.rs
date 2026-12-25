@@ -52,6 +52,13 @@ pub enum KaspadMessagePayloadType {
     PruningPointProofChunksEnd,
     TrustedDataChunk,
     TrustedDataChunksEnd,
+    RequestPruningPointQuHash,
+    RequestPruningPointQuHashLinks,
+    RequestPruningPointQuHashEvents,
+    QuHashMetadata,
+    QuHashChunk,
+    RequestNextPruningPointQuHashChunk,
+    RequestPruningPointUtxoRange,
 }
 
 impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
@@ -110,6 +117,45 @@ impl From<&KaspadMessagePayload> for KaspadMessagePayloadType {
             KaspadMessagePayload::PruningPointProofChunksEnd(_) => KaspadMessagePayloadType::PruningPointProofChunksEnd,
             KaspadMessagePayload::TrustedDataChunk(_) => KaspadMessagePayloadType::TrustedDataChunk,
             KaspadMessagePayload::TrustedDataChunksEnd(_) => KaspadMessagePayloadType::TrustedDataChunksEnd,
+            KaspadMessagePayload::RequestPruningPointQuHash(_) => KaspadMessagePayloadType::RequestPruningPointQuHash,
+            KaspadMessagePayload::RequestPruningPointQuHashLinks(_) => KaspadMessagePayloadType::RequestPruningPointQuHashLinks,
+            KaspadMessagePayload::RequestPruningPointQuHashEvents(_) => KaspadMessagePayloadType::RequestPruningPointQuHashEvents,
+            KaspadMessagePayload::QuHashMetadata(_) => KaspadMessagePayloadType::QuHashMetadata,
+            KaspadMessagePayload::QuHashChunk(_) => KaspadMessagePayloadType::QuHashChunk,
+            KaspadMessagePayload::RequestNextPruningPointQuHashChunk(_) => {
+                KaspadMessagePayloadType::RequestNextPruningPointQuHashChunk
+            }
+            KaspadMessagePayload::RequestPruningPointUtxoRange(_) => KaspadMessagePayloadType::RequestPruningPointUtxoRange,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{KaspadMessagePayload as Payload, KaspadMessagePayloadType as PayloadType};
+    use crate::pb::KaspadMessage;
+    use prost::{Message, encoding::decode_key};
+
+    #[test]
+    fn quhash_payload_tags_and_routes() {
+        let cases = [
+            (68, Payload::RequestPruningPointQuHash(Default::default()), PayloadType::RequestPruningPointQuHash),
+            (69, Payload::RequestPruningPointQuHashLinks(Default::default()), PayloadType::RequestPruningPointQuHashLinks),
+            (70, Payload::RequestPruningPointQuHashEvents(Default::default()), PayloadType::RequestPruningPointQuHashEvents),
+            (71, Payload::QuHashMetadata(Default::default()), PayloadType::QuHashMetadata),
+            (72, Payload::QuHashChunk(Default::default()), PayloadType::QuHashChunk),
+            (73, Payload::RequestNextPruningPointQuHashChunk(Default::default()), PayloadType::RequestNextPruningPointQuHashChunk),
+            (74, Payload::RequestPruningPointUtxoRange(Default::default()), PayloadType::RequestPruningPointUtxoRange),
+        ];
+
+        for (tag, payload, route) in cases {
+            let message = KaspadMessage { payload: Some(payload), ..Default::default() };
+            let encoded = message.encode_to_vec();
+            assert_eq!(decode_key(&mut encoded.as_slice()).unwrap().0, tag);
+
+            let decoded = KaspadMessage::decode(encoded.as_slice()).unwrap();
+            assert_eq!(decoded, message);
+            assert_eq!(PayloadType::from(decoded.payload.as_ref().unwrap()), route);
         }
     }
 }

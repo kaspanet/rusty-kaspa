@@ -272,7 +272,7 @@ pub struct Factory {
 
 /// Every v8 consensus DB includes SpendSet, even while MuHash is active. A staging
 /// DB is new even though it skips genesis. Never recreate a missing family on restart.
-pub(crate) fn configure_consensus_db<P, S>(builder: ConnBuilder<P, false, S, i32>, is_new: bool) -> ConnBuilder<P, false, S, i32> {
+pub fn configure_consensus_db<P, S>(builder: ConnBuilder<P, false, S, i32>, is_new: bool) -> ConnBuilder<P, false, S, i32> {
     builder
         .with_column_family(SpendSetStore::CF_NAME, SpendSetStore::configure_cf)
         .with_create_if_missing(is_new)
@@ -298,8 +298,6 @@ impl Factory {
     ) -> Self {
         assert!(fd_budget > 0, "fd_budget has to be positive");
         let mut config = config.clone();
-        #[cfg(feature = "devnet-prealloc")]
-        set_genesis_utxo_commitment_from_config(&mut config);
         config.process_genesis = false;
         let management_store = Arc::new(RwLock::new(MultiConsensusManagementStore::new(management_db)));
         management_store.write().set_is_archival_node(config.is_archival);
@@ -388,7 +386,7 @@ impl ConsensusFactory for Factory {
         let db = self.open_db(dir, true);
 
         let session_lock = SessionLock::new();
-        let consensus = Arc::new(Consensus::new_inner(
+        let consensus = Arc::new(Consensus::new(
             db.clone(),
             Arc::new(self.config.to_builder().skip_adding_genesis().build()),
             session_lock.clone(),
@@ -397,7 +395,6 @@ impl ConsensusFactory for Factory {
             self.tx_script_cache_counters.clone(),
             entry.creation_timestamp,
             self.mining_rules.clone(),
-            true,
         ));
 
         // The default for the body_missing_anticone_set is an empty vector, which corresponds precisely to the state before a consensus commit.
@@ -500,11 +497,22 @@ mod tests {
 
     #[test]
     fn quhash_factory_distinguishes_restart_from_staging() {
+        use kaspa_consensus_core::config::{
+            ConfigBuilder,
+            params::{DEVNET_PARAMS, ForkActivation, SIMNET_PARAMS, TESTNET14_PARAMS},
+        };
+
+        check_quhash_restart(ConfigBuilder::new(TESTNET14_PARAMS).build());
+        for params in [DEVNET_PARAMS, SIMNET_PARAMS] {
+            let config = ConfigBuilder::new(params).edit_consensus_params(|p| p.pq_activation = ForkActivation::always()).build();
+            check_quhash_restart(config);
+        }
+    }
+
+    fn check_quhash_restart(config: super::Config) {
         use super::{ConsensusFactory, ConsensusNotificationRoot, Factory, MiningRules, RocksDbPreset};
-        use kaspa_consensus_core::config::{ConfigBuilder, params::TESTNET14_PARAMS};
         use std::sync::Arc;
 
-        let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
         let dir = get_kaspa_tempdir();
         let (_lifetime, management) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let (tx, _rx) = async_channel::unbounded();

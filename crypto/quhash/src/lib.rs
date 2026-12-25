@@ -6,16 +6,19 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use blake2b_simd::{Params, State};
+use core::ops::Range;
 use kaspa_hashes::{Hash, HasherBase, QuHashRoot};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 mod queue;
+pub mod wire;
 pub use queue::{INSPECTIONS_PER_SPEND, Queue, QueueReader, QueueUpdate, SpendDiff, SpendSet};
 
 #[cfg(test)]
 mod tests;
 
 pub const PAGE_SIZE: usize = 64;
+pub const BUCKET_COUNT: usize = 128;
 
 /// The initial queue commitment. Draining a queue later preserves its chain endpoint.
 pub const EMPTY_QUHASH: Hash = Hash::from_bytes([
@@ -118,6 +121,63 @@ pub enum EventKind {
     Spend = 0,
 }
 
+/// The high seven bits of either the first transaction ID byte or the event tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bucket(u8);
+
+impl Bucket {
+    pub const fn from_byte(byte: u8) -> Self {
+        Self(byte >> 1)
+    }
+
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+
+    pub const fn tag(self, kind: EventKind) -> u8 {
+        (self.0 << 1) | kind as u8
+    }
+}
+
+/// Counts creations still awaiting a matching UTXO in each outpoint bucket.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(transparent))]
+#[derive(Clone)]
+pub struct BucketHistogram(Vec<u64>);
+
+impl Default for BucketHistogram {
+    fn default() -> Self {
+        Self(alloc::vec![0; BUCKET_COUNT])
+    }
+}
+
+impl BucketHistogram {
+    pub fn increment(&mut self, bucket: Bucket) {
+        let count = &mut self.0[bucket.index()];
+        *count = count.strict_add(1);
+    }
+
+    /// Returns false and leaves the histogram unchanged if the bucket is empty.
+    #[must_use]
+    pub fn try_decrement(&mut self, bucket: Bucket) -> bool {
+        let count = &mut self.0[bucket.index()];
+        let Some(next) = count.checked_sub(1) else { return false };
+        *count = next;
+        true
+    }
+
+    pub fn first_nonempty_bucket(&self) -> Option<usize> {
+        self.0.iter().position(|&n| n != 0)
+    }
+
+    pub fn is_range_empty(&self, range: Range<usize>) -> bool {
+        self.0[range].iter().all(|&n| n == 0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.is_range_empty(0..BUCKET_COUNT)
+    }
+}
+
 /// The tag holds the first seven bits of the outpoint's transaction ID in UTXO key order
 /// and the event kind in the low bit. Each page hashes the tag and digest verbatim.
 /// A syncing node can thus count live outputs in each of 128 lexicographic ranges
@@ -131,7 +191,7 @@ pub struct Event {
 
 impl Event {
     const fn new(kind: EventKind, outpoint_tx_id: Hash, digest: Hash384) -> Self {
-        Self { tag: (outpoint_tx_id.as_bytes()[0] & 0xfe) | kind as u8, digest }
+        Self { tag: Bucket::from_byte(outpoint_tx_id.as_bytes()[0]).tag(kind), digest }
     }
 
     pub const fn create(outpoint_tx_id: Hash, digest: Hash384) -> Self {
@@ -147,8 +207,8 @@ impl Event {
         if self.tag & 1 == 0 { EventKind::Spend } else { EventKind::Create }
     }
 
-    pub const fn bucket(&self) -> u8 {
-        self.tag >> 1
+    pub const fn bucket(&self) -> Bucket {
+        Bucket::from_byte(self.tag)
     }
 
     pub const fn digest(&self) -> Hash384 {
@@ -230,6 +290,11 @@ impl Frame {
 
     pub fn frame_root(&self) -> Hash384 {
         self.frame_root
+    }
+
+    /// FIFO bytes covered by the page hashes, including the consumed prefix.
+    pub fn event_bytes(&self) -> &[u8] {
+        self.events.as_slice().as_bytes()
     }
 
     pub fn events(&self) -> &[Event] {

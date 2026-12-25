@@ -20,6 +20,10 @@ impl DbFrameDataStore {
     pub fn new(db: Arc<DB>, cache_policy: CachePolicy) -> Self {
         Self { access: CachedDbAccess::new(db, cache_policy, DatabaseStorePrefixes::QuHashFrameData.into()) }
     }
+
+    pub fn clear_batch(&self, batch: &mut WriteBatch) -> StoreResult<()> {
+        self.access.delete_all(BatchDbWriter::new(batch))
+    }
 }
 
 impl FrameDataStore for DbFrameDataStore {

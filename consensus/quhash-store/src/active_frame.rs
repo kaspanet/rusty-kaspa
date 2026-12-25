@@ -18,6 +18,10 @@ impl DbActiveFrameStore {
     pub fn new(db: Arc<DB>, cache_policy: CachePolicy) -> Self {
         Self { access: CachedDbAccess::new(db, cache_policy, DatabaseStorePrefixes::QuHashActiveFrame.into()) }
     }
+
+    pub fn clear_batch(&mut self, batch: &mut WriteBatch) -> StoreResult<()> {
+        self.access.delete_all(BatchDbWriter::new(batch))
+    }
 }
 
 impl ActiveFrameStoreReader for DbActiveFrameStore {

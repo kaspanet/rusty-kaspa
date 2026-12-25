@@ -89,6 +89,8 @@ pub enum DatabaseStorePrefixes {
     QuHashBlockQueue = 80,
     QuHashFrameData = 81,
     QuHashActiveFrame = 82,
+    QuHashImportIndex = 83,
+    QuHashImportCheckpoint = 84,
 
     // ---- Separator ----
     /// Reserved as a separator

@@ -9,6 +9,8 @@ use kaspa_consensus_core::{
     BlockHashSet,
     api::BlockValidationFuture,
     block::Block,
+    constants::BLOCK_VERSION_PQ,
+    errors::consensus::ConsensusError,
     header::Header,
     pruning::{PruningPointsList, PruningProofMetadata},
     trusted::TrustedBlock,
@@ -46,6 +48,7 @@ pub struct IbdFlow {
     // Receives relay blocks from relay flow which are out of orphan resolution range and hence trigger IBD
     relay_receiver: JobReceiver<Block>,
     use_ibd_chunks: bool,
+    supports_quhash: bool,
 }
 
 #[async_trait::async_trait]
@@ -79,8 +82,9 @@ impl IbdFlow {
         incoming_route: IncomingRoute,
         relay_receiver: JobReceiver<Block>,
         use_ibd_chunks: bool,
+        supports_quhash: bool,
     ) -> Self {
-        Self { ctx, router, incoming_route, relay_receiver, use_ibd_chunks }
+        Self { ctx, router, incoming_route, relay_receiver, use_ibd_chunks, supports_quhash }
     }
 
     async fn start_impl(&mut self) -> Result<(), ProtocolError> {
@@ -118,6 +122,9 @@ impl IbdFlow {
         match ibd_type {
             IbdType::Sync { highest_known_syncer_chain_hash, is_utxo_stable, is_smt_stable, is_pp_anticone_synced } => {
                 let pruning_point = session.async_pruning_point().await;
+                if !is_utxo_stable && !self.supports_quhash {
+                    self.check_utxo_sync_support(session.async_get_header(pruning_point).await?.version)?;
+                }
 
                 info!("syncing ahead from current pruning point");
                 // Following IBD catchup a new pruning point is designated and finalized in consensus. Blocks from its anticone (including itself)
@@ -203,7 +210,9 @@ impl IbdFlow {
                         self.sync_new_utxo_set(&session, pruning_point).await?;
                         // Note that pruning of old data will only occur once virtual has caught up sufficiently far
                     }
-
+                    Err(ProtocolError::ConsensusError(ConsensusError::PruningPointAlreadyUtxoValid)) => {
+                        info!("Pruning point {} already validated, syncing block bodies", negotiation_output.syncer_pruning_point);
+                    }
                     Err(e) => {
                         warn!("IBD catchup from peer {} was unsuccessful ({})", self.router, e);
                         return Err(e);
@@ -355,6 +364,13 @@ impl IbdFlow {
         }
     }
 
+    fn check_utxo_sync_support(&self, pp_version: u16) -> Result<(), ProtocolError> {
+        if pp_version >= BLOCK_VERSION_PQ && !self.supports_quhash {
+            return Err(ProtocolError::Other("QuHash pruning-point sync requires protocol v12"));
+        }
+        Ok(())
+    }
+
     /// This function is triggered when the syncer's pruning point is higher
     /// than ours and we already processed its header before.
     /// so we only need to sync more headers and set it to our new pruning point before proceeding with IBD
@@ -368,6 +384,9 @@ impl IbdFlow {
         // Before attempting to update to the syncer's pruning point, sync to the latest headers of the syncer,
         // to ensure that we will locally have sufficient headers on top of the syncer's pruning point
         let syncer_pp = negotiation_output.syncer_pruning_point;
+        if !self.supports_quhash {
+            self.check_utxo_sync_support(consensus.async_get_header(syncer_pp).await?.version)?;
+        }
         let syncer_sink = negotiation_output.syncer_virtual_selected_parent;
         self.sync_headers(consensus, syncer_sink, highest_known_syncer_chain_hash, relay_block).await?;
 
@@ -445,6 +464,8 @@ impl IbdFlow {
         if proof_pruning_point == self.ctx.config.genesis.hash {
             return Err(ProtocolError::Other("the proof pruning point is the genesis block"));
         }
+
+        self.check_utxo_sync_support(proof_pruning_point_header.version)?;
 
         if proof_pruning_point == consensus.async_pruning_point().await {
             return Err(ProtocolError::Other("the proof pruning point is the same as the current pruning point"));
@@ -816,6 +837,9 @@ impl IbdFlow {
     }
 
     async fn sync_new_utxo_set(&mut self, consensus: &ConsensusProxy, pruning_point: Hash) -> Result<(), ProtocolError> {
+        if consensus.async_get_header(pruning_point).await?.version >= BLOCK_VERSION_PQ {
+            return self.sync_pruning_point_quhash(consensus, pruning_point).await;
+        }
         // A better solution could be to create a copy of the old utxo state for some sort of fallback rather than delete it.
         consensus.async_clear_pruning_utxo_set().await; // this deletes the old pruning utxoset and also sets the pruning utxo as invalidated
         self.sync_pruning_point_utxoset(consensus, pruning_point).await?;

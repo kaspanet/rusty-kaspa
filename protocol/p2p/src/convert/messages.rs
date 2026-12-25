@@ -164,6 +164,26 @@ impl TryFrom<protowire::RequestPruningPointUtxoSetMessage> for Hash {
     }
 }
 
+impl TryFrom<protowire::QuHashRange> for (Hash, u64, u64) {
+    type Error = ConversionError;
+
+    fn try_from(msg: protowire::QuHashRange) -> Result<Self, Self::Error> {
+        Ok((msg.pruning_point_hash.try_into_ex()?, msg.start_frame, msg.end_frame))
+    }
+}
+
+impl TryFrom<protowire::RequestPruningPointUtxoRangeMessage> for (Hash, Hash, Option<Hash>) {
+    type Error = ConversionError;
+
+    fn try_from(msg: protowire::RequestPruningPointUtxoRangeMessage) -> Result<Self, Self::Error> {
+        Ok((
+            msg.pruning_point_hash.try_into_ex()?,
+            msg.start_outpoint_prefix.try_into_ex()?,
+            msg.end_outpoint_prefix.map(TryInto::try_into).transpose()?,
+        ))
+    }
+}
+
 impl TryFrom<protowire::RequestPruningPointSmtStateMessage> for Hash {
     type Error = ConversionError;
 
@@ -261,6 +281,22 @@ impl TryFrom<protowire::RequestAntipastMessage> for (Hash, Hash) {
 mod tests {
     use super::*;
     use prost::Message;
+
+    #[test]
+    fn utxo_range_requires_a_start_and_accepts_an_unbounded_end() {
+        let point = Hash::from_bytes([1; 32]);
+        let start = Hash::default();
+        let mut msg = protowire::RequestPruningPointUtxoRangeMessage { pruning_point_hash: Some(point.into()), ..Default::default() };
+        let decode = <(Hash, Hash, Option<Hash>)>::try_from;
+        assert!(decode(msg.clone()).is_err());
+        msg.start_outpoint_prefix = Some(start.into());
+        assert_eq!(decode(msg.clone()).unwrap(), (point, start, None));
+        msg.end_outpoint_prefix = Some(protowire::Hash { bytes: vec![0xff; 31] });
+        assert!(decode(msg.clone()).is_err());
+        let end = Hash::from_bytes([0xff; 32]);
+        msg.end_outpoint_prefix = Some(end.into());
+        assert_eq!(decode(msg).unwrap(), (point, start, Some(end)));
+    }
 
     #[test]
     fn test_block_with_trusted_data_v4_oversized_block_rejected() {

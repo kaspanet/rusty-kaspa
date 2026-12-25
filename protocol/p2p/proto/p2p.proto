@@ -323,3 +323,31 @@ message SmtLaneChunkMessage {
 
 message RequestNextPruningPointSmtChunkMessage {
 }
+
+// QuHash pruning-point sync
+
+message QuHashRange {
+  Hash pruningPointHash = 1;
+  uint64 startFrame = 2;     // Newest frame has offset zero.
+  uint64 endFrame = 3;       // Exclusive. Zero means through the oldest frame.
+}
+
+message QuHashMetadataMessage {
+  bytes data = 1;
+}
+
+message QuHashChunkMessage {
+  bytes data = 1;
+}
+
+message RequestNextPruningPointQuHashChunkMessage {
+}
+
+// Return UTXOs in strictly increasing lexicographic order of txid || u32le(index)
+// across all response chunks.
+message RequestPruningPointUtxoRangeMessage {
+  Hash pruningPointHash = 1;
+  // Compare the first 32 bytes of each outpoint in lexicographic order.
+  Hash startOutpointPrefix = 2; // Required, inclusive.
+  Hash endOutpointPrefix = 3;   // Exclusive. Omit to read through the end of the set.
+}

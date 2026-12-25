@@ -662,6 +662,8 @@ pub const MAINNET_PARAMS: Params = Params {
 
     // Roughly 2025-05-05 1500 UTC
     crescendo_activation: ForkActivation::new(110_165_000),
+
+    // Resolve all TODO(PQ) and TODO(QuHash) items before scheduling mainnet activation.
     pq_activation: ForkActivation::never(),
 };
 

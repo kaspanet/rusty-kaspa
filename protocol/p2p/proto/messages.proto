@@ -59,6 +59,13 @@ message KaspadMessage {
     PruningPointProofChunksEndMessage pruningPointProofChunksEnd = 65;
     TrustedDataChunkMessage trustedDataChunk = 66;
     TrustedDataChunksEndMessage trustedDataChunksEnd = 67;
+    QuHashRange requestPruningPointQuHash = 68;
+    QuHashRange requestPruningPointQuHashLinks = 69;
+    QuHashRange requestPruningPointQuHashEvents = 70;
+    QuHashMetadataMessage quHashMetadata = 71;
+    QuHashChunkMessage quHashChunk = 72;
+    RequestNextPruningPointQuHashChunkMessage requestNextPruningPointQuHashChunk = 73;
+    RequestPruningPointUtxoRangeMessage requestPruningPointUtxoRange = 74;
   }
 }
 
