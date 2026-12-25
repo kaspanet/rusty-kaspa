@@ -106,6 +106,14 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         Ok(publish.version)
     }
 
+    /// Record the side's latest run without publishing a state: the side's row
+    /// and the existence key of `entry.id`, one batch, one commit.
+    pub fn record_speculative(&self, key: &SpeculativeKey, entry: &SpeculativeEntry<S>) -> StoreResult<()> {
+        let mut batch = WriteBatch::default();
+        self.speculative_store.write_into(&mut BatchDbWriter::new(&mut batch), key, entry)?;
+        self.db.write(batch)
+    }
+
     /// Delete the zone's speculative states with their markers, side rows and
     /// existence keys into `writer`, and return the states as `(k, version)`.
     /// Nothing becomes visible until the caller's batch commits; pass the

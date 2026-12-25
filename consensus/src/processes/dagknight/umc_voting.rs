@@ -457,7 +457,7 @@ mod tree_voter_tests {
 
     use kaspa_consensus_core::{BlueWorkType, KType, blockhash::ORIGIN, header::Header};
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{BatchDbWriter, CachePolicy, ConnBuilder, DB, VersionMap, VersionNamespaces};
+    use kaspa_database::prelude::{BatchDbWriter, CachePolicy, ConnBuilder, DB, DbKey, DbWriter, VersionMap, VersionNamespaces};
     use kaspa_database::registry::DatabaseStorePrefixes;
     use kaspa_hashes::Hash;
     use kaspa_math::Uint192;
@@ -668,6 +668,106 @@ mod tree_voter_tests {
         let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
         let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the rebuild published the side's entry");
         assert_eq!(entry.id, registered, "the entry names the registered id");
+    }
+
+    /// Two processors of one consensus can vote the identical view concurrently: both resolve the view's content key as a miss, both register it, and the first publish at the registered id wins. The losing vote must answer from the winner's published state, the same view's answer by the content key's own semantics, and leave the side's row naming it.
+    #[test]
+    fn tree_vote_answers_from_a_concurrently_published_twin_of_its_view() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+
+        // The id the vote's own content-key registration draws, read off a
+        // throwaway id image: the concurrent winner registered the same key
+        // and drew the same id.
+        let twin_id =
+            VersionMap::<ConflictZoneColoringKey>::new(rig.db.clone(), VersionNamespaces::CONFLICT_ZONES, 0).reserve().unwrap().get();
+
+        // The concurrent winner: the view's own state, built the way the vote
+        // builds it, the tip's committed state plus the virtual mergeset,
+        // published at the id the vote's registration draws. The winner's
+        // registration stays uncommitted, so the vote resolves the key as a
+        // miss exactly as the losing processor did, past the winner's work.
+        let mut winner = rig.tree_store.begin(
+            fixture.k,
+            OpenTree { extends: Some(rig.state_ids[&fixture.virtual_cd.selected_anchor]), publishes_at: twin_id },
+            fixture.ancestry_probe(),
+        );
+        winner.apply_delta(fixture.virtual_arrivals(), deficit);
+        winner.publish().unwrap();
+        assert!(rig.tree_store.metadata(fixture.k, twin_id).unwrap().is_some(), "the winner's state is published at the id");
+
+        // The losing vote for the same view.
+        let result = voter.vote(&fixture.context());
+
+        // A clean build's answer is the measure.
+        let clean = Fixture::new();
+        let clean_rig = clean.tree_rig();
+        let clean_voter = TreeUmcVoter::new(
+            clean.headers.clone(),
+            clean.reachability.clone(),
+            clean_rig.tree_store.clone(),
+            umc_deficit_work(clean.k, clean.conflict_genesis, &clean.headers),
+        );
+        let clean_result = clean_voter.vote(&clean.context());
+
+        assert_eq!(result, clean_result, "the vote answered from the winner's state, not a publish of its own");
+        let content_key = voter.content_key(&fixture.context(), &fixture.virtual_arrivals());
+        assert_eq!(
+            rig.tree_store.resolve_anchor(&content_key).unwrap(),
+            Some(twin_id),
+            "the vote's registration bound the view's content key to the winner's id"
+        );
+        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the vote left the side's row");
+        assert_eq!(entry.id, twin_id, "the row names the state that answered");
+        assert_eq!(entry.sp, fixture.virtual_cd.selected_anchor, "the row names the run's selected parent");
+        assert_eq!(entry.events.len() as u64, result.voting_blocks, "the row carries the vote's whole run");
+    }
+
+    /// A vote whose run the side's entry already carries while the view's content key resolves to nothing answers from the entry's state and publishes nothing: the side's head stands, the key stays unregistered, and the answer equals the earlier vote's answer.
+    #[test]
+    fn tree_vote_answers_from_the_sides_entry_when_the_content_key_resolves_to_nothing() {
+        let fixture = Fixture::new();
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
+        let tree = Arc::new(UmcTreeStores::new(db.clone(), versions.clone(), Capacities::PRODUCTION));
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), tree.clone(), deficit);
+        let index = [u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex)];
+
+        // The committed chain, published the way the rig publishes it.
+        let mut state_ids: HashMap<Hash, u64> = HashMap::new();
+        for &block in fixture.chain().iter() {
+            let id = tree.register_version(ConflictZoneColoringKey::new(fixture.conflict_genesis, block, fixture.k, false)).unwrap();
+            let extends = state_ids.get(&fixture.reader.get_coloring_data(block).selected_anchor).copied();
+            let mut builder = tree.begin(fixture.k, OpenTree { extends, publishes_at: id }, fixture.ancestry_probe());
+            builder.apply_delta(fixture.block_arrivals(block), deficit);
+            builder.publish().unwrap();
+            state_ids.insert(block, id);
+        }
+
+        let first = voter.vote(&fixture.context());
+        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let head = tree.speculative_entry(&side).unwrap().expect("the vote published the side's run").id;
+        let content_key = voter.content_key(&fixture.context(), &fixture.virtual_arrivals());
+        assert_eq!(tree.resolve_anchor(&content_key).unwrap(), Some(head), "the vote registered the view's content key");
+        assert_eq!(count_prefixed(&db, &index), 1, "one speculative state stands");
+
+        // The registration leaves while the side's run stands.
+        let mut batch = WriteBatch::default();
+        BatchDbWriter::new(&mut batch).delete(DbKey::new(&[VersionNamespaces::CONFLICT_ZONES.entries], content_key.as_ref())).unwrap();
+        db.write(batch).unwrap();
+        versions.settle();
+        assert_eq!(tree.resolve_anchor(&content_key).unwrap(), None, "the view's content key resolves to nothing");
+
+        let second = voter.vote(&fixture.context());
+
+        assert_eq!(second, first, "the entry's state answers like the vote that built the run");
+        assert_eq!(tree.speculative_entry(&side).unwrap().expect("the row stands").id, head, "nothing published");
+        assert_eq!(count_prefixed(&db, &index), 1, "no second existence key");
+        assert_eq!(tree.resolve_anchor(&content_key).unwrap(), None, "the vote registered no key");
     }
 
     /// A blue arrival extends the previous run as a red one does: with the
