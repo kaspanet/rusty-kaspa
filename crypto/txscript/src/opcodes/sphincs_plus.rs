@@ -1,4 +1,5 @@
 use crate::TxScriptError;
+use kaspa_consensus_core::mass::ScriptUnits;
 use slh_dsa::{
     ParameterSet, Sha2_128f, Sha2_128s, Sha2_192f, Sha2_192s, Sha2_256f, Sha2_256s, Shake128f, Shake128s, Shake192f, Shake192s,
     Shake256f, Shake256s, Signature, VerifyingKey, signature::Verifier,
@@ -47,6 +48,25 @@ impl TryFrom<i64> for SphincsPlusParameterSet {
 }
 
 impl SphincsPlusParameterSet {
+    pub(super) const fn script_units(self) -> ScriptUnits {
+        // Calibrated so the slowest max-compute-mass workload for each tag in the
+        // slh_dsa_transaction benchmark takes approximately 10 ms on one thread.
+        ScriptUnits(match self {
+            Self::Sha2_128s => 661_000,
+            Self::Shake128s => 2_602_000,
+            Self::Sha2_128f => 1_694_000,
+            Self::Shake128f => 7_559_000,
+            Self::Sha2_192s => 1_049_000,
+            Self::Shake192s => 3_620_000,
+            Self::Sha2_192f => 2_603_000,
+            Self::Shake192f => 8_723_000,
+            Self::Sha2_256s => 1_508_000,
+            Self::Shake256s => 5_050_000,
+            Self::Sha2_256f => 2_820_000,
+            Self::Shake256f => 8_910_000,
+        })
+    }
+
     pub(super) fn verify(self, pubkey: &[u8], msg_hash: &[u8; 32], signature: &[u8]) -> Result<bool, TxScriptError> {
         match self {
             Self::Sha2_128s => verify_for::<Sha2_128s>(pubkey, msg_hash, signature),

@@ -2072,6 +2072,8 @@ mod tests {
 
     #[test]
     fn test_sphincs_plus_spends_p2sh_using_sighash_opcode() -> ScriptBuilderResult<()> {
+        const VERIFICATION_COST: u64 = 661_000;
+
         let signing_key = SigningKey::<Sha2_128s>::slh_keygen_internal(&[1; 16], &[2; 16], &[3; 16]);
         let public_key = signing_key.as_ref().to_bytes();
         let redeem_script = ScriptBuilder::new()
@@ -2089,7 +2091,11 @@ mod tests {
                 previous_outpoint: TransactionOutpoint { transaction_id: TransactionId::default(), index: 0 },
                 signature_script: vec![],
                 sequence: 0,
-                compute_commit: ComputeBudget(20).into(),
+                compute_commit: ComputeBudget::checked_covering_script_units(ScriptUnits(
+                    VERIFICATION_COST + SCRIPT_UNITS_PER_COMPUTE_BUDGET_UNIT,
+                ))
+                .unwrap()
+                .into(),
             }],
             vec![TransactionOutput::new(10, spk.clone())],
             0,
@@ -2117,10 +2123,63 @@ mod tests {
         let budget = tx.inputs[0].compute_commit.allowed_script_units();
         assert_eq!(verify(&mut tx, &signature, budget)?, Ok(()));
         assert_eq!(p2sh_sig_scanner(&tx.inputs[0].signature_script, &spk), 1);
-        assert_match!(verify(&mut tx, &signature, ScriptUnits(199_999))?, Err(TxScriptError::ExceededCommittedScriptUnits { .. }));
+        assert_match!(
+            verify(&mut tx, &signature, ScriptUnits(VERIFICATION_COST - 1))?,
+            Err(TxScriptError::ExceededCommittedScriptUnits { .. })
+        );
         signature[0] ^= 1;
         assert_eq!(verify(&mut tx, &signature, budget)?, Err(TxScriptError::EvalFalse));
         assert_eq!(verify(&mut tx, &signature[..signature.len() - 1], budget)?, Err(TxScriptError::InvalidSphincsPlusSignature));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sphincs_plus_charges_by_parameter_set_before_verification() -> ScriptBuilderResult<()> {
+        use SphincsPlusParameterSet::*;
+
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        for (parameter_set, cost) in [
+            (Sha2_128s, 661_000),
+            (Shake128s, 2_602_000),
+            (Sha2_128f, 1_694_000),
+            (Shake128f, 7_559_000),
+            (Sha2_192s, 1_049_000),
+            (Shake192s, 3_620_000),
+            (Sha2_192f, 2_603_000),
+            (Shake192f, 8_723_000),
+            (Sha2_256s, 1_508_000),
+            (Shake256s, 5_050_000),
+            (Sha2_256f, 2_820_000),
+            (Shake256f, 8_910_000),
+        ] {
+            let script = ScriptBuilder::new()
+                .add_data(&[])?
+                .add_data(&[42; 32])?
+                .add_data(&[])?
+                .add_i64(parameter_set as i64)?
+                .add_op(OpSphincs)?
+                .drain();
+            let make_engine = |limit| {
+                TxScriptEngine::<VerifiableTransactionMock, _>::from_script_with_script_units_limit(
+                    &script,
+                    &reused_values,
+                    &cache,
+                    ScriptUnits(limit),
+                    Default::default(),
+                )
+                .with_pq_opcodes(true)
+            };
+
+            assert_eq!(
+                make_engine(cost - 1).execute(),
+                Err(TxScriptError::ExceededCommittedScriptUnits { used: cost, limit: cost - 1 }),
+                "{parameter_set:?}"
+            );
+            let mut vm = make_engine(cost);
+            assert_eq!(vm.execute(), Err(TxScriptError::InvalidSphincsPlusPublicKey), "{parameter_set:?}");
+            assert_eq!(vm.used_script_units(), ScriptUnits(cost), "{parameter_set:?}");
+        }
         Ok(())
     }
 
