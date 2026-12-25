@@ -3157,8 +3157,8 @@ mod tests {
         assert!(tree.metadata(0, old_id).unwrap().is_some(), "the fill published the pov's state");
 
         // A vote over the zone's virtual endpoint, anchored at the pov with the
-        // opposite side's tip as its only red: the vote registers the view's
-        // content key and publishes the side's speculative state beside the
+        // opposite subgroup's tip as its only red: the vote registers the view's
+        // content key and publishes the subgroup's speculative state beside the
         // committed registrations.
         let voter = TreeUmcVoter::new(
             headers.clone(),
@@ -3178,15 +3178,15 @@ mod tests {
         let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(&virtual_cd, &work).collect();
         events.extend(foreign_reds(
             &virtual_cd,
-            ForeignRedsSide { side_block: zone.a1, conflict_genesis: zone.g },
+            ForeignRedsSubgroup { subgroup_block: zone.a1, conflict_genesis: zone.g },
             &reachability_service,
             &work,
         ));
         let content_key = voter.content_key(&ctx, &events);
         voter.vote(&ctx);
-        // The vote published its run: the side's entry names the state it answered from.
-        let side = SpeculativeKey::new(zone.g, 0, reachability_service.get_next_chain_ancestor(zone.a1, zone.g));
-        let answered = tree.speculative_entry(&side).unwrap().expect("the vote wrote the side's entry").id;
+        // The vote published its run: the subgroup's entry names the state it answered from.
+        let subgroup_key = SpeculativeKey::new(zone.g, 0, reachability_service.get_next_chain_ancestor(zone.a1, zone.g));
+        let answered = tree.speculative_entry(&subgroup_key).unwrap().expect("the vote wrote the subgroup's entry").id;
         assert_eq!(tree.resolve_anchor(&content_key).unwrap(), Some(answered), "the vote registered the view's content key");
         assert!(tree.metadata(0, answered).unwrap().is_some(), "the vote published the view's state");
 
@@ -3207,7 +3207,7 @@ mod tests {
         assert!(!manager.has(pov), "the pruned pov is gone");
         assert_eq!(tree.resolve_anchor(&key).unwrap(), None, "the pruned key resolves to nothing");
         assert_eq!(tree.resolve_anchor(&content_key).unwrap(), None, "the view's content key resolves to nothing");
-        assert_eq!(tree.speculative_entry(&side).unwrap(), None, "the side row left with the zone");
+        assert_eq!(tree.speculative_entry(&subgroup_key).unwrap(), None, "the subgroup row left with the zone");
         assert_eq!(tree.metadata(0, answered).unwrap(), None, "the view's state left with the zone");
         assert!(
             matches!(tree.scores(0, answered).unwrap_err(), StoreError::DataInconsistency(ref message) if message.contains("unknown umc version")),
@@ -4627,7 +4627,7 @@ mod diamond_fixtures {
     use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::processes::dagknight::umc_tree_voter::{TreeUmcVoter, umc_deficit_work};
     use crate::processes::dagknight::umc_voting::{
-        ForeignRedsSide, UmcVoter, UmcVotingContext, VoteResult,
+        ForeignRedsSubgroup, UmcVoter, UmcVotingContext, VoteResult,
         test_fixtures::{MemoryColoringReader, make_cd},
     };
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
@@ -4726,7 +4726,7 @@ mod diamond_fixtures {
         }
     }
 
-    /// Both voters' answer over one side's virtual endpoint, plus the state the
+    /// Both voters' answer over one subgroup's virtual endpoint, plus the state the
     /// tree vote answered from, for the leaf-score comparison.
     struct VotePair {
         /// The tree vote's answer.
@@ -4849,7 +4849,7 @@ mod diamond_fixtures {
             let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(virtual_cd, &work).collect();
             events.extend(foreign_reds(
                 virtual_cd,
-                ForeignRedsSide { side_block: h(subgroup[0]), conflict_genesis: h(root) },
+                ForeignRedsSubgroup { subgroup_block: h(subgroup[0]), conflict_genesis: h(root) },
                 &zone.reach,
                 &work,
             ));
@@ -4963,7 +4963,7 @@ mod diamond_fixtures {
                 events.push(Arrival { block: h(block), blue: true, work: work(h(block)) });
                 events.extend(foreign_reds(
                     &cd,
-                    ForeignRedsSide { side_block: h(block), conflict_genesis: h(root) },
+                    ForeignRedsSubgroup { subgroup_block: h(block), conflict_genesis: h(root) },
                     &self.reach,
                     &work,
                 ));
@@ -5026,7 +5026,7 @@ mod diamond_fixtures {
     /// A chain block and the virtual endpoint draw diamond packets over the same
     /// candidate set with different winners. The virtual's first draw over the
     /// tips picks P2; the next draw, over the same candidates after they settled,
-    /// picks nobody, so the vote answers from the committed state. The side's
+    /// picks nobody, so the vote answers from the committed state. The subgroup's
     /// published entry still holds the first draw, and the comparison reads that
     /// stale state against the current view: the entry's leaf set carries the
     /// first winner P2 while the baseline's blue set never heard of it.
@@ -5168,7 +5168,12 @@ mod diamond_fixtures {
         let work = |hash: Hash| SignedWork::from(calc_work(zone.headers.get_bits(hash).unwrap()));
         let events_of = |cd: &ColoringData| -> Vec<Arrival<Hash, SignedWork>> {
             let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(cd, &work).collect();
-            events.extend(foreign_reds(cd, ForeignRedsSide { side_block: h(6), conflict_genesis: h(root) }, &zone.reach, &work));
+            events.extend(foreign_reds(
+                cd,
+                ForeignRedsSubgroup { subgroup_block: h(6), conflict_genesis: h(root) },
+                &zone.reach,
+                &work,
+            ));
             events
         };
         let key_of = |cd: &ColoringData| {
@@ -5201,7 +5206,7 @@ mod diamond_fixtures {
         assert_vote_matches_baseline(&second, "same multiset, second order");
     }
 
-    /// Speculative resume, extension valid: two consecutive votes for one side with
+    /// Speculative resume, extension valid: two consecutive votes for one subgroup with
     /// the same selected parent, the second over a grown mergeset with stable
     /// colors. The extension must equal a from-scratch rebuild over the committed
     /// state with the whole current run.

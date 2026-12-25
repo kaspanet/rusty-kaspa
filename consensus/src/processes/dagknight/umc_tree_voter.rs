@@ -48,7 +48,7 @@ pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone
     /// Where the applied-arrival counter is recorded, when enabled.
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     counters: Option<Arc<DagknightCounters>>,
-    /// Skips the side's speculative states entirely: every run builds pure committed, for isolating the incremental layer's contribution.
+    /// Skips the subgroups' speculative states entirely: every run builds pure committed, for isolating the incremental layer's contribution.
     no_speculative: bool,
 }
 
@@ -78,7 +78,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         self
     }
 
-    /// Selects pure committed runs: the side's speculative state is never resumed, so a vote that builds applies its whole run over the selected parent's committed state; a view the zone already built still answers from the content key with zero applies.
+    /// Selects pure committed runs: the subgroup's speculative state is never resumed, so a vote that builds applies its whole run over the selected parent's committed state; a view the zone already built still answers from the content key with zero applies.
     pub fn with_no_speculative(mut self, no_speculative: bool) -> Self {
         self.no_speculative = no_speculative;
         self
@@ -181,7 +181,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     /// What this vote's run builds on: the subgroup's previous run when it can be
     /// extended (the module doc states the conditions), otherwise the selected
     /// parent's committed state with the whole run. A voter that skips the
-    /// side states never extends.
+    /// subgroup states never extends.
     fn speculative_resume(
         &self,
         tree: &UmcTreeStores<Hash, SignedWork>,

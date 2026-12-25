@@ -46,7 +46,7 @@ pub struct DagknightCounters {
     /// Total voting blocks of the voted zones, the effort a from-scratch vote would spend
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     total_zone_blocks: AtomicU64,
-    /// Votes answered from or extended on the side's published speculative state
+    /// Votes answered from or extended on the subgroup's published speculative state
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     total_from_speculative: AtomicU64,
     /// Votes rebuilt from the selected parent's committed state
@@ -102,7 +102,7 @@ impl DagknightCounters {
         self.total_voting_blocks.fetch_add(voting_blocks, Ordering::Relaxed);
     }
 
-    /// Record how much of a vote's run the tree actually applied (the arrivals beyond what the resumed speculative state already covered) and whether the run resumed the side's published speculative state or rebuilt from the committed anchor.
+    /// Record how much of a vote's run the tree actually applied (the arrivals beyond what the resumed speculative state already covered) and whether the run resumed the subgroup's published speculative state or rebuilt from the committed anchor.
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub fn record_speculative_stats(&self, applied_blocks: u64, from_speculative: bool) {
         self.total_applied_blocks.fetch_add(applied_blocks, Ordering::Relaxed);
@@ -189,7 +189,7 @@ pub struct DagknightCountersSnapshot {
     /// Voting blocks of the voted zones, the effort a from-scratch vote would spend
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub total_zone_blocks: u64,
-    /// Votes answered from or extended on the side's published speculative state
+    /// Votes answered from or extended on the subgroup's published speculative state
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub total_from_speculative: u64,
     /// Votes rebuilt from the selected parent's committed state
@@ -218,7 +218,7 @@ impl DagknightCountersSnapshot {
         if self.total_calls == 0 { 0.0 } else { self.total_voting_blocks as f64 / self.total_calls as f64 }
     }
 
-    /// Share of the votes answered from the side's published speculative state, in percent.
+    /// Share of the votes answered from the subgroup's published speculative state, in percent.
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub fn speculative_hit_rate(&self) -> f64 {
         let total = self.total_from_speculative + self.total_from_committed;

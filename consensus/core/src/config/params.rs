@@ -363,7 +363,7 @@ pub struct Params {
     /// DAGKnight activation DAA score
     pub dagknight_activation: ForkActivation,
 
-    /// Skips the UMC side states in dagknight's votes: a vote that builds applies its whole run over the selected parent's committed state, while a view the zone already built still answers from the content key with zero applies. A measurement knob, false on every network.
+    /// Skips the UMC subgroup states in dagknight's votes: a vote that builds applies its whole run over the selected parent's committed state, while a view the zone already built still answers from the content key with zero applies. A measurement knob, false on every network.
     pub dagknight_no_speculative: bool,
 }
 
