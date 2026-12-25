@@ -201,8 +201,6 @@ impl MemoryConflictZoneColoringStore {
     }
 
     /// Version id registered for `key`; `None` when it was never inserted.
-    /// Test introspection: production reads registrations through the version
-    /// map, never directly.
     #[cfg(test)]
     pub fn registered_version(&self, key: &ConflictZoneColoringKey) -> Option<u64> {
         self.versions.borrow().get(key).copied()
@@ -270,7 +268,9 @@ impl ConflictZoneColoringStore for MemoryConflictZoneColoringStore {
 /// A DB + cache implementation of `ConflictZoneColoringStore` trait, with concurrency support.
 #[derive(Clone)]
 pub struct DbConflictZoneColoringStore {
+    /// The database the store's records and registrations live in.
     db: Arc<DB>,
+    /// The coloring records behind the entry cache.
     access: CachedDbAccess<ConflictZoneColoringKey, Arc<ColoringData>>,
     /// Version ids registered at insert; shares the namespaces with the UMC
     /// tree's anchor map.
@@ -286,6 +286,7 @@ impl DbConflictZoneColoringStore {
     }
 
     /// The version map this store registers inserted conflicts through.
+    #[cfg(test)]
     pub fn versions(&self) -> &VersionMap<ConflictZoneColoringKey> {
         &self.versions
     }

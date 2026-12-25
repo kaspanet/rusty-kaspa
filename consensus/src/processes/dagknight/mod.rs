@@ -18,7 +18,7 @@ pub mod topology_iterator;
 #[cfg(test)]
 mod umc_baseline;
 pub mod umc_tree;
-pub mod umc_tree_voter;
+mod umc_tree_voter;
 pub mod umc_voting;
 
 pub struct GroupMetadata {

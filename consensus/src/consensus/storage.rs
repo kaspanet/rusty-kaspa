@@ -68,8 +68,7 @@ pub struct ConsensusStorage {
     pub virtual_stores: Arc<RwLock<VirtualStores>>,
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
     pub coloring_store: Arc<DbConflictZoneColoringStore>,
-    /// UMC tree facade over the same database: committed fills publish every
-    /// colored block's state through it, and every vote resumes one of them.
+    /// UMC tree facade over the same database, sharing the conflict-zone version map.
     pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
 
     // Append-only stores

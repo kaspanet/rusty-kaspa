@@ -673,7 +673,7 @@ mod tests {
 
         coloring_ghostdag_store.insert(genesis_hash, Arc::new(coloring_gd_manager.genesis_ghostdag_data())).unwrap();
 
-        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
+        let (_lt, tree_store, coloring_store, _db) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -875,7 +875,7 @@ mod tests {
 
         topology_ghostdag_store.insert(genesis_hash, Arc::new(topology_gd_manager.genesis_ghostdag_data())).unwrap();
 
-        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
+        let (_lt, tree_store, coloring_store, _db) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -953,7 +953,7 @@ mod tests {
         let mut relations = MemoryRelationsStore::new();
         let headers_store = Arc::new(MemoryHeaderStore::new());
 
-        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
+        let (_lt, tree_store, coloring_store, _db) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store: coloring_store.clone(),
@@ -1069,7 +1069,7 @@ mod tests {
         t1_header.daa_score = 1;
         headers_store.insert(Arc::new(t1_header));
 
-        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
+        let (_lt, tree_store, coloring_store, _db) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
@@ -1119,7 +1119,7 @@ mod tests {
         t2_header.daa_score = 1;
         headers_store.insert(Arc::new(t2_header));
 
-        let (_lt, tree_store, coloring_store) = test_facade_with_coloring();
+        let (_lt, tree_store, coloring_store, _db) = test_facade_with_coloring();
         let dk_executor = DagknightExecutor {
             genesis_hash,
             coloring_store,
@@ -1203,7 +1203,7 @@ mod tests {
                 side2 = add_chain_side(&mut builder, &headers_store, genesis, side2_len, &mut next_id);
             }
 
-            let (db_lifetime, tree_store, coloring_store) = test_facade_with_coloring();
+            let (db_lifetime, tree_store, coloring_store, _db) = test_facade_with_coloring();
             let executor = DagknightExecutor {
                 genesis_hash: genesis,
                 coloring_store,

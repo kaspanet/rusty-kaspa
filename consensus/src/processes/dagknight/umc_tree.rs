@@ -48,7 +48,7 @@ pub(crate) mod test_support {
 
     use kaspa_consensus_core::KType;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{CachePolicy, ConnBuilder, StoreResult, VersionMap, VersionNamespaces};
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DB, StoreResult, VersionMap, VersionNamespaces};
     use kaspa_database::utils::DbLifetime;
     use kaspa_hashes::Hash;
 
@@ -99,12 +99,15 @@ pub(crate) mod test_support {
 
     /// A UMC tree facade and a committed coloring store over one temporary
     /// database and one version map: the production sharing of one id image,
-    /// for rigs that both insert colorings and publish states. The caller drops
-    /// the returned lifetime after everything built on the stores.
-    pub(crate) fn test_facade_with_coloring() -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>, Arc<DbConflictZoneColoringStore>) {
+    /// for rigs that both insert colorings and publish states.
+    /// The database handle is returned for checks that read around the stores' caches.
+    /// The caller drops the returned lifetime after everything built on the stores.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn test_facade_with_coloring()
+    -> (DbLifetime, Arc<UmcTreeStores<Hash, SignedWork>>, Arc<DbConflictZoneColoringStore>, Arc<DB>) {
         let (lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
         let coloring = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        (lt, Arc::new(UmcTreeStores::new(db, versions, Capacities::PRODUCTION)), coloring)
+        (lt, Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION)), coloring, db)
     }
 }

@@ -18,7 +18,7 @@ use crate::{
         dagknight::{
             AncestryProbe, AppendableSegmentTreeApi, Arrival, DeltaOutcome, OpenTree,
             umc_tree::{UmcTreeStoreReader, UmcTreeStores},
-            umc_voting::{SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
+            umc_voting::{ForeignRedsSide, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
     },
@@ -38,7 +38,7 @@ pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone
     headers_store: Arc<O>,
     /// Reachability behind the ancestry probes.
     reachability_service: MTReachabilityService<R>,
-    /// The UMC tree the vote reads and publishes states through.
+    /// The UMC tree whose published states the vote resumes.
     store: Arc<UmcTreeStores<Hash, SignedWork>>,
     /// Work the root minimum may fall short of.
     deficit: SignedWork,
@@ -54,48 +54,27 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     ) -> Self {
         Self { headers_store, reachability_service, store, deficit }
     }
-}
 
-impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for TreeUmcVoter<O, R> {
-    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
-        let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
-        let events = self.zone_events(ctx, &work);
-        let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
-        let (accepted, minimum) = self.decide(ctx, &events, &is_ancestor);
-        let root_minimum = minimum.unwrap_or_else(SignedWork::zero);
-
-        debug!(
-            "umc tree vote: k={} | deficit={} | accepted={} | root_minimum={} | voting_blocks={}",
-            ctx.k,
-            self.deficit,
-            accepted,
-            root_minimum,
-            events.len()
-        );
-
-        VoteResult { root_minimum, accepted, voting_blocks: events.len() as u64 }
-    }
-}
-
-impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R> {
     /// The vote's arrival run, oldest first: the virtual mergeset's blues
     /// beyond the selected parent and the reds of the sides the subgroup does
     /// not belong to.
-    fn zone_events(&self, ctx: &UmcVotingContext<'_>, work: &impl Fn(Hash) -> SignedWork) -> Vec<Arrival<Hash, SignedWork>> {
-        let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(ctx.virtual_cd, work).collect();
-        events.extend(foreign_reds(ctx.virtual_cd, ctx.subgroup[0], ctx.conflict_genesis, &self.reachability_service, work));
+    fn zone_events(&self, ctx: &UmcVotingContext<'_>) -> Vec<Arrival<Hash, SignedWork>> {
+        let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
+        let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(ctx.virtual_cd, &work).collect();
+        events.extend(foreign_reds(
+            ctx.virtual_cd,
+            ForeignRedsSide { side_block: ctx.subgroup[0], conflict_genesis: ctx.conflict_genesis },
+            &self.reachability_service,
+            &work,
+        ));
         events
     }
 
     /// Resolve the vote over `events`: resume the virtual selected parent's
     /// published state, apply the whole run over it and return the
     /// qualification and the root minimum it rests on.
-    fn decide(
-        &self,
-        ctx: &UmcVotingContext<'_>,
-        events: &[Arrival<Hash, SignedWork>],
-        is_ancestor: &impl Fn(AncestryProbe<'_, Hash>) -> bool,
-    ) -> (bool, Option<SignedWork>) {
+    fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>) {
+        let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
         let tree = &self.store;
         let key = ConflictZoneColoringKey::new(ctx.conflict_genesis, ctx.virtual_cd.selected_anchor, ctx.k, false);
         let extends = tree
@@ -108,5 +87,24 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let mut builder = tree.begin(ctx.k, OpenTree { extends: Some(extends), publishes_at: publishes_at.get() }, is_ancestor);
         let DeltaOutcome { accepted, minimum } = builder.apply_delta(events.iter().copied(), self.deficit);
         (accepted, minimum)
+    }
+}
+
+impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for TreeUmcVoter<O, R> {
+    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
+        let events = self.zone_events(ctx);
+        let (accepted, minimum) = self.decide(ctx, &events);
+        let root_minimum = minimum.unwrap_or_else(SignedWork::zero);
+
+        debug!(
+            "umc tree vote: k={} | deficit={} | accepted={} | root_minimum={} | voting_blocks={}",
+            ctx.k,
+            self.deficit,
+            accepted,
+            root_minimum,
+            events.len()
+        );
+
+        VoteResult { root_minimum, accepted, voting_blocks: events.len() as u64 }
     }
 }
