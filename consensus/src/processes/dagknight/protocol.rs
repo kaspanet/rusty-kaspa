@@ -9,11 +9,9 @@ use parking_lot::RwLock;
 use crate::processes::dagknight::umc_voting::{SignedWork, UmcVoter, UmcVotingContext};
 
 #[cfg(feature = "baseline-debugging")]
-use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
-#[cfg(feature = "baseline-debugging")]
 use crate::processes::dagknight::umc_baseline::BaselineUmcVoter;
 #[cfg(feature = "baseline-debugging")]
-use crate::processes::dagknight::umc_tree::{SpeculativeKey, UmcTreeStoreReader};
+use crate::processes::dagknight::umc_tree::UmcTreeStoreReader;
 
 use crate::{
     model::{
@@ -280,21 +278,11 @@ impl<
         virtual_cd: &ColoringData,
         k: KType,
         conflict_zone_manager: &ConflictZoneManager<C, O, D, R>,
+        answered_state: Option<u64>,
     ) {
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
-        let nca = self.reachability_service.get_next_chain_ancestor(subgroup[0], conflict_genesis);
-        let side = SpeculativeKey::new(conflict_genesis, k, nca);
-        // The state the vote answered from: the side's published speculative
-        // state, or the selected parent's committed state when an empty virtual
-        // mergeset over a first run needed no speculative publication.
-        let state_id = match self.umc_tree_store.speculative_entry(&side).expect("speculative entry read failed") {
-            Some(entry) => entry.id,
-            None => self
-                .umc_tree_store
-                .resolve_anchor(&ConflictZoneColoringKey::new(conflict_genesis, virtual_cd.selected_anchor, k, false))
-                .expect("anchor resolution failed")
-                .expect("the virtual selected parent is a colored chain block, so it is registered"),
-        };
+        // The state the vote itself answered from: the id it published at, resolved from a content key, or read off the side's run, so the comparison always names the state that actually answered.
+        let state_id = answered_state.expect("the tree vote names the state it answered from");
         let mut tree_scores: Vec<(Hash, SignedWork)> = self
             .umc_tree_store
             .scores(k, state_id)
@@ -427,8 +415,7 @@ impl<
         // group's NCA, so the anchor is constrained to the agreeing ancestors.
         let virtual_cd = conflict_zone_manager.find_selected_anchor(all_tips, k_to_check, Some(group.nca), None);
 
-        let vote_result =
-            self.umc_tree_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
+        let vote_result = self.umc_tree_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
 
         self.counters.record_vote_stats(vote_result.voting_blocks);
 
@@ -436,7 +423,8 @@ impl<
         // so the results and every leaf score must agree or one of them is wrong.
         #[cfg(feature = "baseline-debugging")]
         {
-            let baseline_result = self.baseline_umc_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
+            let baseline_result =
+                self.baseline_umc_voting(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
             self.counters.record_zone_blocks(baseline_result.voting_blocks);
             if baseline_result.root_minimum != vote_result.root_minimum {
                 panic!(
@@ -459,7 +447,14 @@ impl<
                     k_to_check, conflict_genesis, baseline_result.root_minimum, vote_result.root_minimum
                 );
             }
-            self.check_baseline_leaf_scores(conflict_genesis, &group.subgroup, &virtual_cd, k_to_check, conflict_zone_manager);
+            self.check_baseline_leaf_scores(
+                conflict_genesis,
+                &group.subgroup,
+                &virtual_cd,
+                k_to_check,
+                conflict_zone_manager,
+                vote_result.answered_state,
+            );
         }
 
         vote_result.accepted
