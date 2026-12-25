@@ -35,32 +35,32 @@ pub(crate) fn merged_blues<'a>(
     cd.blues.iter().skip(1).map(move |&blue| Arrival { block: blue, blue: true, work: work(blue) })
 }
 
-/// A side of the zone: a block of the side, and the conflict genesis its next chain ancestor is taken below.
-pub(crate) struct ForeignRedsSide {
-    /// A block of the side.
-    pub(crate) side_block: Hash,
-    /// The conflict genesis the side sits below.
+/// A subgroup of the zone: a block of the subgroup, and the conflict genesis its next chain ancestor is taken below.
+pub(crate) struct ForeignRedsSubgroup {
+    /// A block of the subgroup.
+    pub(crate) subgroup_block: Hash,
+    /// The conflict genesis the subgroup sits below.
     pub(crate) conflict_genesis: Hash,
 }
 
-/// The reds of `cd` that vote against the side `side` names, as negative arrivals.
+/// The reds of `cd` that vote against the subgroup `subgroup` names, as negative arrivals.
 ///
-/// The nca of a side is the next chain ancestor of its blocks above the
-/// conflict genesis. A mergeset red of the own side is gray for that side and
-/// never votes, so only the other sides' reds arrive.
+/// The nca of a subgroup is the next chain ancestor of its blocks above the
+/// conflict genesis. A mergeset red of the own subgroup is gray for that subgroup and
+/// never votes, so only the other subgroups' reds arrive.
 pub(crate) fn foreign_reds<R: ReachabilityStoreReader + Clone>(
     cd: &ColoringData,
-    side: ForeignRedsSide,
+    subgroup: ForeignRedsSubgroup,
     reachability: &MTReachabilityService<R>,
     work: &impl Fn(Hash) -> SignedWork,
 ) -> Vec<Arrival<Hash, SignedWork>> {
     if cd.reds.is_empty() {
         return Vec::new();
     }
-    let own_side_nca = reachability.get_next_chain_ancestor(side.side_block, side.conflict_genesis);
+    let subgroup_nca = reachability.get_next_chain_ancestor(subgroup.subgroup_block, subgroup.conflict_genesis);
     cd.reds
         .iter()
-        .filter(|&red| !reachability.is_chain_ancestor_of(own_side_nca, *red))
+        .filter(|&red| !reachability.is_chain_ancestor_of(subgroup_nca, *red))
         .map(|&red| Arrival { block: red, blue: false, work: work(red) })
         .collect()
 }
@@ -114,7 +114,7 @@ pub mod test_fixtures {
     use parking_lot::RwLock;
     use serde::Deserialize;
 
-    use super::{ForeignRedsSide, SignedWork, UmcVotingContext, foreign_reds, merged_blues};
+    use super::{ForeignRedsSubgroup, SignedWork, UmcVotingContext, foreign_reds, merged_blues};
     use crate::{
         model::{
             services::reachability::{MTReachabilityService, ReachabilityService},
@@ -320,7 +320,7 @@ pub mod test_fixtures {
 
         /// One chain block's coloring arrivals, exactly the events a state build
         /// applies: the block's merged blues beyond its selected parent, the
-        /// block itself, and the reds of the sides the block does not belong to.
+        /// block itself, and the reds of the subgroups the block does not belong to.
         pub fn block_arrivals(&self, block: Hash) -> Vec<Arrival<Hash, SignedWork>> {
             let cd = self.reader.get_coloring_data(block);
             let work = |hash: Hash| SignedWork::from(calc_work(self.headers.get_bits(hash).unwrap()));
@@ -328,7 +328,7 @@ pub mod test_fixtures {
             events.push(Arrival { block, blue: true, work: work(block) });
             events.extend(foreign_reds(
                 &cd,
-                ForeignRedsSide { side_block: block, conflict_genesis: self.conflict_genesis },
+                ForeignRedsSubgroup { subgroup_block: block, conflict_genesis: self.conflict_genesis },
                 &self.reachability,
                 &work,
             ));
@@ -336,13 +336,13 @@ pub mod test_fixtures {
         }
 
         /// The virtual mergeset's arrivals: the merged blues beyond the selected
-        /// parent and the reds of the sides the subgroup does not belong to.
+        /// parent and the reds of the other subgroups.
         pub fn virtual_arrivals(&self) -> Vec<Arrival<Hash, SignedWork>> {
             let work = |hash: Hash| SignedWork::from(calc_work(self.headers.get_bits(hash).unwrap()));
             let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(self.virtual_cd.as_ref(), &work).collect();
             events.extend(foreign_reds(
                 self.virtual_cd.as_ref(),
-                ForeignRedsSide { side_block: self.subgroup[0], conflict_genesis: self.conflict_genesis },
+                ForeignRedsSubgroup { subgroup_block: self.subgroup[0], conflict_genesis: self.conflict_genesis },
                 &self.reachability,
                 &work,
             ));
