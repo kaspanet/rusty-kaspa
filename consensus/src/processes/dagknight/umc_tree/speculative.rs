@@ -1,7 +1,7 @@
-//! Speculative vote states: what the last vote for a conflict-zone side built,
-//! so the next vote for that side extends it instead of recomputing.
+//! Speculative vote states: what the last vote for a conflict-zone subgroup built,
+//! so the next vote for that subgroup extends it instead of recomputing.
 //!
-//! Each zone side has one row naming its latest run's head state, and every
+//! Each zone subgroup has one row naming its latest run's head state, and every
 //! speculative state has one existence key under its zone root. The row is
 //! advisory: losing it only costs a rebuild. The existence keys are not: the
 //! zone prune enumerates them, so a state that was superseded by a newer run
@@ -19,7 +19,7 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 use super::records::{Score, ScoreWire};
 use crate::processes::dagknight::Arrival;
 
-/// Identity of one conflict-zone side: `root_hash | k (u16 BE) | nca_hash`, 66 bytes.
+/// Identity of one conflict-zone subgroup: `root_hash | k (u16 BE) | nca_hash`, 66 bytes.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(C)]
 pub struct SpeculativeKey {
@@ -27,12 +27,12 @@ pub struct SpeculativeKey {
     root: Hash,
     /// K-partition, big-endian.
     k: U16,
-    /// The side's next chain ancestor above the zone root.
+    /// The subgroup's next chain ancestor above the zone root.
     nca: Hash,
 }
 
 impl SpeculativeKey {
-    /// Key of the side whose next chain ancestor above the zone `root` is `nca`.
+    /// Key of the subgroup whose next chain ancestor above the zone `root` is `nca`.
     pub fn new(root: Hash, k: KType, nca: Hash) -> Self {
         Self { root, k: U16::new(k), nca }
     }
@@ -44,7 +44,7 @@ impl AsRef<[u8]> for SpeculativeKey {
     }
 }
 
-/// The state a side's last vote published, and the arrival run that built it.
+/// The state a subgroup's last vote published, and the arrival run that built it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeculativeEntry<S: Score> {
     /// Head of the run: the state the last vote published.
@@ -86,11 +86,11 @@ impl AsRef<[u8]> for SpeculativeIndexKey {
     }
 }
 
-/// The side rows and the existence keys of speculative states.
+/// The subgroup rows and the existence keys of speculative states.
 pub(crate) struct SpeculativeStore {
     /// Database holding both namespaces.
     db: Arc<DB>,
-    /// Namespace prefix byte of the side rows.
+    /// Namespace prefix byte of the subgroup rows.
     row_prefix: u8,
     /// Namespace prefix byte of the existence keys.
     index_prefix: u8,
@@ -106,7 +106,7 @@ impl SpeculativeStore {
         }
     }
 
-    /// Entry of the side `key`, or `None` when the side has no speculative state.
+    /// Entry of the subgroup `key` names, or `None` when the subgroup has no speculative state.
     pub(crate) fn get<S: Score + ScoreWire>(&self, key: &SpeculativeKey) -> StoreResult<Option<SpeculativeEntry<S>>> {
         let Some(bytes) = self.db.get(DbKey::new(&[self.row_prefix], key.as_ref())).map_err(StoreError::DbError)? else {
             return Ok(None);
@@ -114,8 +114,8 @@ impl SpeculativeStore {
         Ok(Some(decode(&bytes)?))
     }
 
-    /// Put the side row of `key` and the existence key of `entry.id` into
-    /// `writer`, replacing the side's previous row; nothing becomes durable
+    /// Put the subgroup row of `key` and the existence key of `entry.id` into
+    /// `writer`, replacing the subgroup's previous row; nothing becomes durable
     /// until the batch commits.
     pub(crate) fn write_into<S: Score + ScoreWire>(
         &self,
@@ -128,7 +128,7 @@ impl SpeculativeStore {
         writer.put(index, [].as_slice()).map_err(StoreError::DbError)
     }
 
-    /// Delete every side row and every existence key of the zone rooted at
+    /// Delete every subgroup row and every existence key of the zone rooted at
     /// `root` into `writer`, and return the zone's speculative states as
     /// `(k, version)`. Nothing becomes durable until the batch commits.
     pub(crate) fn prune_rooted_into(&self, writer: &mut impl DbWriter, root: Hash) -> StoreResult<Vec<(KType, u64)>> {

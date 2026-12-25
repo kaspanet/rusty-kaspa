@@ -1,8 +1,8 @@
-//! The tree-based UMC vote: the virtual mergeset is applied over the published UMC tree states and the zone qualifies when the working tree's root minimum stays within the deficit. The vote resolves its view's content key first: a hit answers from the published state with zero applies, a miss registers the key and publishes the working tree at its id as the side's speculative state, so the next vote for the same side extends it instead of replaying the mergeset.
+//! The tree-based UMC vote: the virtual mergeset is applied over the published UMC tree states and the zone qualifies when the working tree's root minimum stays within the deficit. The vote resolves its view's content key first: a hit answers from the published state with zero applies, a miss registers the key and publishes the working tree at its id as the subgroup's speculative state, so the next vote for the same subgroup extends it instead of replaying the mergeset.
 //!
-//! A run extends the side's previous run when it selects the same parent, every arrival of the previous run is among its own arrivals with the same color, and no arrival new to the run is an ancestor of one already applied. Only the arrivals new to the run are applied, in the new run's order, blues before reds within the run.
+//! A run extends the subgroup's previous run when it selects the same parent, every arrival of the previous run is among its own arrivals with the same color, and no arrival new to the run is an ancestor of one already applied. Only the arrivals new to the run are applied, in the new run's order, blues before reds within the run.
 //!
-//! The head of a valid extension equals a from-scratch application of the same arrivals over the committed state. The scorer's arithmetic is exact: every arrival's effect is the signed work of its strict descendants, whatever the blue set's shape, so a leaf's score is a sum over the applied arrival multiset that does not depend on the arrangement of the leaves. The guards are the conditions under which the sums the extension accumulates equal that multiset: the same selected parent keeps the committed base, the membership and color conditions keep a previously applied arrival from applying twice or with a changed color, and the ancestry condition with the blues-before-reds order of a run keeps an applied arrival's write from missing a leaf appended after it. The ancestry condition covers what order alone does not: a block that was gray for the previous vote (own side, so never an arrival) can turn blue later while an arrival descending from it stays in the mergeset.
+//! The head of a valid extension equals a from-scratch application of the same arrivals over the committed state. The scorer's arithmetic is exact: every arrival's effect is the signed work of its strict descendants, whatever the blue set's shape, so a leaf's score is a sum over the applied arrival multiset that does not depend on the arrangement of the leaves. The guards are the conditions under which the sums the extension accumulates equal that multiset: the same selected parent keeps the committed base, the membership and color conditions keep a previously applied arrival from applying twice or with a changed color, and the ancestry condition with the blues-before-reds order of a run keeps an applied arrival's write from missing a leaf appended after it. The ancestry condition covers what order alone does not: a block that was gray for the previous vote (own subgroup, so never an arrival) can turn blue later while an arrival descending from it stays in the mergeset.
 
 use std::sync::Arc;
 
@@ -33,7 +33,7 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
     SignedWork::from(calc_work(bits) * u64::from(k.isqrt()))
 }
 
-/// UMC voter over the UMC tree. Resolves the view's content key first, then resumes the virtual selected parent's published state, applies the virtual mergeset over it, qualifies the working tree at the deficit, and publishes the working tree as the side's speculative state.
+/// UMC voter over the UMC tree. Resolves the view's content key first, then resumes the virtual selected parent's published state, applies the virtual mergeset over it, qualifies the working tree at the deficit, and publishes the working tree as the subgroup's speculative state.
 pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> {
     /// Headers of the zone's blocks, for their work.
     headers_store: Arc<O>,
@@ -70,7 +70,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events
     }
 
-    /// Content key of a virtual vote view: the hash of the zone root, the k partition, the side's next chain ancestor, the selected anchor, and the colored arrival multiset in block order. The multiset is the whole voting identity of the view: a block's work follows its header, and under exact arithmetic two views with the same multiset land on the same scores whatever their internal mergeset order, so identical views resolve the same key everywhere. The profile and the byte layout are part of the stored identity: a change re-registers every view.
+    /// Content key of a virtual vote view: the hash of the zone root, the k partition, the subgroup's next chain ancestor, the selected anchor, and the colored arrival multiset in block order. The multiset is the whole voting identity of the view: a block's work follows its header, and under exact arithmetic two views with the same multiset land on the same scores whatever their internal mergeset order, so identical views resolve the same key everywhere. The profile and the byte layout are part of the stored identity: a change re-registers every view.
     pub(crate) fn content_key(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> ConflictZoneColoringKey {
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let mut pairs: Vec<(Hash, u8)> = events.iter().map(|arrival| (arrival.block, u8::from(arrival.blue))).collect();
@@ -111,10 +111,10 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             .expect("anchor resolution failed")
             .expect("the virtual selected parent is a colored chain block, so it is registered");
         let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
-        let side = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
-        let resume = self.speculative_resume(tree, &side, sp, events, committed);
+        let subgroup_key = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
+        let resume = self.speculative_resume(tree, &subgroup_key, sp, events, committed);
         if resume.run.is_empty() {
-            // The side's previous run already carries this vote's arrivals while the view's content key is not registered: the state the entry points at answers, and nothing publishes.
+            // The subgroup's previous run already carries this vote's arrivals while the view's content key is not registered: the state the entry points at answers, and nothing publishes.
             let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("speculative qualification read failed");
             let minimum = tree.minimum_score(k, resume.extends).expect("speculative minimum read failed");
             return (accepted, minimum);
@@ -124,7 +124,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let mut builder = tree.begin(k, OpenTree { extends: Some(resume.extends), publishes_at }, is_ancestor);
         let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit);
         let entry = SpeculativeEntry { id: publishes_at, sp, events: events.to_vec() };
-        match tree.publish_speculative(k, builder.finish(), &side, &entry, publishes_at) {
+        match tree.publish_speculative(k, builder.finish(), &subgroup_key, &entry, publishes_at) {
             Ok(_) => (accepted, minimum),
             // A concurrent vote for the identical view won this id's publish: the state it left there is this view's own answer, the identical colored arrival multiset lands on the same scores, so the losing vote answers from it and records its run against it.
             Err(StoreError::KeyAlreadyExists(_)) => {
@@ -132,7 +132,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
                     .resolve_anchor(&content_key)
                     .expect("content key resolution failed")
                     .expect("the key the vote registered resolves at its id");
-                tree.record_speculative(&side, &entry).expect("speculative row write failed");
+                tree.record_speculative(&subgroup_key, &entry).expect("speculative row write failed");
                 let accepted = tree.qualifies(k, id, self.deficit).expect("content state qualification read failed");
                 let minimum = tree.minimum_score(k, id).expect("content state minimum read failed");
                 (accepted, minimum)
@@ -141,18 +141,18 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         }
     }
 
-    /// What this vote's run builds on: the side's previous run when it can be
+    /// What this vote's run builds on: the subgroup's previous run when it can be
     /// extended (the module doc states the conditions), otherwise the selected
     /// parent's committed state with the whole run.
     fn speculative_resume(
         &self,
         tree: &UmcTreeStores<Hash, SignedWork>,
-        side: &SpeculativeKey,
+        subgroup_key: &SpeculativeKey,
         sp: Hash,
         events: &[Arrival<Hash, SignedWork>],
         committed: u64,
     ) -> SpeculativeResume {
-        let previous = tree.speculative_entry(side).expect("speculative entry read failed");
+        let previous = tree.speculative_entry(subgroup_key).expect("speculative entry read failed");
         let Some(entry) = previous else {
             return SpeculativeResume { extends: committed, run: events.to_vec() };
         };
@@ -196,7 +196,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
 
 /// What a vote's run builds on, and the arrivals it still has to apply.
 struct SpeculativeResume {
-    /// Published state the run extends: the side's previous run, or the
+    /// Published state the run extends: the subgroup's previous run, or the
     /// selected parent's committed state when there is nothing to extend.
     extends: u64,
     /// Arrivals to apply over `extends`, in order.

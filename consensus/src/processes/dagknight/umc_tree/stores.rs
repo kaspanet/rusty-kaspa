@@ -55,7 +55,7 @@ pub struct UmcTreeStores<T, S> {
     db: DbUmcTreeStore<T, S>,
     /// Both bounded caches under one lock.
     caches: Mutex<Caches<T, S>>,
-    /// The side rows and the existence keys of speculative vote states.
+    /// The subgroup rows and the existence keys of speculative vote states.
     speculative_store: SpeculativeStore,
 }
 
@@ -81,12 +81,12 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         }
     }
 
-    /// The side's latest speculative vote state, or `None` when it has none.
+    /// The subgroup's latest speculative vote state, or `None` when it has none.
     pub fn speculative_entry(&self, key: &SpeculativeKey) -> StoreResult<Option<SpeculativeEntry<S>>> {
         self.speculative_store.get(key)
     }
 
-    /// Publish `publish` as the speculative state of the side `key`, in one batch with everything that makes it findable again: the side's row and the state's existence key.
+    /// Publish `publish` as the speculative state of the subgroup `key` names, in one batch with everything that makes it findable again: the subgroup's row and the state's existence key.
     /// The id must be the one the content key's registration allocated and name the state `publish` publishes; a registered id is already durable, so the batch carries no id marker.
     /// A failed batch exposes nothing, and a read that misses the caches before the write-through is answered by the database.
     pub fn publish_speculative(
@@ -106,7 +106,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         Ok(publish.version)
     }
 
-    /// Record the side's latest run without publishing a state: the side's row
+    /// Record the subgroup's latest run without publishing a state: the subgroup's row
     /// and the existence key of `entry.id`, one batch, one commit.
     pub fn record_speculative(&self, key: &SpeculativeKey, entry: &SpeculativeEntry<S>) -> StoreResult<()> {
         let mut batch = WriteBatch::default();
@@ -114,7 +114,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         self.db.write(batch)
     }
 
-    /// Delete the zone's speculative states with their markers, side rows and
+    /// Delete the zone's speculative states with their markers, subgroup rows and
     /// existence keys into `writer`, and return the states as `(k, version)`.
     /// Nothing becomes visible until the caller's batch commits; pass the
     /// result to [`Self::forget_versions`] afterwards.
@@ -1086,7 +1086,7 @@ mod tests {
         assert_eq!(tree.minimum_score(k, fresh).unwrap(), Some(0));
     }
 
-    /// A registered id is durable with its registration, before any publish: the speculative publish then adds the state, the side row and the existence key in one batch, so a crash between the two leaves a key that resolves with no state behind it.
+    /// A registered id is durable with its registration, before any publish: the speculative publish then adds the state, the subgroup row and the existence key in one batch, so a crash between the two leaves a key that resolves with no state behind it.
     #[test]
     fn a_registered_id_is_durable_with_its_registration() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -1102,7 +1102,7 @@ mod tests {
         assert!(db.get(marker(id)).unwrap().is_some(), "the id is durable with its registration");
         assert_eq!(fresh_map().reserve().unwrap().get(), id + 1, "a fresh map moves past the id");
         assert_eq!(count_prefixed(&db, &index), 0, "no existence key before the publish");
-        assert!(stores.speculative_entry(&key).unwrap().is_none(), "no side row before the publish");
+        assert!(stores.speculative_entry(&key).unwrap().is_none(), "no subgroup row before the publish");
         assert!(stores.metadata(0, id).unwrap().is_none(), "the registration published no state");
 
         stores
@@ -1110,7 +1110,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(count_prefixed(&db, &index), 1, "the existence key committed with the publish");
-        assert!(stores.speculative_entry(&key).unwrap().is_some(), "the side row committed with the publish");
+        assert!(stores.speculative_entry(&key).unwrap().is_some(), "the subgroup row committed with the publish");
         assert_eq!(stores.scores(0, id).unwrap(), leaf_scores(&[(3, 0)]), "the state committed with the publish");
     }
 
@@ -1120,7 +1120,7 @@ mod tests {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let stores = facade(db, 100, 100, 0);
         let key = anchor_key(AnchorInput { root: 11, pov: 33, k: 0 });
-        let side = SpeculativeKey::new(Hash::from_u64_word(11), 0, Hash::from_u64_word(22));
+        let subgroup_key = SpeculativeKey::new(Hash::from_u64_word(11), 0, Hash::from_u64_word(22));
 
         // The winner's registration and publish, at the id the losing vote shares.
         let shared = stores.register_version(key.clone()).unwrap();
@@ -1128,7 +1128,7 @@ mod tests {
             .publish_speculative(
                 0,
                 leaf_state(shared, 3),
-                &side,
+                &subgroup_key,
                 &SpeculativeEntry { id: shared, sp: Hash::from_u64_word(44), events: vec![] },
                 shared,
             )
@@ -1143,7 +1143,7 @@ mod tests {
         assert_eq!(id, shared, "the entry keeps the id the publish proved");
     }
 
-    /// The zone prune returns every speculative state under the root, head and superseded states alike, and deletes their records, metadata and markers with the side rows; a state of another zone stays out of the prune.
+    /// The zone prune returns every speculative state under the root, head and superseded states alike, and deletes their records, metadata and markers with the subgroup rows; a state of another zone stays out of the prune.
     #[test]
     fn speculative_states_leave_with_the_zone() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -1154,7 +1154,7 @@ mod tests {
         let index = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex), root.as_slice());
         let marker = |id: u64| prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &id.to_be_bytes());
 
-        // Two runs for the side: the second replaces the first.
+        // Two runs for the subgroup: the second replaces the first.
         let mut heads = Vec::new();
         for (pov, value, sp) in [(60u64, 3u64, 33u64), (61, 4, 44)] {
             let id = stores.register_version(anchor_key(AnchorInput { root: 11, pov, k: 0 })).unwrap();
@@ -1169,7 +1169,7 @@ mod tests {
                 .unwrap();
             heads.push(id);
         }
-        assert_eq!(stores.speculative_entry(&key).unwrap().unwrap().id, heads[1], "the second run replaced the side's row");
+        assert_eq!(stores.speculative_entry(&key).unwrap().unwrap().id, heads[1], "the second run replaced the subgroup's row");
         // A speculative state of another zone stays out of the prune.
         let other = SpeculativeKey::new(Hash::from_u64_word(99), 0, Hash::from_u64_word(22));
         let other_id = stores.register_version(anchor_key(AnchorInput { root: 99, pov: 70, k: 0 })).unwrap();
@@ -1193,7 +1193,7 @@ mod tests {
         pruned.sort_unstable();
         assert_eq!(pruned, vec![(0, heads[0]), (0, heads[1])], "the prune returns the superseded state and the head alike");
         assert_eq!(count_prefixed(&db, &index), 0, "the zone's existence keys are gone");
-        assert_eq!(db.get(row).unwrap(), None, "the side row is gone");
+        assert_eq!(db.get(row).unwrap(), None, "the subgroup row is gone");
         for id in heads {
             assert!(db.get(marker(id)).unwrap().is_none(), "marker of state {id} is gone");
             assert!(stores.metadata(0, id).unwrap().is_none(), "state {id} is gone");
@@ -1202,7 +1202,7 @@ mod tests {
                 "state {id} reads as never published"
             );
         }
-        assert!(stores.speculative_entry(&key).unwrap().is_none(), "the side has no speculative state");
+        assert!(stores.speculative_entry(&key).unwrap().is_none(), "the subgroup has no speculative state");
         // The other zone's state stands.
         assert!(stores.metadata(0, other_id).unwrap().is_some(), "another zone's speculative state stands");
         assert!(stores.speculative_entry(&other).unwrap().is_some());
