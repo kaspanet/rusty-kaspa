@@ -676,6 +676,7 @@ Do you confirm? (y/n)";
                 .with_db_path(utxoindex_db_dir.clone())
                 .with_files_limit(utxo_files_limit)
                 .with_preset(rocksdb_preset)
+                .with_mem_budget(rocksdb_mem_budget)
                 .with_wal_dir(wal_dir.clone())
                 .with_cache_budget(cache_budget)
                 .build()
