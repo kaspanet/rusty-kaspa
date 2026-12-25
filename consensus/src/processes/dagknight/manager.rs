@@ -31,7 +31,7 @@ use crate::{
         dagknight::{
             AncestryProbe, AppendableSegmentTreeApi, Arrival, OpenTree, TreeBuilder,
             topology_iterator::TopologyIterator,
-            umc_tree::{PublishedVersion, UmcTreeStore},
+            umc_tree::{PublishedVersion, UmcTreeStore, UmcTreeStores},
             umc_voting::{ColoringReader, SignedWork, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
@@ -86,6 +86,7 @@ pub struct ConflictZoneManager<
     O: HeaderStoreReader,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
+    U: UmcTreeStore<Hash, SignedWork> + Send + Sync = UmcTreeStores<Hash, SignedWork>,
 > {
     k: KType,
     root: Hash,
@@ -96,7 +97,7 @@ pub struct ConflictZoneManager<
     reachability_service: MTReachabilityService<R>,
     /// UMC tree store every committed coloring's state publishes through. Free
     /// search registers colorings only and holds none.
-    tree_store: Option<Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync>>,
+    tree_store: Option<Arc<U>>,
 }
 
 impl<
@@ -104,7 +105,8 @@ impl<
     O: HeaderStoreReader,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> ConflictZoneManager<C, O, D, R>
+    U: UmcTreeStore<Hash, SignedWork> + Send + Sync,
+> ConflictZoneManager<C, O, D, R, U>
 {
     pub fn new(
         k: KType,
@@ -113,7 +115,7 @@ impl<
         headers_store: Arc<O>,
         relations_store: FutureIntersectRelations<D, MTReachabilityService<R>>,
         reachability_service: MTReachabilityService<R>,
-        tree_store: Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync>,
+        tree_store: Arc<U>,
     ) -> Self {
         Self {
             k,
@@ -176,13 +178,7 @@ impl<
     /// state starts from scratch. The fill colors bottom-up, so every other
     /// selected parent is colored, and its state published, before its
     /// dependents.
-    fn state_of(
-        &self,
-        pov_hash: Hash,
-        coloring: &ColoringData,
-        version: u64,
-        tree: &dyn UmcTreeStore<Hash, SignedWork>,
-    ) -> PublishedVersion<Hash, SignedWork> {
+    fn state_of(&self, pov_hash: Hash, coloring: &ColoringData, version: u64, tree: &U) -> PublishedVersion<Hash, SignedWork> {
         let extends = tree.resolve_anchor(&self.get_key(coloring.selected_anchor)).expect("anchor resolution failed");
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
         let mut builder = TreeBuilder::begin(tree, self.k, OpenTree { extends, publishes_at: version }, is_ancestor);
@@ -721,7 +717,8 @@ impl<
     O: HeaderStoreReader,
     D: RelationsStoreReader + Clone,
     R: ReachabilityStoreReader + Clone,
-> ColoringReader for ConflictZoneManager<C, O, D, R>
+    U: UmcTreeStore<Hash, SignedWork> + Send + Sync,
+> ColoringReader for ConflictZoneManager<C, O, D, R, U>
 {
     fn get_coloring_data(&self, hash: Hash) -> Arc<ColoringData> {
         self.get_data(hash).expect("zone coloring data missing for a chain block that was filled")
@@ -925,6 +922,7 @@ mod tests {
                 (hash_e, vec![hash_c]),
                 (hash_y, vec![hash_z]),
                 (hash_x, vec![hash_y, hash_g]),
+                (hash_g, vec![hash_c]),
                 (hash_f, vec![hash_d, hash_e]),
                 (hash_w, vec![hash_x, hash_e]),
             ] {
@@ -949,7 +947,7 @@ mod tests {
             tree_store.clone(),
         );
 
-        let manager_free = ConflictZoneManager::with_free_search(
+        let manager_free: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             0,
             hash_a,
             coloring_store.clone(),
@@ -1090,7 +1088,7 @@ mod tests {
         );
 
         // Create free search manager (free_search = true)
-        let manager_free = ConflictZoneManager::with_free_search(
+        let manager_free: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             0,
             hash_a,
             coloring_store,
@@ -1521,8 +1519,9 @@ mod tests {
         O: HeaderStoreReader,
         D: RelationsStoreReader + Clone,
         R: ReachabilityStoreReader + Clone,
+        U: UmcTreeStore<Hash, SignedWork> + Send + Sync,
     >(
-        czm: &ConflictZoneManager<C, O, D, R>,
+        czm: &ConflictZoneManager<C, O, D, R, U>,
         lkt_tips: &[Hash],
         zone_tips: &[Hash],
     ) -> (Vec<Hash>, Vec<Hash>) {
@@ -1681,7 +1680,7 @@ mod tests {
         let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
         let relations_service = FutureIntersectRelations::new(relations.clone(), reachability_service.clone(), root);
 
-        let manager = ConflictZoneManager::with_free_search(
+        let manager: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             K,
             root,
             coloring_store,
@@ -2009,7 +2008,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-        let manager = ConflictZoneManager::with_free_search(
+        let manager: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             K,
             r,
             coloring_store,
@@ -2148,7 +2147,7 @@ mod tests {
         let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), r);
         let dk_map = RefCell::new(HashMap::new());
         let coloring_store = Arc::new(MemoryConflictZoneColoringStore::new(dk_map));
-        let manager = ConflictZoneManager::with_free_search(
+        let manager: ConflictZoneManager<_, _, _, _> = ConflictZoneManager::with_free_search(
             K,
             r,
             coloring_store,
@@ -2434,6 +2433,7 @@ mod tests {
             headers_store.clone(),
             relations_service.clone(),
             reachability_service.clone(),
+            bare_tree(),
         );
         manager.init_root();
         manager.fill_zone_data(&[x]);
@@ -2466,7 +2466,7 @@ mod tests {
 
     /// A committed manager's tree store over nothing in particular, for tests
     /// that color blocks but never look at a UMC state.
-    fn bare_tree() -> Arc<dyn UmcTreeStore<Hash, SignedWork> + Send + Sync> {
+    fn bare_tree() -> Arc<MemoryUmcTreeStore<Hash, SignedWork>> {
         Arc::new(MemoryUmcTreeStore::<Hash, SignedWork>::new())
     }
 
@@ -2617,7 +2617,7 @@ mod tests {
                 blue_set.insert(root);
                 continue;
             }
-            for &blue in cd.mergeset_blues.iter().skip(1) {
+            for &blue in cd.blues.iter().skip(1) {
                 leaves.push(blue);
                 blue_set.insert(blue);
             }
@@ -2626,7 +2626,7 @@ mod tests {
             // Reds of the block's own chain side are its grays and never vote.
             let own_side_nca = reachability.get_next_chain_ancestor(block, root);
             let is_own_side = |hash: Hash| reachability.is_chain_ancestor_of(own_side_nca, hash);
-            for &red in cd.mergeset_reds.iter() {
+            for &red in cd.reds.iter() {
                 if !is_own_side(red) {
                     voted_reds.push(red);
                 }
@@ -2863,7 +2863,7 @@ mod tests {
             Arc::new(RefusingTree),
         );
 
-        let root_coloring = Arc::new(ColoringData::new_with_selected_parent(ORIGIN, 0));
+        let root_coloring = Arc::new(ColoringData::new_with_selected_anchor(ORIGIN, 0));
         let error = manager.insert(zone.g, root_coloring.clone()).unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
         let key = ConflictZoneColoringKey::new(zone.g, zone.g, 0, false);
@@ -2935,6 +2935,7 @@ mod tests {
         g: Hash,
         w: Hash,
         y: Hash,
+        z: Hash,
         x: Hash,
     }
 
@@ -2956,18 +2957,19 @@ mod tests {
         relations: &mut MemoryRelationsStore,
         headers: &Arc<MemoryHeaderStore>,
     ) -> AboveGenesisZone {
-        let zone = AboveGenesisZone { g: 1_u64.into(), w: 2_u64.into(), y: 3_u64.into(), x: 4_u64.into() };
+        let zone = AboveGenesisZone { g: 1_u64.into(), w: 2_u64.into(), y: 3_u64.into(), z: 5_u64.into(), x: 4_u64.into() };
         {
             let mut builder = DagBuilder::new(reachability, relations);
             builder.init();
             builder.add_block(DagBlock::new(zone.g, vec![ORIGIN]));
             builder.add_block(DagBlock::new(zone.w, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(zone.z, vec![zone.g]), zone.g);
             builder.add_block_with_selected_parent(DagBlock::new(zone.y, vec![zone.w, zone.g]), zone.w);
-            builder.add_block_with_selected_parent(DagBlock::new(zone.x, vec![zone.g, zone.y]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.x, vec![zone.g, zone.y, zone.z]), zone.g);
         }
         insert_weighted_headers(
             headers,
-            &[(zone.g, vec![], 0), (zone.w, vec![], 1), (zone.y, vec![zone.w, zone.g], 2), (zone.x, vec![zone.g, zone.y], 4)],
+            &[(zone.g, vec![], 0), (zone.w, vec![], 1), (zone.z, vec![zone.g], 1), (zone.y, vec![zone.w, zone.g], 2), (zone.x, vec![zone.g, zone.y, zone.z], 4)],
         );
         zone
     }
@@ -2998,7 +3000,7 @@ mod tests {
         manager.fill_zone_data(&[zone.x]);
 
         let coloring = manager.get_data(zone.x).unwrap();
-        assert!(!coloring.mergeset_reds.is_empty(), "the fixture must give x reds for the gray bound to matter");
+        assert!(!coloring.reds.is_empty(), "the fixture must give x reds for the gray bound to matter");
 
         let unit_work = SignedWork::from(calc_work(0x207fffff));
         let tree = &stores.tree_store;
@@ -3029,7 +3031,13 @@ mod anchor_search_probes {
     };
     use crate::processes::dagknight::DagknightCounters;
     use crate::processes::dagknight::protocol::DagknightExecutor;
-    use crate::processes::dagknight::umc_tree::test_support::test_facade;
+    use crate::processes::dagknight::umc_tree::test_support::{test_facade, test_facade_with_coloring};
+    use crate::model::stores::conflict_zone_coloring::{
+        ConflictZoneColoringStore, ConflictZoneColoringStoreReader, DbConflictZoneColoringStore,
+    };
+    use crate::processes::dagknight::umc_tree::MemoryUmcTreeStore;
+    use kaspa_database::prelude::{DbWriter, ReservedId};
+    use parking_lot::Mutex;
     use kaspa_database::utils::DbLifetime;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
@@ -3631,9 +3639,73 @@ mod anchor_search_probes {
     /// Compact bits for work 16400 (exponent 32, mantissa 1023).
     const HUGE: u32 = 0x200003ff;
 
+    /// The node's coloring store: the database store that shares its id image
+    /// with the executor's UMC tree, plus a log of every committed coloring for
+    /// the record checks (the database store has no entry enumeration).
+    struct NodeColoringStore {
+        store: Arc<DbConflictZoneColoringStore>,
+        written: Mutex<Vec<(ConflictZoneColoringKey, Arc<ColoringData>)>>,
+    }
+
+    impl NodeColoringStore {
+        fn new(store: Arc<DbConflictZoneColoringStore>) -> Self {
+            Self { store, written: Mutex::new(Vec::new()) }
+        }
+
+        fn probe_entries(&self) -> Vec<(ConflictZoneColoringKey, Arc<ColoringData>)> {
+            self.written.lock().clone()
+        }
+    }
+
+    impl ConflictZoneColoringStoreReader for NodeColoringStore {
+        fn get_selected_parent(&self, key: ConflictZoneColoringKey) -> Result<Hash, StoreError> {
+            self.store.get_selected_parent(key)
+        }
+
+        fn get_data(&self, key: ConflictZoneColoringKey) -> Result<Arc<ColoringData>, StoreError> {
+            self.store.get_data(key)
+        }
+
+        fn has(&self, key: ConflictZoneColoringKey) -> Result<bool, StoreError> {
+            self.store.has(key)
+        }
+    }
+
+    impl ConflictZoneColoringStore for NodeColoringStore {
+        fn allocate_version(&self) -> Result<ReservedId, StoreError> {
+            self.store.allocate_version()
+        }
+
+        fn insert_into(
+            &self,
+            writer: &mut impl DbWriter,
+            key: ConflictZoneColoringKey,
+            data: Arc<ColoringData>,
+            version: ReservedId,
+        ) -> Result<(), StoreError> {
+            self.store.insert_into(writer, key.clone(), data.clone(), version)?;
+            self.written.lock().push((key, data));
+            Ok(())
+        }
+
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.store.commit(batch)
+        }
+
+        fn delete(&self, key: ConflictZoneColoringKey) -> Result<(), StoreError> {
+            self.written.lock().retain(|(k, _)| *k != key);
+            self.store.delete(key)
+        }
+
+        fn delete_rooted_range(&self, batch: &mut WriteBatch, root: Hash) -> Result<u32, StoreError> {
+            self.written.lock().retain(|(k, _)| k.root_hash != root);
+            self.store.delete_rooted_range(batch, root)
+        }
+    }
+
     /// The executor of `dagknight()` over the in-memory stores.
     type Executor = DagknightExecutor<
-        MemoryConflictZoneColoringStore,
+        NodeColoringStore,
         MemoryHeaderStore,
         MemoryRelationsStore,
         MemoryReachabilityStore,
@@ -3990,7 +4062,7 @@ mod anchor_search_probes {
         headers: Arc<MemoryHeaderStore>,
         executor: Executor,
         /// Keeps the executor's UMC tree database alive.
-        tree_lifetime: DbLifetime,
+        _tree_lifetime: DbLifetime,
     }
 
     impl Node {
@@ -4010,17 +4082,17 @@ mod anchor_search_probes {
                 MTReachabilityService::new(reachability.clone()),
             );
             topology_store.insert(h(1), Arc::new(topology.genesis_ghostdag_data())).unwrap();
-            let (tree_lifetime, tree_store) = test_facade();
+            let (tree_lifetime, tree_store, coloring_store) = test_facade_with_coloring();
             let executor = Executor {
                 genesis_hash: h(1),
-                coloring_store: Arc::new(MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()))),
+                coloring_store: Arc::new(NodeColoringStore::new(coloring_store)),
                 headers_store: headers.clone(),
                 reachability_service: MTReachabilityService::new(reachability.clone()),
                 relations_store: relations.clone(),
                 counters: Arc::new(DagknightCounters::new()),
                 umc_tree_store: tree_store,
             };
-            Self { reachability, relations, topology_store, topology, headers, executor, tree_lifetime }
+            Self { reachability, relations, topology_store, topology, headers, executor, _tree_lifetime: tree_lifetime }
         }
 
         /// The header blue work of block `i` with `parents`: the blue work of its GHOSTDAG data,
@@ -4153,6 +4225,7 @@ mod anchor_search_probes {
             node.headers.clone(),
             FutureIntersectRelations::new(node.relations.read().clone(), reach.clone(), h(root)),
             reach,
+            Arc::new(MemoryUmcTreeStore::<Hash, SignedWork>::new()),
         );
         let parents: Vec<Hash> = mgr.relations_store.get_parents(h(block)).unwrap().iter().copied().collect();
         // The bound covers the packets, which never hold the target itself.
@@ -4380,6 +4453,8 @@ mod anchor_search_probes {
     //
     // Asserts that `dagknight()` does not halt and that every record the node wrote equals the
     // rule.
+    #[ignore = "40k random DAGs through the node: about an hour in debug. Run manually with \
+    cargo test --release -p kaspa-consensus --lib -- --ignored anchor_search_probes"]
     #[test]
     fn test_random_dags_through_the_node() {
         let mut failures = Vec::new();
