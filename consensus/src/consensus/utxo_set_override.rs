@@ -39,11 +39,12 @@ mod utxo_set_override_inner {
     }
 
     pub fn set_initial_utxo_set(initial_utxo_set: &UtxoCollection, consensus: Arc<Consensus>, genesis_hash: Hash) {
+        if initial_utxo_set.is_empty() {
+            return;
+        }
         let utxo_slice = &initial_utxo_set.iter().map(|(op, entry)| (*op, entry.clone())).collect_vec()[..];
         if consensus.config.block_version() == BLOCK_VERSION_PQ {
-            if !initial_utxo_set.is_empty() {
-                super::seed_quhash_genesis(&consensus, utxo_slice, genesis_queue(initial_utxo_set));
-            }
+            super::seed_quhash_genesis(&consensus, utxo_slice, genesis_queue(initial_utxo_set));
         } else {
             let mut genesis_multiset = MuHash::new();
             consensus.append_imported_pruning_point_utxos(utxo_slice, &mut genesis_multiset);

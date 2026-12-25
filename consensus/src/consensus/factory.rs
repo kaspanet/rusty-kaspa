@@ -298,8 +298,6 @@ impl Factory {
     ) -> Self {
         assert!(fd_budget > 0, "fd_budget has to be positive");
         let mut config = config.clone();
-        #[cfg(feature = "devnet-prealloc")]
-        set_genesis_utxo_commitment_from_config(&mut config);
         config.process_genesis = false;
         let management_store = Arc::new(RwLock::new(MultiConsensusManagementStore::new(management_db)));
         management_store.write().set_is_archival_node(config.is_archival);
@@ -499,11 +497,22 @@ mod tests {
 
     #[test]
     fn quhash_factory_distinguishes_restart_from_staging() {
+        use kaspa_consensus_core::config::{
+            ConfigBuilder,
+            params::{DEVNET_PARAMS, ForkActivation, SIMNET_PARAMS, TESTNET14_PARAMS},
+        };
+
+        check_quhash_restart(ConfigBuilder::new(TESTNET14_PARAMS).build());
+        for params in [DEVNET_PARAMS, SIMNET_PARAMS] {
+            let config = ConfigBuilder::new(params).edit_consensus_params(|p| p.pq_activation = ForkActivation::always()).build();
+            check_quhash_restart(config);
+        }
+    }
+
+    fn check_quhash_restart(config: super::Config) {
         use super::{ConsensusFactory, ConsensusNotificationRoot, Factory, MiningRules, RocksDbPreset};
-        use kaspa_consensus_core::config::{ConfigBuilder, params::TESTNET14_PARAMS};
         use std::sync::Arc;
 
-        let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
         let dir = get_kaspa_tempdir();
         let (_lifetime, management) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let (tx, _rx) = async_channel::unbounded();

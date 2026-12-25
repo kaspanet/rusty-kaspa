@@ -183,6 +183,10 @@ impl Args {
         #[cfg(feature = "devnet-prealloc")]
         if let Some(num_prealloc_utxos) = self.num_prealloc_utxos {
             config.initial_utxo_set = Arc::new(self.generate_prealloc_utxos(num_prealloc_utxos));
+            // Consensus, the database check, RPC and IBD must all use the same funded genesis.
+            if !config.initial_utxo_set.is_empty() {
+                kaspa_consensus::consensus::factory::set_genesis_utxo_commitment_from_config(config);
+            }
         }
     }
 

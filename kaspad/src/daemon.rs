@@ -447,13 +447,6 @@ do you confirm? (answer y/n or pass --yes to the Kaspad command line to confirm 
 
                 let headers_store = DbHeadersStore::new(consensus_db, CachePolicy::Empty, CachePolicy::Empty);
 
-                // Check the same genesis the factory derives from the configured funding.
-                #[cfg(feature = "devnet-prealloc")]
-                let config = {
-                    let mut config = (*config).clone();
-                    kaspa_consensus::consensus::factory::set_genesis_utxo_commitment_from_config(&mut config);
-                    config
-                };
                 if headers_store.has(config.genesis.hash).unwrap() {
                     debug!("Genesis is found in active consensus DB. No action needed.");
                 } else {
