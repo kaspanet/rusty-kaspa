@@ -103,7 +103,7 @@ pub struct DagknightExecutor<
     pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     pub reachability_service: MTReachabilityService<R>,
     pub counters: Arc<DagknightCounters>,
-    /// Skips the side's speculative states in every vote: the votes that build run pure committed, isolating the incremental layer's contribution; a view the zone already built still answers from the content key with zero applies.
+    /// Skips the subgroups' speculative states in every vote: the votes that build run pure committed, isolating the incremental layer's contribution; a view the zone already built still answers from the content key with zero applies.
     pub no_speculative: bool,
 }
 
@@ -284,7 +284,7 @@ impl<
         answered_state: Option<u64>,
     ) {
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
-        // The state the vote itself answered from: the id it published at, resolved from a content key, or read off the side's run, so the comparison always names the state that actually answered.
+        // The state the vote itself answered from: the id it published at, resolved from a content key, or read off the subgroup's run, so the comparison always names the state that actually answered.
         let state_id = answered_state.expect("the tree vote names the state it answered from");
         let mut tree_scores: Vec<(Hash, SignedWork)> = self
             .umc_tree_store

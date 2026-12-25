@@ -781,8 +781,8 @@ mod tree_voter_tests {
     fn answered_state_names_the_fresh_publish() {
         let fixture = Fixture::new();
         let rig = fixture.tree_rig();
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        assert!(rig.tree_store.speculative_entry(&side).unwrap().is_none(), "the side published nothing yet");
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        assert!(rig.tree_store.speculative_entry(&subgroup_key).unwrap().is_none(), "the subgroup published nothing yet");
 
         let voter = TreeUmcVoter::new(
             fixture.headers.clone(),
@@ -792,7 +792,7 @@ mod tree_voter_tests {
         );
         let result = voter.vote(&fixture.context());
 
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the vote published the side's run");
+        let entry = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the vote published the subgroup's run");
         assert_eq!(result.answered_state, Some(entry.id), "the answered state is the id the vote published at");
         let sp = fixture.virtual_cd.selected_anchor;
         assert_eq!(
@@ -818,13 +818,13 @@ mod tree_voter_tests {
 
         let repeat = voter.vote(&fixture.context());
         assert_eq!(repeat.answered_state, first.answered_state, "the repeat answers from the state the first vote published");
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the entry stands");
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the entry stands");
         assert_eq!(repeat.answered_state, Some(entry.id), "the hit names the entry's published state");
         assert_eq!(entry.events.len() as u64, first.voting_blocks, "the hit published nothing: the entry still carries the first run");
     }
 
-    /// The vote names the state it answered from: a view whose colored arrival set equals the side's entry while its multiset differs resolves no content key, yet has nothing to apply, and answers from the state the entry extends.
+    /// The vote names the state it answered from: a view whose colored arrival set equals the subgroup's entry while its multiset differs resolves no content key, yet has nothing to apply, and answers from the state the entry extends.
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     #[test]
     fn answered_state_names_the_extended_entry() {
@@ -837,8 +837,8 @@ mod tree_voter_tests {
             umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
         );
         let first = voter.vote(&fixture.context());
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let published = rig.tree_store.speculative_entry(&side).unwrap().expect("the first vote published").id;
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let published = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the first vote published").id;
 
         // The same colored arrivals with one red listed twice: the set the entry applied stands complete, so nothing is left to apply, while the multiset no longer matches the registered content key.
         let duplicated = {
@@ -857,11 +857,11 @@ mod tree_voter_tests {
 
         assert_eq!(second.answered_state, Some(published), "the empty run answers from the state the entry extends");
         assert_eq!(second.answered_state, first.answered_state, "the entry's state is what the first vote published");
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the entry stands");
+        let entry = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the entry stands");
         assert_eq!(entry.id, published, "the answer published nothing: the entry still names the first run's state");
     }
 
-    /// The vote names the state it answered from: an empty run over a side whose entry names another selected parent answers from the new parent's committed state while the stale entry stands, so a check comparing the vote's own answer reads the committed state, never the stale entry's.
+    /// The vote names the state it answered from: an empty run over a subgroup whose entry names another selected parent answers from the new parent's committed state while the stale entry stands, so a check comparing the vote's own answer reads the committed state, never the stale entry's.
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     #[test]
     fn answered_state_names_the_committed_state_over_a_stale_entry() {
@@ -874,10 +874,10 @@ mod tree_voter_tests {
             umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
         );
         let first = voter.vote(&fixture.context());
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let stale = rig.tree_store.speculative_entry(&side).unwrap().expect("the first vote published the side's entry");
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let stale = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the first vote published the subgroup's entry");
 
-        // The same side selects another chain block with no arrivals of its own: the entry names another parent, so the run rebuilds on the new parent's committed state and stays empty.
+        // The same subgroup selects another chain block with no arrivals of its own: the entry names another parent, so the run rebuilds on the new parent's committed state and stays empty.
         let moved = Arc::new(make_cd(9_u64.into(), vec![9_u64.into()], vec![], 8));
         let moved_ctx = UmcVotingContext {
             conflict_genesis: fixture.conflict_genesis,
@@ -892,7 +892,7 @@ mod tree_voter_tests {
         assert_eq!(second.answered_state, Some(committed), "the empty run answers from the new parent's committed state");
         assert_ne!(second.answered_state, Some(stale.id), "the answered state is not the stale entry's");
         assert_ne!(stale.sp, moved.selected_anchor, "the stale entry names another selected parent");
-        let entry_after = rig.tree_store.speculative_entry(&side).unwrap().expect("the stale entry stands");
+        let entry_after = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the stale entry stands");
         assert_eq!(entry_after.id, stale.id, "the answer published nothing over the stale entry");
         assert_eq!(first.answered_state, Some(stale.id), "the first vote had answered from its own publish");
     }
@@ -918,7 +918,7 @@ mod tree_voter_tests {
         assert_eq!(snapshot.from_content_key, 1, "the repeat answered from the view's registered key");
         assert_eq!(snapshot.total_applied_blocks, first.voting_blocks, "only the first vote applied arrivals");
         assert_eq!(snapshot.total_from_committed, 1, "the first vote built over the committed state");
-        assert_eq!(snapshot.total_from_speculative, 0, "no vote extended a side state");
+        assert_eq!(snapshot.total_from_speculative, 0, "no vote extended a subgroup state");
         assert_eq!(snapshot.shadow_applied, 2 * second.voting_blocks, "every vote's shadow applied the whole run");
         assert_eq!(snapshot.rebuilds_by_reclassification, 0, "no fallback happened");
     }

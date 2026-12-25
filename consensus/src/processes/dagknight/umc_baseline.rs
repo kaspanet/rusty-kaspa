@@ -12,7 +12,7 @@ use crate::{
     },
     processes::{
         dagknight::umc_tree_voter::umc_deficit_work,
-        dagknight::umc_voting::{ForeignRedsSide, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
+        dagknight::umc_voting::{ForeignRedsSubgroup, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         difficulty::calc_work,
     },
 };
@@ -54,7 +54,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> Baselin
             merged_blues(virtual_cd, &work).map(|arrival| (arrival.block, arrival.work)).collect();
         let mut reds: Vec<(Hash, SignedWork)> = foreign_reds(
             virtual_cd,
-            ForeignRedsSide { side_block: ctx.subgroup[0], conflict_genesis },
+            ForeignRedsSubgroup { subgroup_block: ctx.subgroup[0], conflict_genesis },
             &self.reachability_service,
             &work,
         )
@@ -67,7 +67,7 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> Baselin
             blues.push((block, work(block)));
             blues.extend(merged_blues(&cd, &work).map(|arrival| (arrival.block, arrival.work)));
             reds.extend(
-                foreign_reds(&cd, ForeignRedsSide { side_block: block, conflict_genesis }, &self.reachability_service, &work)
+                foreign_reds(&cd, ForeignRedsSubgroup { subgroup_block: block, conflict_genesis }, &self.reachability_service, &work)
                     .into_iter()
                     .map(|arrival| (arrival.block, arrival.work)),
             );
