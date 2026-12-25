@@ -154,7 +154,7 @@ mod tests {
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
     use super::super::records::NodeCoord;
-    use super::super::test_support::{AnchorInput, anchor_key, register};
+    use super::super::test_support::{AnchorInput, anchor_key, never, register};
     use crate::processes::dagknight::AppendableSegmentTreeApi;
 
     type Facade = UmcTreeStores<u64, i64>;
@@ -175,7 +175,7 @@ mod tests {
     /// starts a fresh chain. These tests exercise storage, not scoring.
     fn begin_fresh<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, extends: Option<u64>) -> TreeBuilder<'_, u64, i64, St> {
         let publishes_at = store.allocate().unwrap();
-        TreeBuilder::begin(store, k, OpenTree { extends, publishes_at }, |_: AncestryProbe<'_, u64>| false)
+        TreeBuilder::begin(store, k, OpenTree { extends, publishes_at }, never)
     }
 
     /// Publish one version anchoring at `anchor` and appending the new leaves
@@ -529,10 +529,8 @@ mod tests {
             let oracle_publishes_at = oracle.register_version(key.clone()).unwrap();
             assert_eq!(publishes_at, oracle_publishes_at, "both stores registered the same id");
             let (version, oracle_version) = {
-                let mut b = stores.begin(2, OpenTree { extends: anchor, publishes_at }, |_: AncestryProbe<'_, u64>| false);
-                let mut oracle_builder =
-                    oracle
-                        .begin(2, OpenTree { extends: anchor, publishes_at: oracle_publishes_at }, |_: AncestryProbe<'_, u64>| false);
+                let mut b = stores.begin(2, OpenTree { extends: anchor, publishes_at }, never);
+                let mut oracle_builder = oracle.begin(2, OpenTree { extends: anchor, publishes_at: oracle_publishes_at }, never);
                 for _op in 0..(1 + rng.below(6)) {
                     let leaves = b.blue_count();
                     match rng.below(4) {
@@ -706,7 +704,7 @@ mod tests {
         assert!(old_id < mid_id && mid_id < new_id);
 
         let publish_leaf = |publishes_at: u64, leaf: u64| {
-            let mut b = stores.begin(0, OpenTree { extends: None, publishes_at }, |_: AncestryProbe<'_, u64>| false);
+            let mut b = stores.begin(0, OpenTree { extends: None, publishes_at }, never);
             b.append_leaf(leaf);
             b.publish().unwrap()
         };

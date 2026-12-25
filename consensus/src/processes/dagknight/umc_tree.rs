@@ -65,13 +65,18 @@ pub(crate) mod test_support {
         ConflictZoneColoringKey::new(Hash::from_u64_word(input.root), Hash::from_u64_word(input.pov), input.k, false)
     }
 
+    /// The empty ancestry: no leaf is an ancestor of anything, so every appended leaf starts a fresh chain.
+    pub(crate) fn never(_: AncestryProbe<'_, u64>) -> bool {
+        false
+    }
+
     /// Publish, from scratch in partition `k`, the one-leaf state a builder
     /// writes for a tree's first leaf (of value `0`) under `anchor`: register
     /// the key and publish at its id; returns that id. The first leaf into an
     /// empty tree consults no ancestry, so the oracle's answers never matter.
     pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
         let publishes_at = store.register_version(anchor)?;
-        let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at }, |_: AncestryProbe<'_, u64>| false);
+        let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at }, never);
         builder.append_leaf(0);
         builder.publish()
     }

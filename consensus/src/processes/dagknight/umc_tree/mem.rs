@@ -122,7 +122,7 @@ mod tests {
     use super::*;
     use kaspa_database::prelude::StoreError;
 
-    use super::super::test_support::{AnchorInput, anchor_key, register};
+    use super::super::test_support::{AnchorInput, anchor_key, never, register};
     use crate::processes::dagknight::AppendableSegmentTreeApi;
 
     /// The memory store keeps the first registration of a key: registering it
@@ -141,7 +141,7 @@ mod tests {
         // The edge guard: a second state built at the same id is refused. It
         // extends nothing: an id is single-use, so no real flow extends and
         // publishes at one id.
-        let mut b = store.begin(0, OpenTree { extends: None, publishes_at: registered }, |_: AncestryProbe<'_, u64>| false);
+        let mut b = store.begin(0, OpenTree { extends: None, publishes_at: registered }, never);
         b.append_leaf(7);
         let error = b.publish().unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));

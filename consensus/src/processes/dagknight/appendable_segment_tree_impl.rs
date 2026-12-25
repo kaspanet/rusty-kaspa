@@ -5,15 +5,8 @@
 //! by coordinate, and publishes them as one immutable version. Child references
 //! select exact records; updating one branch cannot alter another.
 //!
-//! Arrivals are scored exactly: leaves are grouped into chains, each an
-//! ancestor-ordered path, so an arriving block's strict ancestors on a chain
-//! form a contiguous prefix whose exclusive end one binary search finds; the
-//! positions past that end are the block's non-ancestors there. The merged
-//! non-ancestors of all chains are corrected out of one full-range addition,
-//! so every leaf takes an arrival's signed work exactly when it is a strict
-//! ancestor of the arriving block, whatever the blue set's shape. The
-//! decomposition lives in memory only: it is derived from the anchor's
-//! published leaves at open and rebuilt from published records every time.
+//! Chains are ancestor-ordered paths derived deterministically at open.
+//! The decomposition is memory-only, rebuilt from published records each open.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -27,9 +20,8 @@ use super::umc_tree::PublishedVersion;
 use super::umc_tree::{LeafScore, collect_scores};
 use super::umc_tree::{NodeCoord, NodeRecord, NodeRef, Score, UmcTreeStore, VersionMetadata, bounds, child_of, min_opt};
 
-/// The builder's ancestry oracle over leaf values: whether one leaf value is
-/// a DAG ancestor of an arriving block. Oracles that answer reflexively are
-/// handled; every strict search excludes the source explicitly.
+/// The builder's ancestry oracle over leaf values: whether one leaf value is a DAG ancestor of an arriving block.
+/// Reflexive answers are allowed: every strict search excludes the source explicitly.
 type AncestryOracle<'a, T> = Box<dyn for<'p> Fn(AncestryProbe<'p, T>) -> bool + 'a>;
 
 /// What a new builder extends and the id it publishes at: `extends` names the
@@ -43,14 +35,11 @@ pub struct OpenTree {
     pub publishes_at: u64,
 }
 
-/// One mutable working tree over any `UmcTreeStore`: copies records on first
-/// edit, buffers them, and publishes them as one immutable version.
+/// One mutable working tree over any `UmcTreeStore`: copies records on first edit, buffers them, and publishes them as one immutable version.
 ///
-/// Reads through published records go to the store lazily, except the one
-/// open-time pass that materializes the anchor's leaves to derive the chain
-/// decomposition. Publishing consumes the builder. The version id is the one
-/// passed at `begin`, so every record and reference the builder buffers
-/// already carries the real published id.
+/// Reads through published records go to the store lazily, except the open pass that derives the chain decomposition.
+/// Publishing consumes the builder.
+/// The version id is the one passed at `begin`, so every record and reference the builder buffers already carries the real published id.
 pub struct TreeBuilder<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S> + ?Sized> {
     /// Store the builder reads published records from and publishes into.
     store: &'a St,
@@ -70,7 +59,7 @@ pub struct TreeBuilder<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S
     blue_count: u64,
     /// Ancestry oracle over leaf values, held for the builder's lifetime.
     is_ancestor: AncestryOracle<'a, T>,
-    /// Leaf values by position, materialized from the anchor at open and grown by each append.
+    /// Leaf values by position, inherited ones included.
     values: Vec<T>,
     /// Leaf positions grouped by chain; each chain is an ancestor-ordered path.
     chains: Vec<Vec<u64>>,
@@ -79,16 +68,10 @@ pub struct TreeBuilder<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S
 }
 
 impl<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T, S, St> {
-    /// Open a builder over `store` in partition `k`: from scratch, or
-    /// extending the published state named by `open.extends`, publishing at
-    /// `open.publishes_at` and consulting `is_ancestor` for all chain
-    /// navigation.
+    /// Open a builder over `store` in partition `k`: from scratch, or extending the published state named by `open.extends`, publishing at `open.publishes_at` and consulting `is_ancestor` for all chain navigation.
     ///
-    /// The open derives the chain decomposition from the anchor's published
-    /// leaves in one pass; opening the same published state twice derives the
-    /// same chains. Panics when `open.extends` names no published state of
-    /// partition `k` (the builder expects anchor metadata to exist) or when
-    /// the backing store read fails.
+    /// The open derives the chain decomposition from the anchor's published leaves in one pass.
+    /// Panics when `open.extends` names no published state of partition `k` (the builder expects anchor metadata to exist) or when the backing store read fails.
     pub(crate) fn begin(store: &'a St, k: KType, open: OpenTree, is_ancestor: impl Fn(AncestryProbe<'_, T>) -> bool + 'a) -> Self {
         let metadata = open
             .extends
@@ -136,11 +119,8 @@ impl<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBu
         collect_scores(self.root, |r| Ok(self.load(r))).expect("loads inside one builder are infallible")
     }
 
-    /// Derive the chain decomposition over the working tree's leaves in
-    /// position order: each leaf joins the first chain whose tail is a DAG
-    /// ancestor of it, else a fresh chain. Leaf positions are arrival order,
-    /// so an open over a published state reproduces the decomposition that
-    /// state's builder held. Read-only: nothing is loaded into the buffer.
+    /// Derive the chain decomposition over the working tree's leaves in position order: each leaf joins the first chain whose tail is a DAG ancestor of it, else a fresh chain.
+    /// Read-only: nothing is loaded into the buffer.
     // ponytail: chain counts that degrade toward the leaf count degrade
     // per-arrival probes toward a flat scan and this derivation toward
     // O(L^2); the upgrade is a smarter open-time assignment, never new storage.
@@ -184,21 +164,11 @@ impl<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBu
     /// ancestor-ordered paths, so the ancestors form a contiguous prefix;
     /// the search excludes the source explicitly, wherever its own leaf sits.
     fn strict_ancestor_end(&self, chain: &[u64], source: &T) -> Option<usize> {
-        let mut lo = 0usize;
-        let mut hi = chain.len();
-        while lo < hi {
-            let mid = (lo + hi).div_ceil(2);
-            let v_mid = &self.values[chain[mid - 1] as usize];
-            if (self.is_ancestor)(AncestryProbe { leaf: v_mid, block: source }) {
-                lo = mid;
-            } else {
-                hi = mid - 1;
-            }
+        let mut end = chain.partition_point(|&p| (self.is_ancestor)(AncestryProbe { leaf: &self.values[p as usize], block: source }));
+        if end > 0 && &self.values[chain[end - 1] as usize] == source {
+            end -= 1;
         }
-        if lo > 0 && &self.values[chain[lo - 1] as usize] == source {
-            lo -= 1;
-        }
-        (lo > 0).then_some(lo)
+        (end > 0).then_some(end)
     }
 
     /// The UMC test at `deficit` over an already-read root minimum.

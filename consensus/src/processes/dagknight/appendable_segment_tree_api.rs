@@ -42,13 +42,10 @@ pub struct DeltaOutcome<S> {
     pub minimum: Option<S>,
 }
 
-/// Maintenance of one working tree over a version store, exact for any
-/// blue-set shape. No flip operations: scores only ever move by the signed
-/// work of arrivals.
+/// Maintenance of one working tree over a version store, exact for any blue-set shape: scores only ever move by the signed work of arrivals.
 pub trait AppendableSegmentTreeApi<T, S> {
-    /// Appends `value` as a new leaf after all existing leaves, starting at
-    /// score zero. The value must not already hold a leaf; the arrival layer
-    /// guards duplicates.
+    /// Appends `value` as a new leaf after all existing leaves, starting at score zero.
+    /// The value must not already hold a leaf.
     fn append_leaf(&mut self, value: T);
 
     /// Add `delta` to every leaf score in `[a, b)`, lazily where whole
@@ -62,12 +59,7 @@ pub trait AppendableSegmentTreeApi<T, S> {
     /// Visit `(leaf index, value)` pairs in `[a, b)` left to right, read-only.
     fn scan_leaves(&self, a: u64, b: u64, f: &mut impl FnMut(u64, &T));
 
-    /// Apply one supplied arrival: every existing leaf that is a strict
-    /// ancestor of the arriving block takes the arrival's signed work,
-    /// whatever the blue set's shape. A blue whose value already holds a
-    /// leaf appends nothing, while its event still fires; a red with no
-    /// strict-ancestor leaf changes nothing at all. A blue appends its leaf
-    /// after its event, so no event touches the leaf it creates.
+    /// Apply one supplied arrival: a red with no strict-ancestor leaf is a no-op; a blue appends its leaf after its event.
     fn apply(&mut self, arrival: Arrival<T, S>);
 
     /// Apply a run of arrivals in order and return the final state's
