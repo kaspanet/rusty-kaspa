@@ -29,7 +29,7 @@ pub fn encode_metadata(cursor: &Cursor) -> [u8; METADATA_SIZE] {
         count: cursor.frame_count.into(),
         skip: cursor.skip.into(),
     };
-    metadata.as_bytes().try_into().unwrap()
+    zerocopy::transmute!(metadata)
 }
 
 /// Authenticate the cursor before using any peer-supplied count. Number imported frames from zero.
@@ -63,7 +63,7 @@ struct Link {
 
 pub fn encode_link(frame: &Frame) -> [u8; LINK_SIZE] {
     let link = Link { prev_tail: frame.prev_tail(), count: (frame.events().len() as u64).into(), root: frame.frame_root() };
-    link.as_bytes().try_into().unwrap()
+    zerocopy::transmute!(link)
 }
 
 /// Verify a link before reading the event payload.
