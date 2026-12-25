@@ -725,7 +725,12 @@ pub const TESTNET_PARAMS: Params = Params {
 };
 
 pub const TESTNET14_PARAMS: Params = Params {
-    dns_seeders: &["n-testnet-14.kaspa.ws"],
+    dns_seeders: &[
+        // This DNS seeder is run by supertypo
+        "n-testnet-14.kaspa.ws",
+        // This DNS seeder is run by Tiram
+        "seeder1-tn14.kaspad.net",
+    ],
     net: NetworkId::with_suffix(NetworkType::Testnet, 14),
     genesis: TESTNET14_GENESIS,
     timestamp_deviation_tolerance: TIMESTAMP_DEVIATION_TOLERANCE,
