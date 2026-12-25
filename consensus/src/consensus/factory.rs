@@ -388,7 +388,7 @@ impl ConsensusFactory for Factory {
         let db = self.open_db(dir, true);
 
         let session_lock = SessionLock::new();
-        let consensus = Arc::new(Consensus::new_inner(
+        let consensus = Arc::new(Consensus::new(
             db.clone(),
             Arc::new(self.config.to_builder().skip_adding_genesis().build()),
             session_lock.clone(),
@@ -397,7 +397,6 @@ impl ConsensusFactory for Factory {
             self.tx_script_cache_counters.clone(),
             entry.creation_timestamp,
             self.mining_rules.clone(),
-            true,
         ));
 
         // The default for the body_missing_anticone_set is an empty vector, which corresponds precisely to the state before a consensus commit.

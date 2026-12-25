@@ -29,7 +29,6 @@ use crate::{
             statuses::StatusesStoreReader,
             tips::{TipsStore, TipsStoreReader},
             utxo_set::{UtxoSetStore, UtxoSetStoreReader},
-            virtual_state::VirtualStateStoreReader,
         },
     },
     pipeline::{
@@ -57,7 +56,7 @@ use kaspa_consensus_core::{
     blockhash::BlockHashExtensions,
     blockstatus::BlockStatus,
     coinbase::MinerData,
-    constants::{BLOCK_VERSION, BLOCK_VERSION_PQ},
+    constants::BLOCK_VERSION,
     daa_score_timestamp::DaaScoreTimestamp,
     errors::{
         coinbase::CoinbaseResult,
@@ -93,7 +92,6 @@ use kaspa_database::prelude::StoreResult;
 use kaspa_database::prelude::StoreResultExt;
 use kaspa_hashes::Hash;
 use kaspa_muhash::MuHash;
-use kaspa_quhash_store::BlockQueueStore;
 use kaspa_smt_store::processor::SmtReadBounds;
 #[cfg(feature = "test-smt-pruning-diagnostics")]
 use kaspa_smt_store::processor::StaleSmtEntriesCount;
@@ -180,30 +178,6 @@ impl Consensus {
         creation_timestamp: u64,
         mining_rules: Arc<MiningRules>,
     ) -> Self {
-        Self::new_inner(
-            db,
-            config,
-            pruning_lock,
-            notification_root,
-            counters,
-            tx_script_cache_counters,
-            creation_timestamp,
-            mining_rules,
-            false,
-        )
-    }
-
-    fn new_inner(
-        db: Arc<DB>,
-        config: Arc<Config>,
-        pruning_lock: SessionLock,
-        notification_root: Arc<ConsensusNotificationRoot>,
-        counters: Arc<ProcessingCounters>,
-        tx_script_cache_counters: Arc<TxScriptCacheCounters>,
-        creation_timestamp: u64,
-        mining_rules: Arc<MiningRules>,
-        is_staging: bool,
-    ) -> Self {
         let params = &config.params;
         let perf_params = &config.perf;
         let is_consensus_exiting: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
@@ -213,20 +187,6 @@ impl Consensus {
         //
 
         let storage = ConsensusStorage::new(db.clone(), config.clone());
-        if params.block_version() == BLOCK_VERSION_PQ {
-            // Staging also skips genesis but has no virtual state until the pruning point is imported.
-            if is_staging || config.process_genesis {
-                assert!(!storage.virtual_stores.read().state.is_initialized().unwrap(), "expected a fresh QuHash database");
-            } else if storage.pruning_meta_stores.read().pruning_utxoset_stable_flag() {
-                // During proof sync or catch-up the sink cursor may still be downloading.
-                // The persisted queue belongs to the sink. Virtual already includes its own mergeset.
-                let state = storage.virtual_stores.read().state.get().expect("missing QuHash virtual state");
-                let sink = state.ghostdag_data.selected_parent;
-                let cursor = storage.block_queue_store.block_cursor(sink).expect("missing QuHash sink cursor");
-                let header = storage.headers_store.get_header(sink).unwrap();
-                assert_eq!(cursor.commitment(), header.utxo_commitment, "QuHash sink cursor does not match its header");
-            }
-        }
 
         //
         // Services and managers

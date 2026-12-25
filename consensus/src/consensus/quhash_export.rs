@@ -46,9 +46,6 @@ impl Consensus {
         send_chunk: &mut dyn FnMut(Vec<u8>) -> ConsensusResult<()>,
     ) -> ConsensusResult<()> {
         let cursor = self.read_quhash_export(expected_pp, |_| self.block_queue_store.block_cursor(expected_pp))?;
-        if cursor.next_seq < cursor.frame_count {
-            return Err(ConsensusError::General("invalid local QuHash pruning-point cursor"));
-        }
 
         let end_frame = if end_frame == 0 { cursor.frame_count } else { end_frame };
         let metadata = encode_metadata(&cursor);

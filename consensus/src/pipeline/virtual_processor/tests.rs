@@ -678,37 +678,6 @@ fn tn14_rejects_external_db_without_spend_set() {
     TestConsensus::with_db(db, &ConfigBuilder::new(TESTNET14_PARAMS).build(), async_channel::unbounded().0);
 }
 
-#[test]
-#[should_panic(expected = "missing QuHash sink cursor")]
-fn quhash_restart_requires_the_sink_cursor() {
-    let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
-    let (_lifetime, db) = TestConsensus::create_temp_db();
-    let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
-    let mut batch = rocksdb::WriteBatch::default();
-    consensus.storage.block_queue_store.delete_batch(&mut batch, config.genesis.hash).unwrap();
-    db.write(batch).unwrap();
-    drop(consensus);
-
-    let config = config.to_builder().skip_adding_genesis().build();
-    TestConsensus::with_db(db, &config, async_channel::unbounded().0);
-}
-
-#[test]
-#[should_panic(expected = "QuHash sink cursor does not match its header")]
-fn quhash_restart_checks_the_sink_commitment() {
-    let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
-    let (_lifetime, db) = TestConsensus::create_temp_db();
-    let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
-    // Replace the cursor with a valid queue for a different genesis.
-    let seed =
-        genesis_queue(&[(TransactionOutpoint::new(1.into(), 0), UtxoEntry::new(1, ScriptPublicKey::default(), 0, false, None))]);
-    consensus.storage.init_quhash_genesis(config.genesis.hash, seed.cursor, seed.frame);
-    drop(consensus);
-
-    let config = config.to_builder().skip_adding_genesis().build();
-    TestConsensus::with_db(db, &config, async_channel::unbounded().0);
-}
-
 #[tokio::test]
 async fn quhash_restarts_and_retries_pruning_point_virtual_installation() {
     use crate::model::stores::{
