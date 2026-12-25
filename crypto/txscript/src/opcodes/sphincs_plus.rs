@@ -49,21 +49,21 @@ impl TryFrom<i64> for SphincsPlusParameterSet {
 
 impl SphincsPlusParameterSet {
     pub(super) const fn script_units(self) -> ScriptUnits {
-        // Scale the 200,000-unit SHA2-128s price by the verification-time ratio from
-        // the slh_dsa benchmark, rounding up to a whole script unit.
+        // Calibrated so the slowest max-compute-mass workload for each tag in the
+        // slh_dsa_transaction benchmark takes approximately 10 ms on one thread.
         ScriptUnits(match self {
-            Self::Sha2_128s => 200_000,
-            Self::Shake128s => 746_002,
-            Self::Sha2_128f => 563_535,
-            Self::Shake128f => 2_265_927,
-            Self::Sha2_192s => 350_030,
-            Self::Shake192s => 1_118_731,
-            Self::Sha2_192f => 920_159,
-            Self::Shake192f => 3_456_490,
-            Self::Sha2_256s => 492_072,
-            Self::Shake256s => 1_641_632,
-            Self::Sha2_256f => 986_094,
-            Self::Shake256f => 3_415_591,
+            Self::Sha2_128s => 661_000,
+            Self::Shake128s => 2_602_000,
+            Self::Sha2_128f => 1_694_000,
+            Self::Shake128f => 7_559_000,
+            Self::Sha2_192s => 1_049_000,
+            Self::Shake192s => 3_620_000,
+            Self::Sha2_192f => 2_603_000,
+            Self::Shake192f => 8_723_000,
+            Self::Sha2_256s => 1_508_000,
+            Self::Shake256s => 5_050_000,
+            Self::Sha2_256f => 2_820_000,
+            Self::Shake256f => 8_910_000,
         })
     }
 

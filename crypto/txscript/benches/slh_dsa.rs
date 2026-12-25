@@ -7,6 +7,9 @@ use slh_dsa::{
     signature::{Signer, Verifier},
 };
 
+#[path = "slh_dsa/transaction.rs"]
+mod transaction;
+
 fn bench_verify<P: ParameterSet>(group: &mut BenchmarkGroup<'_, WallTime>, seed_len: usize) {
     // Use a fixed 32-byte message and deterministic seeds for a reproducible fixture.
     let message = [0x42; 32];
@@ -40,5 +43,5 @@ fn bench_slh_dsa(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_slh_dsa);
+criterion_group!(benches, bench_slh_dsa, transaction::bench_max_compute_mass);
 criterion_main!(benches);
