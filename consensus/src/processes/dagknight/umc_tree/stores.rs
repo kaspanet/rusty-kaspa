@@ -14,10 +14,8 @@
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
 //! shared with the coloring store; a read refills that map's own cache.
 //!
-//! Speculative vote states publish unanchored. Each carries its own id marker
-//! and an existence key under its zone root, so the zone prune finds every
-//! state the zone ever published by enumerating those keys; a superseded run
-//! leaves with the zone exactly like the current one does.
+//! Speculative vote states publish under the zone's content keys, each an anchored registration the zone prune reclaims with the zone.
+//! Each state also carries an existence key under its zone root, so the same prune finds every state the zone ever published by enumerating those keys; a superseded run leaves with the zone exactly like the current one does.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -96,23 +94,19 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         self.speculative_store.get(key)
     }
 
-    /// Publish `publish` as the speculative state of the side `key`, in one
-    /// batch with everything that makes it findable again: the id's marker, the
-    /// side's row and the state's existence key. The id must come from
-    /// [`Self::reserve_id`] and name the state `publish` publishes. A failed
-    /// batch exposes nothing, and a read that misses the caches before the
-    /// write-through is answered by the database.
+    /// Publish `publish` as the speculative state of the side `key`, in one batch with everything that makes it findable again: the side's row and the state's existence key.
+    /// The id must be the one the content key's registration allocated and name the state `publish` publishes; a registered id is already durable, so the batch carries no id marker.
+    /// A failed batch exposes nothing, and a read that misses the caches before the write-through is answered by the database.
     pub fn publish_speculative(
         &self,
         k: KType,
         publish: PublishedVersion<T, S>,
         key: &SpeculativeKey,
         entry: &SpeculativeEntry<S>,
-        id: ReservedId,
+        id: u64,
     ) -> StoreResult<u64> {
-        debug_assert_eq!(id.get(), publish.version, "the reserved id names the published state");
+        debug_assert_eq!(id, publish.version, "the registered id names the published state");
         let mut batch = WriteBatch::default();
-        self.db.mark_id_into(&mut BatchDbWriter::new(&mut batch), id)?;
         self.db.write_publish(&mut BatchDbWriter::new(&mut batch), k, &publish)?;
         self.speculative_store.write_into(&mut BatchDbWriter::new(&mut batch), key, entry)?;
         self.db.write(batch)?;
@@ -209,7 +203,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Um
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for UmcTreeStores<T, S> {
-    #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
         self.db.register_version(key)
     }
@@ -240,7 +233,7 @@ mod tests {
 
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DbKey, ReservedId, StoreError, VersionNamespaces};
+    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DbKey, StoreError, VersionNamespaces};
 
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
@@ -1093,12 +1086,9 @@ mod tests {
         assert_eq!(tree.minimum_score(k, fresh).unwrap(), Some(0));
     }
 
-    /// A reserved id is durable only with its speculative publish: a map opened
-    /// over the database hands the id out again until the publish commits, and
-    /// moves past it once the state, its marker, the side row and the existence
-    /// key have committed together.
+    /// A registered id is durable with its registration, before any publish: the speculative publish then adds the state, the side row and the existence key in one batch, so a crash between the two leaves a key that resolves with no state behind it.
     #[test]
-    fn a_reserved_id_becomes_durable_with_its_speculative_publish() {
+    fn a_registered_id_is_durable_with_its_registration() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let stores = facade(db.clone(), 100, 100, 0);
         let root = Hash::from_u64_word(11);
@@ -1107,32 +1097,24 @@ mod tests {
         let index = prefixed(u8::from(DatabaseStorePrefixes::DagKnightUmcSpeculativeIndex), root.as_slice());
         let marker = |id: u64| prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &id.to_be_bytes());
 
-        let id = stores.reserve_id().unwrap().get();
-        assert_eq!(fresh_map().reserve().unwrap().get(), id, "a reserved id is not durable yet");
-        assert_eq!(db.get(marker(id)).unwrap(), None, "no marker before the publish");
+        // The registration without its publish: the crash window.
+        let id = stores.register_version(anchor_key(AnchorInput { root: 11, pov: 33, k: 0 })).unwrap();
+        assert!(db.get(marker(id)).unwrap().is_some(), "the id is durable with its registration");
+        assert_eq!(fresh_map().reserve().unwrap().get(), id + 1, "a fresh map moves past the id");
         assert_eq!(count_prefixed(&db, &index), 0, "no existence key before the publish");
+        assert!(stores.speculative_entry(&key).unwrap().is_none(), "no side row before the publish");
+        assert!(stores.metadata(0, id).unwrap().is_none(), "the registration published no state");
 
         stores
-            .publish_speculative(
-                0,
-                leaf_state(id, 3),
-                &key,
-                &SpeculativeEntry { id, sp: Hash::from_u64_word(33), events: vec![] },
-                ReservedId::new(id),
-            )
+            .publish_speculative(0, leaf_state(id, 3), &key, &SpeculativeEntry { id, sp: Hash::from_u64_word(44), events: vec![] }, id)
             .unwrap();
 
-        assert!(db.get(marker(id)).unwrap().is_some(), "the marker committed with the publish");
         assert_eq!(count_prefixed(&db, &index), 1, "the existence key committed with the publish");
         assert!(stores.speculative_entry(&key).unwrap().is_some(), "the side row committed with the publish");
         assert_eq!(stores.scores(0, id).unwrap(), leaf_scores(&[(3, 0)]), "the state committed with the publish");
-        assert_eq!(fresh_map().reserve().unwrap().get(), id + 1, "the id is durable now");
     }
 
-    /// A speculative state has no registration, so it is reclaimed by its
-    /// existence key: the zone prune returns every speculative state under the
-    /// root, head and superseded states alike, and deletes their records,
-    /// metadata and markers with the side rows.
+    /// The zone prune returns every speculative state under the root, head and superseded states alike, and deletes their records, metadata and markers with the side rows; a state of another zone stays out of the prune.
     #[test]
     fn speculative_states_leave_with_the_zone() {
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
@@ -1146,15 +1128,14 @@ mod tests {
         // Two runs for the side: the second replaces the first.
         let mut heads = Vec::new();
         for (value, sp) in [(3u64, 33u64), (4, 44)] {
-            let reserved = stores.reserve_id().unwrap();
-            let id = reserved.get();
+            let id = stores.reserve_id().unwrap().get();
             stores
                 .publish_speculative(
                     0,
                     leaf_state(id, value),
                     &key,
                     &SpeculativeEntry { id, sp: Hash::from_u64_word(sp), events: vec![] },
-                    reserved,
+                    id,
                 )
                 .unwrap();
             heads.push(id);
@@ -1162,15 +1143,14 @@ mod tests {
         assert_eq!(stores.speculative_entry(&key).unwrap().unwrap().id, heads[1], "the second run replaced the side's row");
         // A speculative state of another zone stays out of the prune.
         let other = SpeculativeKey::new(Hash::from_u64_word(99), 0, Hash::from_u64_word(22));
-        let other_reserved = stores.reserve_id().unwrap();
-        let other_id = other_reserved.get();
+        let other_id = stores.reserve_id().unwrap().get();
         stores
             .publish_speculative(
                 0,
                 leaf_state(other_id, 9),
                 &other,
                 &SpeculativeEntry { id: other_id, sp: root, events: vec![] },
-                other_reserved,
+                other_id,
             )
             .unwrap();
         assert_eq!(count_prefixed(&db, &index), 2, "one existence key per speculative state of the zone");

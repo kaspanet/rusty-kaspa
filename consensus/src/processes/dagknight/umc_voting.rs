@@ -478,10 +478,9 @@ mod tree_voter_tests {
     use crate::processes::dagknight::{
         AncestryProbe, AppendableSegmentTreeApi, Arrival, OpenTree,
         umc_tree::{
-            Capacities, MemoryUmcTreeStore, SpeculativeKey, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores,
-            test_support::test_facade,
+            Capacities, MemoryUmcTreeStore, SpeculativeKey, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores, test_support::test_facade,
         },
-        umc_tree_voter::{TreeUmcVoter, umc_deficit_work},
+        umc_tree_voter::{TreeUmcVoter, umc_deficit_work, virtual_content_key},
     };
     use crate::processes::difficulty::calc_work;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
@@ -557,9 +556,7 @@ mod tree_voter_tests {
         count
     }
 
-    /// The vote's speculative publish: exactly one unanchored state per fresh
-    /// run, nothing further on a pure repeat, the committed registrations
-    /// untouched, and the id durable with that publish.
+    /// The vote's speculative publish: exactly one content-keyed state per fresh run, nothing further on a pure repeat, the committed registrations untouched, and the id durable with its registration.
     #[test]
     fn tree_vote_publishes_one_speculative_state_per_run() {
         let fixture = Fixture::new();
@@ -582,11 +579,11 @@ mod tree_voter_tests {
         let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the vote published a speculative entry");
         assert_eq!(entry.sp, fixture.virtual_cd.selected_anchor, "the entry names the run's selected parent");
         assert_eq!(entry.events.len() as u64, first.voting_blocks, "the entry carries the run's whole event list");
-        assert_eq!(entry.id, reserved, "the vote published at the id it reserved off the shared image");
+        assert_eq!(entry.id, reserved, "the vote published at the id its content key registered off the shared image");
         assert!(rig.tree_store.metadata(fixture.k, entry.id).unwrap().is_some(), "the speculative state is published");
         assert_eq!(count_prefixed(&rig.db, &index), 1, "one existence key per speculative state");
         let marker = prefixed(u8::from(DatabaseStorePrefixes::DagKnightConflictZoneCounter), &entry.id.to_be_bytes());
-        assert!(rig.db.get(marker).unwrap().is_some(), "the id became durable with its publish");
+        assert!(rig.db.get(marker).unwrap().is_some(), "the id became durable with its registration");
 
         let repeat = voter.vote(&fixture.context());
         assert_eq!(repeat, first, "a pure repeat answers from the published state");
@@ -598,6 +595,103 @@ mod tree_voter_tests {
             let id = rig.state_ids[&block];
             assert!(rig.tree_store.metadata(fixture.k, id).unwrap().is_some(), "state of block {block:?} stands");
         }
+    }
+
+    /// Two votes over the same colored arrival multiset in different internal mergeset orders resolve the same content key: the key is the multiset's identity, so one registration answers both orders and a repeat of either, and the answers are identical.
+    #[test]
+    fn tree_vote_resolves_two_mergeset_orders_of_one_multiset_through_one_registration() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let deficit = umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers);
+        let voter = TreeUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone(), rig.tree_store.clone(), deficit);
+        let first = voter.vote(&fixture.context());
+
+        // The same colored multiset with the blues beyond the anchor and the reds in different internal orders.
+        let reordered = {
+            let mut blues: Vec<Hash> = fixture.virtual_cd.blues.iter().copied().collect();
+            let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
+            blues[1..].reverse();
+            reds.reverse();
+            Arc::new(make_cd(fixture.virtual_cd.selected_anchor, blues, reds, fixture.virtual_cd.blue_score))
+        };
+        let reordered_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &reordered,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        let second = voter.vote(&reordered_ctx);
+        assert_eq!(second, first, "the same multiset in another order answers identically");
+        let third = voter.vote(&fixture.context());
+        assert_eq!(third, first, "a repeat of the first order answers identically");
+
+        let nca = fixture.nca();
+        let content_key = ConflictZoneColoringKey::new(
+            fixture.conflict_genesis,
+            virtual_content_key(
+                fixture.conflict_genesis,
+                fixture.k,
+                nca,
+                fixture.virtual_cd.selected_anchor,
+                &fixture.virtual_arrivals(),
+            ),
+            fixture.k,
+            false,
+        );
+        let id = rig.tree_store.resolve_anchor(&content_key).unwrap().expect("the vote registered the view's content key");
+        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, nca);
+        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the vote published the side's entry");
+        assert_eq!(id, entry.id, "the content key names the one state the view published");
+        assert!(rig.tree_store.metadata(fixture.k, id).unwrap().is_some(), "the content key's state is published");
+    }
+
+    /// A registered content key whose publish never committed, the crash window between a registration and its publish, is rebuilt at the same id: the vote re-registers, the idempotent registration answers with the id the key already has, and the answer equals a clean build's.
+    #[test]
+    fn tree_vote_rebuilds_at_the_id_of_a_registered_but_unpublished_view() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let nca = fixture.nca();
+        let content_key = ConflictZoneColoringKey::new(
+            fixture.conflict_genesis,
+            virtual_content_key(
+                fixture.conflict_genesis,
+                fixture.k,
+                nca,
+                fixture.virtual_cd.selected_anchor,
+                &fixture.virtual_arrivals(),
+            ),
+            fixture.k,
+            false,
+        );
+        let registered = rig.tree_store.register_version(content_key.clone()).unwrap();
+        assert!(rig.tree_store.metadata(fixture.k, registered).unwrap().is_none(), "the registration outlived no publish");
+
+        let voter = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            rig.tree_store.clone(),
+            umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
+        );
+        let result = voter.vote(&fixture.context());
+
+        // The clean rig's answer is the rebuild's measure.
+        let clean = Fixture::new();
+        let clean_rig = clean.tree_rig();
+        let clean_voter = TreeUmcVoter::new(
+            clean.headers.clone(),
+            clean.reachability.clone(),
+            clean_rig.tree_store.clone(),
+            umc_deficit_work(clean.k, clean.conflict_genesis, &clean.headers),
+        );
+        let clean_result = clean_voter.vote(&clean.context());
+
+        assert_eq!(result, clean_result, "the rebuild answers like a clean build");
+        assert_eq!(rig.tree_store.resolve_anchor(&content_key).unwrap(), Some(registered), "the vote rebuilt at the registered id");
+        assert!(rig.tree_store.metadata(fixture.k, registered).unwrap().is_some(), "the rebuild published at the registered id");
+        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, nca);
+        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the rebuild published the side's entry");
+        assert_eq!(entry.id, registered, "the entry names the registered id");
     }
 
     /// A blue arrival extends the previous run as a red one does: with the
@@ -748,11 +842,7 @@ mod tree_voter_tests {
         assert_eq!(second, fresh.vote(&original), "the rebuilt vote equals a vote that never saw the other run");
     }
 
-    /// Every speculative state a zone ever published leaves with the zone,
-    /// replaced runs included. Three runs for one side (the selected parent
-    /// moves away and back, so two runs are replaced) and the zone prune
-    /// through the DagKnight stores leave no record, metadata, marker, side row
-    /// or existence key of any of them.
+    /// Every speculative state a zone ever published leaves with the zone, replaced runs included. Two runs for one side (the selected parent moves away, so the first run is replaced) and a repeat of the first view answered from its content key; the zone prune through the DagKnight stores leaves no record, metadata, marker, side row or existence key of any of them, and the views' content keys leave with the committed registrations.
     #[test]
     fn replaced_runs_leave_with_the_zone() {
         let fixture = Fixture::new();
@@ -794,11 +884,11 @@ mod tree_voter_tests {
         let head_1 = tree.speculative_entry(&side).unwrap().unwrap().id;
         voter.vote(&other_ctx);
         let head_2 = tree.speculative_entry(&side).unwrap().unwrap().id;
-        // Back on the first selected parent: a third run replaces the second.
+        assert!(head_1 < head_2, "the moved selected parent takes a fresh id");
+        // Back on the first selected parent: the view's content key already resolved, so the vote answers from its published state and publishes nothing new.
         let run_3 = voter.vote(&fixture.context());
-        let head_3 = tree.speculative_entry(&side).unwrap().unwrap().id;
-        assert!(head_1 < head_2 && head_2 < head_3, "each run takes a fresh id");
-        assert_eq!(run_3, run_1, "the third run lands where the first did");
+        assert_eq!(run_3, run_1, "the third vote lands where the first did");
+        assert_eq!(tree.speculative_entry(&side).unwrap().unwrap().id, head_2, "the hit leaves the side's latest run standing");
 
         let namespaces = [
             DatabaseStorePrefixes::DagKnightUmcNodes,
@@ -819,12 +909,16 @@ mod tree_voter_tests {
         db.write(batch).unwrap();
         dk.forget(&pruned);
 
-        assert_eq!(pruned.registrations.len(), fixture.chain().len(), "every committed registration of the zone is pruned");
-        assert_eq!(pruned.speculative.iter().map(|(_, id)| *id).collect::<HashSet<_>>(), HashSet::from([head_1, head_2, head_3]));
+        assert_eq!(
+            pruned.registrations.len(),
+            fixture.chain().len() + 2,
+            "every registration of the zone is pruned, the views' content keys included"
+        );
+        assert_eq!(pruned.speculative.iter().map(|(_, id)| *id).collect::<HashSet<_>>(), HashSet::from([head_1, head_2]));
         for namespace in namespaces {
             assert_eq!(count_prefixed(&db, &[u8::from(namespace)]), 0, "{namespace:?} is empty after the zone prune");
         }
-        for id in [head_1, head_2, head_3] {
+        for id in [head_1, head_2] {
             assert!(tree.metadata(k, id).unwrap().is_none(), "speculative state {id} is gone");
         }
         assert!(tree.speculative_entry(&side).unwrap().is_none(), "the side row left with the zone");
@@ -970,11 +1064,7 @@ mod tree_voter_tests {
         let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
         let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
         assert_eq!(entry.sp, sp, "the entry names the new run's selected parent");
-        assert_eq!(
-            entry.events.len(),
-            fixture.virtual_cd.reds.len(),
-            "the other-parent run replaced the entry, it did not extend it"
-        );
+        assert_eq!(entry.events.len(), fixture.virtual_cd.reds.len(), "the other-parent run replaced the entry, it did not extend it");
     }
 
     /// The contested-zone streak, end to end: the selected parent stands while

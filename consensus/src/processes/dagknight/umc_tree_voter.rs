@@ -1,4 +1,4 @@
-//! The tree-based UMC vote: the virtual mergeset is applied over the published UMC tree states and the zone qualifies when the working tree's root minimum stays within the deficit. Every vote publishes its working tree as a speculative state, so the next vote for the same side extends it instead of replaying the mergeset.
+//! The tree-based UMC vote: the virtual mergeset is applied over the published UMC tree states and the zone qualifies when the working tree's root minimum stays within the deficit. The vote resolves its view's content key first: a hit answers from the published state with zero applies, a miss registers the key and publishes the working tree at its id as the side's speculative state, so the next vote for the same side extends it instead of replaying the mergeset.
 //!
 //! A run extends the side's previous run when it selects the same parent, every arrival of the previous run is among its own arrivals with the same color, and no arrival new to the run is an ancestor of one already applied. Only the arrivals new to the run are applied, in the new run's order, blues before reds within the run.
 //!
@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use kaspa_consensus_core::{BlockHashMap, KType};
 use kaspa_core::debug;
-use kaspa_hashes::Hash;
+use kaspa_hashes::{BlockHash, Hash};
 use num_traits::Zero;
 
 use crate::{
@@ -19,7 +19,7 @@ use crate::{
     processes::{
         dagknight::{
             AncestryProbe, AppendableSegmentTreeApi, Arrival, DeltaOutcome, OpenTree,
-            umc_tree::{SpeculativeEntry, SpeculativeKey, UmcTreeStoreReader, UmcTreeStores},
+            umc_tree::{SpeculativeEntry, SpeculativeKey, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores},
             umc_voting::{ForeignRedsSubgroup, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
@@ -32,9 +32,29 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
     SignedWork::from(calc_work(bits) * u64::from(k.isqrt()))
 }
 
-/// UMC voter over the UMC tree. Resumes the virtual selected parent's published
-/// state, applies the virtual mergeset over it, qualifies the working tree at
-/// the deficit, and publishes the working tree as the side's speculative state.
+/// Content key of a virtual vote view: the hash of the zone root, the k partition, the side's next chain ancestor, the selected anchor, and the colored arrival multiset in block order. The multiset is the whole voting identity of the view: a block's work follows its header, and under exact arithmetic two views with the same multiset land on the same scores whatever their internal mergeset order, so identical views resolve the same key everywhere. The profile and the byte layout are part of the stored identity: a change re-registers every view.
+pub(crate) fn virtual_content_key(
+    root: Hash,
+    k: KType,
+    nca: Hash,
+    selected_anchor: Hash,
+    events: &[Arrival<Hash, SignedWork>],
+) -> Hash {
+    let mut pairs: Vec<(Hash, u8)> = events.iter().map(|arrival| (arrival.block, u8::from(arrival.blue))).collect();
+    pairs.sort_unstable_by_key(|&(block, _)| block);
+    let mut hasher = BlockHash::new();
+    hasher.write(root.as_slice());
+    hasher.write(k.to_be_bytes());
+    hasher.write(nca.as_slice());
+    hasher.write(selected_anchor.as_slice());
+    for &(block, color) in &pairs {
+        hasher.write(block.as_slice());
+        hasher.write([color]);
+    }
+    hasher.finalize()
+}
+
+/// UMC voter over the UMC tree. Resolves the view's content key first, then resumes the virtual selected parent's published state, applies the virtual mergeset over it, qualifies the working tree at the deficit, and publishes the working tree as the side's speculative state.
 pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> {
     /// Headers of the zone's blocks, for their work.
     headers_store: Arc<O>,
@@ -71,40 +91,49 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events
     }
 
-    /// Resolve the vote over `events`: build on what [`Self::speculative_resume`]
-    /// picks, apply the arrivals still missing and publish the result as the
-    /// side's speculative state whatever the deficit says. A pure repeat of the
-    /// previous vote is answered from the published state. Returns the
-    /// qualification and the root minimum it rests on.
+    /// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
+    /// A registration whose publish never committed rebuilds at the id the key already has.
+    /// Returns the qualification and the root minimum it rests on.
     fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>) {
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
         let tree = &self.store;
         let k = ctx.k;
         let sp = ctx.virtual_cd.selected_anchor;
+        let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
+        let content_key = ConflictZoneColoringKey::new(
+            ctx.conflict_genesis,
+            virtual_content_key(ctx.conflict_genesis, k, nca, sp, events),
+            k,
+            false,
+        );
+        if let Some(id) = tree.resolve_anchor(&content_key).expect("content key resolution failed")
+            && tree.metadata(k, id).expect("content state metadata read failed").is_some()
+        {
+            // The zone built this exact view before: its published state answers.
+            let accepted = tree.qualifies(k, id, self.deficit).expect("content state qualification read failed");
+            let minimum = tree.minimum_score(k, id).expect("content state minimum read failed");
+            return (accepted, minimum);
+        }
         let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, sp, k, false);
         let committed = tree
             .resolve_anchor(&committed_key)
             .expect("anchor resolution failed")
             .expect("the virtual selected parent is a colored chain block, so it is registered");
-        let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let side = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
         let resume = self.speculative_resume(tree, &side, sp, events, committed);
-
         if resume.run.is_empty() {
-            // A pure repeat of the previous vote: the published state answers.
+            // The side's previous run already carries this vote's arrivals while the view's content key is not registered: the state the entry points at answers, and nothing publishes.
             let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("speculative qualification read failed");
             let minimum = tree.minimum_score(k, resume.extends).expect("speculative minimum read failed");
-            (accepted, minimum)
-        } else {
-            // A fresh run, or a suffix on top of the previous one: publish at a
-            // fresh unanchored id so the next vote for the side can extend it.
-            let publishes_at = tree.reserve_id().expect("id reservation failed");
-            let mut builder = tree.begin(k, OpenTree { extends: Some(resume.extends), publishes_at: publishes_at.get() }, is_ancestor);
-            let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit);
-            let entry = SpeculativeEntry { id: publishes_at.get(), sp, events: events.to_vec() };
-            tree.publish_speculative(k, builder.finish(), &side, &entry, publishes_at).expect("speculative publish failed");
-            (accepted, minimum)
+            return (accepted, minimum);
         }
+        // A view new to the zone registers its key; the idempotent registration answers a registered-but-unpublished key with the id it already has, so the crash window burns no id.
+        let publishes_at = tree.register_version(content_key).expect("content key registration failed");
+        let mut builder = tree.begin(k, OpenTree { extends: Some(resume.extends), publishes_at }, is_ancestor);
+        let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit);
+        let entry = SpeculativeEntry { id: publishes_at, sp, events: events.to_vec() };
+        tree.publish_speculative(k, builder.finish(), &side, &entry, publishes_at).expect("speculative publish failed");
+        (accepted, minimum)
     }
 
     /// What this vote's run builds on: the side's previous run when it can be
