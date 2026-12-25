@@ -275,7 +275,7 @@ pub enum Opcodes {
     OpBlake3WithKey = 0xda,
     OpSphincs = 0xdb,
     OpSigHash = 0xdc,
-    OpUnknown221 = 0xdd,
+    OpWotsC = 0xdd,
     OpUnknown222 = 0xde,
     OpUnknown223 = 0xdf,
     OpBlake2s = 0xe0,

@@ -70,6 +70,9 @@ getrandom_03 = { workspace = true, features = ["wasm_js"] }
 [target.'cfg(windows)'.dependencies]
 risc0-zkvm-platform = { workspace = true, features = ["export-syscalls"] }
 
+[build-dependencies]
+blake3.workspace = true
+
 [dev-dependencies]
 ark-ff.workspace = true
 bytemuck.workspace = true
@@ -94,6 +97,14 @@ harness = false
 [[bench]]
 name = "pricing"
 path = "benches/pricing.rs"
+harness = false
+
+[[bench]]
+name = "slh_dsa"
+harness = false
+
+[[bench]]
+name = "signature_opcodes"
 harness = false
 
 [lints]

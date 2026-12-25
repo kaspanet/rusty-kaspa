@@ -10,6 +10,7 @@ use ark_snark::SNARK;
 use criterion::{BenchmarkId, Criterion, SamplingMode, black_box, criterion_group, criterion_main};
 use kaspa_addresses::{Address, Prefix, Version};
 use kaspa_consensus_core::config::params::MAINNET_PARAMS;
+use kaspa_consensus_core::constants::SOMPI_PER_KASPA;
 use kaspa_consensus_core::hashing::sighash::{
     SigHashReusedValuesSync, SigHashReusedValuesUnsync, calc_ecdsa_signature_hash, calc_schnorr_signature_hash,
 };
@@ -37,6 +38,10 @@ use rayon::prelude::*;
 use secp256k1::{Keypair, Message, Secp256k1, SecretKey};
 use smallvec::SmallVec;
 
+#[path = "support/wots_c.rs"]
+mod wots_c;
+use wots_c::WotsKey;
+
 const BLOCK_COMPUTE_MASS_LIMIT: u64 = 500_000;
 const BLOCK_TRANSIENT_MASS_LIMIT: u64 = 1_000_000;
 const ADVERSARIAL_SLICE_LEN: i64 = 64;
@@ -47,6 +52,7 @@ const ADVERSARIAL_ROUNDS: usize = 12;
 const HASHING_SIGSCRIPT_DATA_LEN: usize = 10_000;
 const HASHING_KEY_LEN: usize = 32;
 const HASHING_ROUNDS: usize = 20;
+const WOTS_C_FIXED_MSG_HASH: [u8; 32] = [0x42; 32];
 const LARGE_PUSH_DUP_CAT_CAT_COUNT: usize = 3;
 const LARGE_PUSH_DUP_CAT_EXPANSION_FACTOR: usize = 1 << LARGE_PUSH_DUP_CAT_CAT_COUNT;
 const LARGE_PUSH_DUP_CAT_DATA_LEN_UPPER_BOUND: usize = MAX_SCRIPT_ELEMENT_SIZE / LARGE_PUSH_DUP_CAT_EXPANSION_FACTOR;
@@ -279,6 +285,63 @@ fn build_schnorr_2in1_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
     }
 
     (tx, utxos)
+}
+
+fn build_wots_c_sighash_p2sh_tx<const INPUTS: usize>(
+    nonce: u32,
+    first_key_index: u8,
+    input_value: u64,
+    output_values: &[u64],
+) -> (Transaction, Vec<UtxoEntry>) {
+    let keys: [WotsKey; INPUTS] = std::array::from_fn(|index| WotsKey::new(nonce, first_key_index + index as u8));
+    let redeem_scripts = keys.each_ref().map(|key| {
+        new_script_builder()
+            .add_data(&[SIG_HASH_ALL.to_u8()])
+            .unwrap()
+            .add_op(codes::OpSigHash)
+            .unwrap()
+            .add_data(&key.public_key)
+            .unwrap()
+            .add_ops(&[codes::OpFalse, codes::OpWotsC])
+            .unwrap()
+            .drain()
+    });
+    let utxos = redeem_scripts
+        .iter()
+        .map(|redeem| UtxoEntry::new(input_value, pay_to_script_hash_script(redeem), 0, false, None))
+        .collect::<Vec<_>>();
+    let inputs: [TransactionInput; INPUTS] = std::array::from_fn(|index| {
+        let index = index as u32;
+        TransactionInput {
+            previous_outpoint: input_outpoint(index, nonce.wrapping_mul(2).wrapping_add(index)),
+            signature_script: vec![],
+            sequence: 0,
+            compute_commit: ComputeBudget(0).into(),
+        }
+    });
+    let outputs = output_values
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| {
+            let out_kp = schnorr_keypair(nonce.wrapping_mul(2).wrapping_add(3 + index as u32));
+            let out_addr = Address::new(Prefix::Mainnet, Version::PubKey, &out_kp.x_only_public_key().0.serialize());
+            TransactionOutput::new(value, pay_to_address_script(&out_addr))
+        })
+        .collect();
+    let mut tx = Transaction::new(1, inputs.into(), outputs, 0, Default::default(), 0, vec![]);
+
+    let reused_values = SigHashReusedValuesUnsync::new();
+    for (input_index, (key, redeem_script)) in keys.into_iter().zip(redeem_scripts).enumerate() {
+        let populated = PopulatedTransaction::new(&tx, utxos.clone());
+        let msg_hash = calc_schnorr_signature_hash(&populated, input_index, SIG_HASH_ALL, &reused_values);
+        let signature = key.sign(&msg_hash.as_bytes());
+        let signature_push = new_script_builder().add_data(&signature).unwrap().drain();
+        tx.inputs[input_index].signature_script = new_p2sh_signature_script(redeem_script, signature_push);
+    }
+
+    // The v1 sighash excludes the compute budget, so the signed inputs can
+    // commit to their measured script units before the block is packed.
+    (build_budgeted_charged_tx("wots_c_sighash_p2sh", &tx, &utxos), utxos)
 }
 
 fn build_ecdsa_2in1_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
@@ -785,26 +848,47 @@ fn fits_block_mass(tx: &Transaction) -> bool {
 }
 
 fn build_blake2b_storm_single_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
-    build_hash_storm_single_tx(nonce, build_blake2b_storm_tx_with_rounds)
+    build_hash_storm_single_tx(nonce, build_blake2b_storm_tx_with_rounds).1
 }
 
 fn build_blake2b_with_key_storm_single_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
-    build_hash_storm_single_tx(nonce, build_blake2b_with_key_storm_tx_with_rounds)
+    build_hash_storm_single_tx(nonce, build_blake2b_with_key_storm_tx_with_rounds).1
 }
 
 fn build_blake3_storm_single_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
-    build_hash_storm_single_tx(nonce, build_blake3_storm_tx_with_rounds)
+    build_hash_storm_single_tx(nonce, build_blake3_storm_tx_with_rounds).1
 }
 
 fn build_blake3_with_key_storm_single_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
-    build_hash_storm_single_tx(nonce, build_blake3_with_key_storm_tx_with_rounds)
+    build_hash_storm_single_tx(nonce, build_blake3_with_key_storm_tx_with_rounds).1
 }
 
 fn build_sha256_storm_single_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
-    build_hash_storm_single_tx(nonce, build_sha256_storm_tx_with_rounds)
+    build_hash_storm_single_tx(nonce, build_sha256_storm_tx_with_rounds).1
 }
 
-fn build_hash_storm_single_tx(nonce: u32, builder: RoundTxBuilder) -> (Transaction, Vec<UtxoEntry>) {
+fn build_wots_c_fixed_hash_tx_with_rounds(nonce: u32, rounds: usize) -> (Transaction, Vec<UtxoEntry>) {
+    assert!(rounds > 0);
+    // Reserve key index 2 for this fixture.
+    let key = WotsKey::new(nonce, 2);
+    let mut redeem = new_script_builder();
+    redeem.add_data(&WOTS_C_FIXED_MSG_HASH).unwrap().add_data(&key.public_key).unwrap();
+    // Reuse the signature, hash, and key, and push tag 0 for each check.
+    // The last check consumes the operands and leaves only its result.
+    for _ in 1..rounds {
+        redeem.add_ops(&[codes::Op3Dup, codes::OpFalse, codes::OpWotsC, codes::OpVerify]).unwrap();
+    }
+    redeem.add_ops(&[codes::OpFalse, codes::OpWotsC]).unwrap();
+    let redeem_script = redeem.drain();
+    let signature = key.sign(&WOTS_C_FIXED_MSG_HASH);
+    let signature_push = new_script_builder().add_data(&signature).unwrap().drain();
+    let spk = pay_to_script_hash_script(&redeem_script);
+    let signature_script = new_p2sh_signature_script(redeem_script, signature_push);
+    let (tx, entries) = build_single_input_tx_with_compute_budget(nonce, spk, signature_script, ComputeBudget(0));
+    (build_budgeted_charged_tx("wots_c_fixed_hash_max_checks", &tx, &entries), entries)
+}
+
+fn build_hash_storm_single_tx(nonce: u32, builder: RoundTxBuilder) -> (usize, (Transaction, Vec<UtxoEntry>)) {
     let mut low_rounds = HASHING_ROUNDS;
     let mut high_rounds = low_rounds;
     let mut best = builder(nonce, low_rounds);
@@ -830,7 +914,7 @@ fn build_hash_storm_single_tx(nonce: u32, builder: RoundTxBuilder) -> (Transacti
         }
     }
 
-    best
+    (low_rounds, best)
 }
 
 fn build_stark_single_tx(nonce: u32) -> (Transaction, Vec<UtxoEntry>) {
@@ -1764,7 +1848,7 @@ fn build_budgeted_charged_tx(label: &str, tx: &Transaction, entries: &[UtxoEntry
             input,
             input_idx,
             utxo,
-            EngineCtx::new(&sig_cache).with_reused(&reused_values),
+            EngineCtx::new(&sig_cache).with_reused(&reused_values).with_pq_opcodes(true),
             flags,
             ScriptUnits(u64::MAX),
         );
@@ -1848,6 +1932,17 @@ fn build_schnorr_block() -> BenchBlock {
     pack_repeated_txs("schnorr_2in1", build_schnorr_2in1_tx)
 }
 
+fn build_wots_c_sighash_p2sh_block() -> BenchBlock {
+    pack_repeated_txs("wots_c_sighash_p2sh_2in1", |nonce| build_wots_c_sighash_p2sh_tx::<2>(nonce, 0, 20_000, &[30_000]))
+}
+
+fn build_wots_c_sighash_p2sh_1in2_block() -> BenchBlock {
+    pack_repeated_txs("wots_c_sighash_p2sh_1in2", |nonce| {
+        let output_value = 10 * SOMPI_PER_KASPA;
+        build_wots_c_sighash_p2sh_tx::<1>(nonce, 3, 2 * output_value + 10_000, &[output_value; 2])
+    })
+}
+
 fn build_ecdsa_block() -> BenchBlock {
     pack_repeated_txs("ecdsa_2in1", build_ecdsa_2in1_tx)
 }
@@ -1895,6 +1990,15 @@ fn build_blake3_with_key_storm_single_tx_block() -> BenchBlock {
 fn build_sha256_storm_single_tx_block() -> BenchBlock {
     let (tx, entries) = build_sha256_storm_single_tx(0);
     single_tx_block("sha256_storm_single_tx", tx, entries)
+}
+
+fn build_wots_c_fixed_hash_max_checks_block() -> BenchBlock {
+    let (rounds, (tx, entries)) = build_hash_storm_single_tx(0, build_wots_c_fixed_hash_tx_with_rounds);
+    assert!(fits_block_mass(&tx), "fixed-hash WOTS+C transaction exceeds block mass limits");
+    let (next, _) = build_wots_c_fixed_hash_tx_with_rounds(0, rounds + 1);
+    assert!(compute_mass(&next) > BLOCK_COMPUTE_MASS_LIMIT, "another WOTS+C verification fits the compute budget");
+    eprintln!("wots_c_fixed_hash_max_checks: {rounds} WOTS+C verifications");
+    single_tx_block("wots_c_fixed_hash_max_checks", tx, entries)
 }
 
 fn build_large_push_dup_cat_block() -> BenchBlock {
@@ -1985,6 +2089,9 @@ fn bench_blocks() -> &'static [BenchBlock] {
 
         let blocks = vec![
             build_schnorr_block(),
+            build_wots_c_sighash_p2sh_block(),
+            build_wots_c_sighash_p2sh_1in2_block(),
+            build_wots_c_fixed_hash_max_checks_block(),
             build_ecdsa_block(),
             build_introspection_cat_substr_math_block(),
             build_blake2b_storm_block(),
@@ -2039,7 +2146,7 @@ fn validate_block_sequential(block: &BenchBlock) {
     for bench_tx in &block.txs {
         let verifiable = bench_tx.tx.as_verifiable();
         let reused_values = SigHashReusedValuesUnsync::new();
-        let ctx = EngineCtx::new(&cache).with_reused(&reused_values);
+        let ctx = EngineCtx::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
 
         for (input_idx, (input, utxo)) in verifiable.populated_inputs().enumerate() {
             let script_units_limit = input.compute_commit.allowed_script_units();
@@ -2065,7 +2172,7 @@ fn validate_block_parallel(block: &BenchBlock, pool: &rayon::ThreadPool) {
         block.txs.par_iter().try_for_each(|bench_tx| -> Result<(), TxScriptError> {
             let verifiable = bench_tx.tx.as_verifiable();
             let reused_values = SigHashReusedValuesSync::new();
-            let ctx = EngineCtx::new(&cache).with_reused(&reused_values);
+            let ctx = EngineCtx::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
 
             (0..verifiable.inputs().len()).into_par_iter().try_for_each(|input_idx| {
                 let (input, utxo) = verifiable.populated_input(input_idx);
