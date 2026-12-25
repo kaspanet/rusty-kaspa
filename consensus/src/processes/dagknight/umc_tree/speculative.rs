@@ -16,8 +16,8 @@ use kaspa_hashes::Hash;
 use zerocopy::byteorder::big_endian::{U16, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
-use crate::processes::dagknight::Arrival;
 use super::records::{Score, ScoreWire};
+use crate::processes::dagknight::Arrival;
 
 /// Identity of one conflict-zone side: `root_hash | k (u16 BE) | nca_hash`, 66 bytes.
 #[derive(FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned, Clone, Copy, PartialEq, Eq, Debug)]
