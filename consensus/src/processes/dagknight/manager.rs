@@ -4692,6 +4692,25 @@ mod anchor_search_probes {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// The same sweep at proof size with the baseline cross-check live: with
+    /// `baseline-debugging` every vote of `dagknight()` also recomputes the
+    /// ordinary-UMC baseline and panics on a disagreement, so a halt here is a
+    /// tree-vs-baseline bug, not a search gap.
+    #[ignore = "400 random DAGs through the node with the live cross-check: about a minute in debug. Run manually with \
+    cargo test --release -p kaspa-consensus --lib --features baseline-debugging -- --ignored"]
+    #[cfg(feature = "baseline-debugging")]
+    #[test]
+    fn test_random_dags_match_the_baseline() {
+        let mut failures = Vec::new();
+        for (label, seed, uniform) in [("one bits value", 0x1190_b501u64, true), ("four work levels", 0x1190_b503, false)] {
+            let (_, halts, _) = node_on_random_dags(label, 200, seed, uniform, 3);
+            if halts > 0 {
+                failures.push(format!("{label}: dagknight() halted on {halts} DAGs"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     // The chain parents that the protocol picks on the parent sets of the fixtures that the first
     // version of this branch gave by hand. Prints; asserts nothing.
     #[test]
