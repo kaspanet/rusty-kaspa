@@ -107,6 +107,10 @@ struct Args {
     /// Use testnet-11 consensus params
     #[arg(long, default_value_t = false)]
     testnet11: bool,
+
+    /// Skips the UMC side states in dagknight's votes: a vote that builds applies its whole run over the selected parent's committed state while a view the zone already built still answers from the content key with zero applies, isolating the incremental layer's contribution
+    #[arg(long, default_value_t = false)]
+    umc_no_speculative: bool,
     /// Enable performance metrics: cpu, memory, disk io usage
     #[arg(long, default_value_t = false)]
     perf_metrics: bool,
@@ -354,6 +358,7 @@ fn apply_args_to_consensus_params(args: &Args, params: &mut Params) {
     // We have no actual PoW in the simulation, so the true max is most reflective,
     // however we avoid the actual max since it is reserved for the DB prefix scheme
     params.max_block_level = BlockLevel::MAX - 1;
+    params.dagknight_no_speculative = args.umc_no_speculative;
     // params.genesis.timestamp = 0;
     if args.testnet11 {
         info!(
@@ -511,36 +516,65 @@ fn print_stats(src_consensus: &Consensus, hashes: &[Hash], delay: f64, bps: f64,
     info!("[Average stats of generated DAG] blues: {blues_mean}, reds: {reds_mean}, parents: {parents_mean}, txs: {txs_mean}");
     let snapshot = src_consensus.dagknight_counters().snapshot();
     info!(
-        "[UMC cascade] calls={}, total_flips={}, max_flips={}, avg_flips={:.2}, \
-          total_voting_blocks={}, avg_blocks={:.1}",
+        "[UMC tree vote] calls={}, total_voting_blocks={}, avg_blocks={:.1}",
         snapshot.total_calls,
-        snapshot.total_cascade_flips,
-        snapshot.max_cascade_flips,
-        snapshot.avg_flips_per_call(),
         snapshot.total_voting_blocks,
         snapshot.avg_voting_blocks_per_call(),
     );
     #[cfg(feature = "baseline-debugging")]
     info!(
-        "[UMC cascade baseline] baseline_accepted_cascade_rejected={} ({:.2}%), \
-          baseline_rejected_cascade_accepted={} ({:.2}%)",
-        snapshot.baseline_true_cascade_false,
-        snapshot.baseline_true_cascade_false_percentage(),
-        snapshot.baseline_false_cascade_true,
-        snapshot.baseline_false_cascade_true_percentage(),
+        "[UMC tree vote baseline] baseline_accepted_tree_rejected={} ({:.2}%), \
+          baseline_rejected_tree_accepted={} ({:.2}%)",
+        snapshot.baseline_accepted_tree_rejected,
+        snapshot.baseline_accepted_tree_rejected_percentage(),
+        snapshot.baseline_rejected_tree_accepted,
+        snapshot.baseline_rejected_tree_accepted_percentage(),
     );
-    let total_umc_calls = snapshot.checkpoint_from_checkpoint + snapshot.checkpoint_from_scratch;
+    #[cfg(all(feature = "baseline-debugging", not(feature = "speculative-debugging")))]
     info!(
-        "[UMC checkpoint] total_calls={}, from_checkpoint={}, from_scratch={}, hit_rate={:.1}%, \
+        "[UMC speculative] total_calls={}, from_speculative={}, from_committed={}, hit_rate={:.1}%, \
           estimated_effort_saved={}, estimated_effort_total={}, effort_saved={:.1}%",
-        total_umc_calls,
-        snapshot.checkpoint_from_checkpoint,
-        snapshot.checkpoint_from_scratch,
-        snapshot.checkpoint_hit_rate(),
-        snapshot.checkpoint_estimated_effort_saved,
-        snapshot.checkpoint_estimated_effort_total,
-        snapshot.checkpoint_effort_saved(),
+        snapshot.total_calls,
+        snapshot.total_from_speculative,
+        snapshot.total_from_committed,
+        snapshot.speculative_hit_rate(),
+        snapshot.total_zone_blocks - snapshot.total_applied_blocks,
+        snapshot.total_zone_blocks,
+        snapshot.effort_saved(),
     );
+    #[cfg(feature = "speculative-debugging")]
+    info!(
+        "[UMC speculative] total_calls={}, from_content_key={}, from_speculative={}, from_committed={}, hit_rate={:.1}%, \
+          rebuilds_by_reclassification={}, estimated_effort_saved={}, estimated_effort_total={}, effort_saved={:.1}%",
+        snapshot.total_calls,
+        snapshot.from_content_key,
+        snapshot.total_from_speculative,
+        snapshot.total_from_committed,
+        snapshot.speculative_hit_rate(),
+        snapshot.rebuilds_by_reclassification,
+        snapshot.total_zone_blocks - snapshot.total_applied_blocks,
+        snapshot.total_zone_blocks,
+        snapshot.effort_saved(),
+    );
+    // The dual line reports the shadow's measurement; a run that skipped every shadow (the no-speculative isolation) has nothing to report.
+    #[cfg(feature = "speculative-debugging")]
+    if snapshot.shadow_applied > 0 {
+        let saved = snapshot.shadow_applied.saturating_sub(snapshot.total_applied_blocks);
+        let per_call = if snapshot.total_calls == 0 { 0.0 } else { saved as f64 / snapshot.total_calls as f64 };
+        let saved_share = 100.0 * saved as f64 / snapshot.shadow_applied as f64;
+        info!(
+            "[UMC speculative dual] calls={}, from_content_key={}, spec_applied={}, shadow_applied={}, \
+              per-call saved={:.1} ({:.1}%), hit_rate={:.1}%, rebuilds_by_reclassification={}",
+            snapshot.total_calls,
+            snapshot.from_content_key,
+            snapshot.total_applied_blocks,
+            snapshot.shadow_applied,
+            per_call,
+            saved_share,
+            snapshot.speculative_hit_rate(),
+            snapshot.rebuilds_by_reclassification,
+        );
+    }
     num_txs
 }
 

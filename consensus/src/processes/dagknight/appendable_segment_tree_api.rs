@@ -1,68 +1,77 @@
-use std::ops::{AddAssign, Range};
+//! The scorer contract for the appendable segment tree: one working min-tree
+//! over a version store, scoring block arrivals by strict descendant work.
+//!
+//! Exactness and strictness, stated as behavior:
+//!
+//! * Every arrival's effect is the signed work of its strict descendants:
+//!   each existing leaf that is a strict ancestor of the arriving block gains
+//!   the arrival's work for a blue and loses it for a red, whatever the shape
+//!   of the blue set.
+//! * Ancestry is strict: equality is excluded, so a leaf holding the
+//!   arriving block's own value never takes that block's event.
+//! * Duplicate values contribute per occurrence and never leaf twice: a
+//!   blue whose value already holds a leaf appends nothing, while its event
+//!   still fires against its strict ancestors.
 
-use num_traits::Zero;
-
-pub(super) const DEFAULT_INITIAL_CAPACITY: usize = 8;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Bucket {
-    Positive,
-    Negative,
+/// One reachability probe: the leaf value `leaf` tested for ancestry of the incoming `block`.
+pub struct AncestryProbe<'a, T> {
+    /// Candidate leaf value.
+    pub leaf: &'a T,
+    /// Incoming block under test.
+    pub block: &'a T,
 }
 
-/// Assigns non-negative scores to the positive bucket and negative scores to the negative bucket.
-pub fn bucket_for_score<S: PartialOrd + Zero>(score: S) -> Bucket {
-    if score >= S::zero() { Bucket::Positive } else { Bucket::Negative }
+/// One supplied block arrival: the block itself, its color, and the work-weighted
+/// vote it contributes to every strict-ancestor leaf's score.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Arrival<T, S> {
+    /// The arriving block; a blue arrival appends it as the new leaf value.
+    pub block: T,
+    /// Supplied color: blue arrivals append a leaf and vote positively, red ones only vote.
+    pub blue: bool,
+    /// Weight added to (blue) or subtracted from (red) the score of each strict-ancestor leaf.
+    pub work: S,
 }
 
-/// Public API for the appendable segment tree used by UMC cascade.
-///
-/// Runtime characteristics (where n is current tree size):
-/// - `new`: O(1)
-/// - `with_initial_capacity`: O(initial capacity)
-/// - `bucket_for_score`: O(1)
-/// - `append_leaf`: amortized O(log n) due to occasional growth and ancestor rebuild
-/// - `prefix_add`: O(log n)
-/// - `range_add`: O(log n)
-/// - `has_positive_below_zero`: O(1)
-/// - `has_negative_at_least_zero`: O(1)
-/// - `extract_positive_below_zero`: O(1)
-/// - `extract_negative_at_least_zero`: O(1)
-/// - `flip_to_negative`: O(log n)
-/// - `flip_to_positive`: O(log n)
-/// - `score`: O(log n)
-pub trait AppendableSegmentTreeApi<T, S = i64>
-where
-    S: Copy + PartialOrd + AddAssign + Zero,
-{
-    fn new() -> Self
-    where
-        Self: Sized,
-    {
-        Self::with_initial_capacity(DEFAULT_INITIAL_CAPACITY)
-    }
+/// Result of applying a run of arrivals: whether the final state passes the
+/// UMC test at the applied `deficit`, and the root minimum the test rests on.
+pub struct DeltaOutcome<S> {
+    /// Whether the state after the run passes the UMC test at `deficit`.
+    pub accepted: bool,
+    /// Root minimum of the state after the run, or `None` when it has no leaves.
+    pub minimum: Option<S>,
+}
 
-    fn with_initial_capacity(initial_capacity: usize) -> Self
-    where
-        Self: Sized;
+/// Maintenance of one working tree over a version store, exact for any blue-set shape: scores only ever move by the signed work of arrivals.
+pub trait AppendableSegmentTreeApi<T, S> {
+    /// Appends `value` as a new leaf after all existing leaves, starting at score zero.
+    /// The value must not already hold a leaf.
+    fn append_leaf(&mut self, value: T);
 
-    /// Appends a leaf after all threshold crossings produced by earlier updates have been consumed.
-    /// Implementations may reject an append while an unconsumed crossing remains.
-    fn append_leaf(&mut self, leaf: T, initial_score: S);
-    fn prefix_add(&mut self, prefix_length: usize, delta: S);
-    fn range_add(&mut self, range: Range<usize>, delta: S);
+    /// Add `delta` to every leaf score in `[a, b)`, lazily where whole
+    /// subtrees are covered.
+    fn range_add(&mut self, a: u64, b: u64, delta: S);
 
-    fn has_positive_below_zero(&self) -> bool;
-    fn has_negative_at_least_zero(&self) -> bool;
+    /// Add `delta` at each leaf index in `holes` (sorted, duplicate-free) via
+    /// one shared traversal.
+    fn correct_holes(&mut self, holes: &[u64], delta: S);
 
-    fn extract_positive_below_zero(&self) -> Option<T>;
-    fn extract_negative_at_least_zero(&self) -> Option<T>;
+    /// Visit `(leaf index, value)` pairs in `[a, b)` left to right, read-only.
+    fn scan_leaves(&self, a: u64, b: u64, f: &mut impl FnMut(u64, &T));
 
-    fn flip_to_negative(&mut self, leaf: T);
-    fn flip_to_positive(&mut self, leaf: T);
+    /// Apply one supplied arrival: a red with no strict-ancestor leaf is a no-op; a blue appends its leaf after its event.
+    fn apply(&mut self, arrival: Arrival<T, S>);
 
-    fn score(&mut self, leaf: T) -> S;
+    /// Apply a run of arrivals in order and return the final state's
+    /// [`DeltaOutcome`]: its qualification at `deficit` and the root minimum
+    /// the test rests on.
+    fn apply_delta(&mut self, events: impl IntoIterator<Item = Arrival<T, S>>, deficit: S) -> DeltaOutcome<S>;
 
-    /// Returns all leaves in left-to-right (position) order.
-    fn leaves(&self) -> Vec<T>;
+    /// Root minimum of the working tree; `None` when it has no leaves.
+    fn minimum_score(&self) -> Option<S>;
+
+    /// Whether the working state passes the UMC test at `deficit`: the root
+    /// minimum is at least `-deficit`; a tree with no leaves qualifies
+    /// vacuously.
+    fn qualifies(&self, deficit: S) -> bool;
 }
