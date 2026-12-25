@@ -58,12 +58,6 @@ impl<T, S> DbUmcTreeStore<T, S> {
         self.anchors.reserve()
     }
 
-    /// Put the marker of `id` into `writer`: the batch that carries it
-    /// makes the id durable.
-    pub(crate) fn mark_id_into(&self, writer: &mut impl DbWriter, id: ReservedId) -> StoreResult<()> {
-        self.anchors.mark_into(writer, id)
-    }
-
     /// Delete the marker of `version` into `writer`; an already-absent marker is a no-op.
     pub(crate) fn delete_marker_into(&self, writer: &mut impl DbWriter, version: u64) -> StoreResult<()> {
         self.anchors.delete_marker_into(writer, version)
@@ -130,7 +124,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Db
 }
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTreeStore<T, S> {
-    #[cfg(test)]
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
         // Idempotent at the store level: a key that is already registered
         // answers from the map instead of reserving again.
