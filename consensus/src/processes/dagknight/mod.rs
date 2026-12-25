@@ -31,6 +31,7 @@ pub struct GroupMetadata {
 }
 
 /// UMC cascade voting performance counters.
+#[derive(Default)]
 pub struct DagknightCounters {
     /// Total UMC cascade voting calls
     total_calls: AtomicU64,
@@ -58,13 +59,8 @@ pub struct DagknightCounters {
     baseline_false_cascade_true: AtomicU64,
 }
 
-impl Default for DagknightCounters {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl DagknightCounters {
+    /// A counters struct with every counter at zero.
     pub fn new() -> Self {
         Self {
             total_calls: AtomicU64::new(0),
@@ -106,7 +102,7 @@ impl DagknightCounters {
             (false, true) => {
                 self.baseline_false_cascade_true.fetch_add(1, Ordering::Relaxed);
             }
-            _ => {} // agreement — no-op
+            _ => {} // agreement: no-op
         }
     }
 
