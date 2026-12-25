@@ -7,6 +7,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use blake2b_simd::{Params, State};
 use kaspa_hashes::{Hash, HasherBase, QuHashRoot};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
 
 mod queue;
 pub use queue::{INSPECTIONS_PER_SPEND, Queue, QueueReader, QueueUpdate, SpendDiff, SpendSet};
@@ -24,16 +25,20 @@ pub const EMPTY_QUHASH: Hash = Hash::from_bytes([
 
 /// Internal QuHash digest. Only the block header commitment uses a 32-byte hash.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(transparent)]
-pub struct Hash384(#[cfg_attr(feature = "serde", serde(with = "serde_with::As::<[serde_with::Same; 48]>"))] [u8; 48]);
+pub struct Hash384(
+    #[cfg_attr(feature = "serde", serde(with = "serde_with::As::<[serde_with::Same; Hash384::SIZE]>"))] [u8; Hash384::SIZE],
+);
 
 impl Hash384 {
-    pub const fn from_bytes(bytes: [u8; 48]) -> Self {
+    pub const SIZE: usize = 48;
+
+    pub const fn from_bytes(bytes: [u8; Self::SIZE]) -> Self {
         Self(bytes)
     }
 
-    pub const fn as_bytes(&self) -> &[u8; 48] {
+    pub const fn as_bytes(&self) -> &[u8; Self::SIZE] {
         &self.0
     }
 }
@@ -50,7 +55,7 @@ const INIT: &[u8] = b"QuHashInit";
 // per hash. Keyed hashing follows kaspa-hashes conventions and may make these hashes easier to reproduce
 // in other environments, such as ZK guest programs or the script engine if OpBlake2bWithKey gains 48-byte output support.
 fn hasher(domain: &[u8]) -> State {
-    Params::new().hash_length(48).personal(domain).to_state()
+    Params::new().hash_length(Hash384::SIZE).personal(domain).to_state()
 }
 
 fn finalize(state: &State) -> Hash384 {
@@ -106,23 +111,16 @@ impl HasherBase for RecordHasher {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The stored sign byte matches the sign hashed in each page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(u8)]
 pub enum Event {
-    Create(Hash384),
-    Spend(Hash384),
+    Create(Hash384) = 1,
+    Spend(Hash384) = 0,
 }
 
 fn page_hash(events: &[Event]) -> Hash384 {
-    let mut state = hasher(PAGE);
-    state.write_len(events.len());
-    for event in events {
-        let (sign, digest) = match event {
-            Event::Create(digest) => (1, digest),
-            Event::Spend(digest) => (0, digest),
-        };
-        state.update(&[sign]).update(digest.as_bytes());
-    }
-    finalize(&state)
+    finalize(hasher(PAGE).write_len(events.len()).update(events.as_bytes()))
 }
 
 fn page_tree(events: &[Event]) -> Hash384 {
@@ -183,6 +181,12 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// Restore a nonempty local frame using its cached root. Untrusted snapshots
+    /// must first verify the root against the events.
+    pub fn from_storage(prev_tail: Hash384, frame_root: Hash384, events: &[Event]) -> Self {
+        Self { prev_tail, frame_root, events: events.to_vec() }
+    }
+
     pub fn prev_tail(&self) -> Hash384 {
         self.prev_tail
     }

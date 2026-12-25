@@ -48,10 +48,10 @@ fn candidate_reads_its_own_frames_and_spends_before_publication() {
     assert_eq!(diff.spends, HashMap::from([(digest(7), false), (digest(8), true)]));
 
     assert_eq!(active.active_frames.active_tail(2), Ok(a.tail_hash));
-    assert_eq!(active.spends.is_spent_batch(&[digest(7), digest(8)]).unwrap(), [true, false]);
+    assert!(active.spends.is_spent_batch(&[digest(7), digest(8)]).map(Result::unwrap).eq([true, false]));
     diff.write_batch(&mut active.active_frames, &mut active.spends, &mut batch).unwrap();
     assert_eq!(active.active_frames.active_tail(2), Ok(b.cursor.tail_hash));
-    assert_eq!(active.spends.is_spent_batch(&[digest(7), digest(8)]).unwrap(), [false, true]);
+    assert!(active.spends.is_spent_batch(&[digest(7), digest(8)]).map(Result::unwrap).eq([false, true]));
     assert_eq!(Queue::new(b.cursor, &active).apply(&events).unwrap().cursor, update.cursor);
 
     // Switch back from the newly published B and compare with fresh execution on A.
@@ -60,7 +60,7 @@ fn candidate_reads_its_own_frames_and_spends_before_publication() {
     diff.attach_cached(&active.frames, &active.active_frames, &parent, &a).unwrap();
     diff.write_batch(&mut active.active_frames, &mut active.spends, &mut batch).unwrap();
     assert_eq!(active.active_frames.active_tail(2), Ok(a.tail_hash));
-    assert_eq!(active.spends.is_spent_batch(&[digest(7), digest(8)]).unwrap(), [true, false]);
+    assert!(active.spends.is_spent_batch(&[digest(7), digest(8)]).map(Result::unwrap).eq([true, false]));
     assert_eq!(Queue::new(a, &active).apply(&events).unwrap().cursor, on_a.cursor);
 }
 

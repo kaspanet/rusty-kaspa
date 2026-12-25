@@ -15,9 +15,10 @@ use kaspa_consensus_core::{
     tx::{ScriptPublicKey, ScriptVec, Transaction, TransactionOutpoint, UtxoEntry},
     utxo::utxo_collection::{UtxoCollection, UtxoCollectionExtensions},
 };
+use kaspa_database::prelude::StoreResultExt;
 use kaspa_hashes::Hash;
 use kaspa_quhash::{Cursor, Event, Frame, Hash384, Queue, QueueReader, QueueUpdate, SpendSet};
-use kaspa_quhash_store::{ActiveFrameStoreReader, BlockQueueStore, FrameDataStore, MissingKey, SpendSetStore};
+use kaspa_quhash_store::{ActiveFrameStoreReader, BlockQueueStore, FrameDataStore, SpendSetStore};
 use std::{collections::VecDeque, sync::Arc, thread::JoinHandle};
 
 struct OnetimeTxSelector {
@@ -387,21 +388,7 @@ fn genesis_queue(funding: &[(TransactionOutpoint, UtxoEntry)]) -> QueueUpdate {
 }
 
 fn seed_quhash_genesis(consensus: &TestConsensus, funding: &[(TransactionOutpoint, UtxoEntry)]) {
-    use crate::model::stores::{
-        utxo_set::UtxoSetStore,
-        virtual_state::{UtxoCommitment, VirtualStateStore, VirtualStateStoreReader},
-    };
-    // Seed directly. The legacy pruning-point import would compute MuHash.
-    // TODO(QuHash): Use the queue snapshot import path to seed funded test networks.
-    let seed = genesis_queue(funding);
-    let processor = consensus.virtual_processor();
-    processor.pruning_meta_stores.write().utxo_set.write_many(funding).unwrap();
-    let mut stores = processor.virtual_stores.write();
-    stores.utxo_set.write_many(funding).unwrap();
-    consensus.storage.init_quhash_genesis(consensus.params().genesis.hash, seed.cursor, seed.frame);
-    let mut state = stores.state.get().unwrap();
-    Arc::make_mut(&mut state).utxo_commitment = UtxoCommitment::QuHash(seed.cursor.commitment());
-    stores.state.set(state).unwrap();
+    crate::consensus::utxo_set_override::seed_quhash_genesis(consensus, funding, genesis_queue(funding));
 }
 
 #[test]
@@ -415,7 +402,6 @@ fn quhash_genesis_seeds_block_and_virtual_in_funding_order() {
     };
     use itertools::Itertools;
     use kaspa_consensus_core::{config::params::TESTNET14_PARAMS, header::Header};
-    use kaspa_database::{create_temp_db, prelude::ConnBuilder};
 
     // Check the initial store layout independently of virtual processing.
     let funding = [3u64, 1, 2]
@@ -430,7 +416,7 @@ fn quhash_genesis_seeds_block_and_virtual_in_funding_order() {
             config.params.genesis.utxo_commitment = commitment.hash();
             config.params.genesis.hash = Header::from(&config.genesis).hash;
         }
-        let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let (_lifetime, db) = TestConsensus::create_temp_db();
         let storage = ConsensusStorage::new(db, Arc::new(config.clone()));
         let mut stores = storage.virtual_stores.write();
         let genesis = &config.genesis;
@@ -445,7 +431,7 @@ fn quhash_genesis_seeds_block_and_virtual_in_funding_order() {
         assert!(matches!(state.utxo_commitment, UtxoCommitment::QuHash(hash) if hash == cursor.commitment()));
         assert_eq!(cursor.commitment(), genesis.utxo_commitment);
         if funding.is_empty() {
-            assert_eq!(storage.active_frame_store.read().active_tail(0), Err(MissingKey::ActiveFrame(0)));
+            assert!(storage.active_frame_store.read().active_tail(0).optional().unwrap().is_none());
         } else {
             let tail = storage.active_frame_store.read().active_tail(0).unwrap();
             let frame = storage.frame_data_store.frame(0, tail).unwrap();
@@ -679,13 +665,128 @@ async fn template_mining_sanity_test() {
 }
 
 #[test]
-#[should_panic(expected = "QuHash requires persistent queue stores")]
-fn tn14_rejects_external_db_without_persistent_queue() {
+#[should_panic(expected = "missing QuHash spend set column family")]
+fn tn14_rejects_external_db_without_spend_set() {
     use kaspa_consensus_core::config::params::TESTNET14_PARAMS;
     use kaspa_database::{create_temp_db, prelude::ConnBuilder};
 
     let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     TestConsensus::with_db(db, &ConfigBuilder::new(TESTNET14_PARAMS).build(), async_channel::unbounded().0);
+}
+
+#[test]
+#[should_panic(expected = "missing QuHash sink cursor")]
+fn quhash_restart_requires_the_sink_cursor() {
+    let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
+    let (_lifetime, db) = TestConsensus::create_temp_db();
+    let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
+    let mut batch = rocksdb::WriteBatch::default();
+    consensus.storage.block_queue_store.delete_batch(&mut batch, config.genesis.hash).unwrap();
+    db.write(batch).unwrap();
+    drop(consensus);
+
+    let config = config.to_builder().skip_adding_genesis().build();
+    TestConsensus::with_db(db, &config, async_channel::unbounded().0);
+}
+
+#[test]
+#[should_panic(expected = "QuHash sink cursor does not match its header")]
+fn quhash_restart_checks_the_sink_commitment() {
+    let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
+    let (_lifetime, db) = TestConsensus::create_temp_db();
+    let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
+    // Replace the cursor with a valid queue for a different genesis.
+    let seed =
+        genesis_queue(&[(TransactionOutpoint::new(1.into(), 0), UtxoEntry::new(1, ScriptPublicKey::default(), 0, false, None))]);
+    consensus.storage.init_quhash_genesis(config.genesis.hash, seed.cursor, seed.frame);
+    drop(consensus);
+
+    let config = config.to_builder().skip_adding_genesis().build();
+    TestConsensus::with_db(db, &config, async_channel::unbounded().0);
+}
+
+#[test]
+fn quhash_rejects_catchup_before_replacing_virtual() {
+    let config = ConfigBuilder::new(TESTNET14_PARAMS).build();
+    let consensus = TestConsensus::new(&config);
+    let candidate = 1.into();
+    assert!(consensus.intrusive_pruning_point_store_writes(candidate, candidate, VecDeque::from([candidate])).is_err());
+    assert_eq!(consensus.pruning_point(), config.genesis.hash);
+    assert_eq!(consensus.get_sink(), config.genesis.hash);
+    assert!(!consensus.is_consensus_in_transitional_ibd_state());
+}
+
+#[cfg(feature = "devnet-prealloc")]
+#[tokio::test]
+async fn quhash_preallocated_genesis() {
+    use crate::consensus::utxo_set_override::{set_genesis_utxo_commitment_from_config, set_initial_utxo_set};
+    use kaspa_consensus_core::{
+        config::params::{DEVNET_PARAMS, ForkActivation},
+        constants::SOMPI_PER_KASPA,
+        subnets::SUBNETWORK_ID_NATIVE,
+        tx::{TransactionInput, TransactionOutput},
+    };
+    use kaspa_txscript::opcodes::codes::OpTrue;
+
+    let script = ScriptPublicKey::from_vec(0, vec![OpTrue]);
+    let funding = (0u64..8)
+        .map(|i| {
+            let outpoint = TransactionOutpoint::new((100 + i / 2).into(), (i % 2) as u32);
+            (outpoint, UtxoEntry::new(SOMPI_PER_KASPA, script.clone(), 0, false, None))
+        })
+        .collect::<Vec<_>>();
+    // Compare both insertion orders with Queue::apply in canonical outpoint order.
+    let expected = genesis_queue(&funding).cursor;
+    let mut config = ConfigBuilder::new(DEVNET_PARAMS)
+        .skip_proof_of_work()
+        .edit_consensus_params(|p| p.pq_activation = ForkActivation::always())
+        .build();
+    config.initial_utxo_set = Arc::new(funding.iter().cloned().collect());
+    set_genesis_utxo_commitment_from_config(&mut config);
+    let genesis = config.genesis.hash;
+    assert_eq!(config.genesis.utxo_commitment, expected.commitment());
+    config.initial_utxo_set = Arc::new(funding.iter().rev().cloned().collect());
+    set_genesis_utxo_commitment_from_config(&mut config);
+    assert_eq!(config.genesis.hash, genesis);
+
+    let (_lifetime, db) = TestConsensus::create_temp_db();
+    let consensus = TestConsensus::with_db(db.clone(), &config, async_channel::unbounded().0);
+    assert_eq!(consensus.block_queue_store.block_cursor(genesis).unwrap(), Cursor::initial());
+    set_initial_utxo_set(&config.initial_utxo_set, Arc::clone(&consensus), genesis);
+    let mut ctx = TestContext::new(consensus);
+    let processor = ctx.consensus.virtual_processor().clone();
+    assert_eq!(ctx.consensus.get_pruning_point_utxos(genesis, None, 10, false).unwrap(), funding);
+    assert_eq!(ctx.consensus.get_virtual_utxos(None, 10, false), funding);
+    assert_eq!(processor.block_queue_store.block_cursor(genesis).unwrap(), expected);
+    assert_eq!(processor.active_frame_store.read().active_tail(0).unwrap(), expected.tail_hash);
+
+    // Spend the last creation. Six inspections leave it in the genesis frame.
+    let (outpoint, entry) = &funding[7];
+    let spend = Transaction::new(
+        0,
+        vec![TransactionInput::new(*outpoint, vec![], 0, 0)],
+        vec![TransactionOutput::new(SOMPI_PER_KASPA, script)],
+        0,
+        SUBNETWORK_ID_NATIVE,
+        0,
+        vec![],
+    );
+    let template = ctx
+        .consensus
+        .build_block_template(ctx.miner_data.clone(), Box::new(OnetimeTxSelector::new(vec![spend])), TemplateBuildMode::Standard)
+        .unwrap();
+    assert_eq!(template.block.header.utxo_commitment, expected.commitment());
+    ctx.simulated_time = template.block.header.timestamp;
+    ctx.validate_and_insert_block(template.block.to_immutable()).await;
+    ctx.build_block_template_row(0..1).validate_and_insert_row().await.assert_valid_utxo_tip();
+    let marker = hash_utxo(outpoint, entry);
+    assert!(processor.virtual_stores.read().spend_set.is_spent(&marker).unwrap());
+
+    // Reopen the stores without replaying the factory's one-time funding hook.
+    drop(processor);
+    drop(ctx);
+    let reopened = TestConsensus::with_db(db, &config.to_builder().skip_adding_genesis().build(), async_channel::unbounded().0);
+    assert!(reopened.virtual_stores.read().spend_set.is_spent(&marker).unwrap());
 }
 
 #[tokio::test]
@@ -695,7 +796,6 @@ async fn tn14_templates_and_validation_use_only_quhash() {
         virtual_state::{UtxoCommitment, VirtualStateStoreReader},
     };
     use kaspa_consensus_core::{config::params::TESTNET14_PARAMS, constants::BLOCK_VERSION_PQ};
-    use kaspa_database::prelude::StoreResultExt;
 
     let config = ConfigBuilder::new(TESTNET14_PARAMS).skip_proof_of_work().build();
     let mut ctx = TestContext::new(TestConsensus::new(&config));
@@ -737,22 +837,26 @@ async fn tn14_templates_and_validation_use_only_quhash() {
     assert_eq!(ctx.consensus.block_status(hash), BlockStatus::StatusDisqualifiedFromChain);
     assert_eq!(ctx.consensus.get_sink(), sink);
     assert_eq!(virtual_root(), before);
-    assert_eq!(processor.block_queue_store.block_cursor(hash), Err(MissingKey::Block(hash)));
+    assert!(processor.block_queue_store.block_cursor(hash).optional().unwrap().is_none());
     assert_eq!(processor.block_queue_store.block_cursor(sink).unwrap(), cursor);
     let active_frames = processor.active_frame_store.read();
     assert_eq!(active_frames.active_tail(cursor.next_seq - 1).unwrap(), cursor.tail_hash);
-    assert_eq!(active_frames.active_tail(cursor.next_seq), Err(MissingKey::ActiveFrame(cursor.next_seq)));
+    assert!(active_frames.active_tail(cursor.next_seq).optional().unwrap().is_none());
 }
 
 #[tokio::test]
 async fn quhash_pruning_follows_the_retention_root() {
-    use crate::model::stores::pruning::PruningStoreReader;
+    use crate::{
+        consensus::factory::configure_consensus_db,
+        model::stores::pruning::{DbPruningStore, PruningStoreReader},
+    };
     use kaspa_consensus_core::{
         constants::SOMPI_PER_KASPA,
         header::Header,
         subnets::SUBNETWORK_ID_NATIVE,
         tx::{TransactionInput, TransactionOutput},
     };
+    use kaspa_database::{prelude::ConnBuilder, utils::get_kaspa_tempdir};
     use kaspa_txscript::opcodes::codes::OpTrue;
     use std::time::Duration;
 
@@ -774,14 +878,30 @@ async fn quhash_pruning_follows_the_retention_root() {
         .collect::<Vec<_>>();
     config.params.genesis.utxo_commitment = genesis_queue(&funding).cursor.commitment();
     config.params.genesis.hash = Header::from(&config.genesis).hash;
-    let start = |config: &Config| {
-        let consensus = TestConsensus::new(config);
+    let dir = get_kaspa_tempdir();
+    let open = |is_new| {
+        let builder = ConnBuilder::default().with_db_path(dir.path().to_owned()).with_files_limit(32);
+        configure_consensus_db(builder, is_new).build().unwrap()
+    };
+    let start = |consensus: TestConsensus| {
         seed_quhash_genesis(&consensus, &funding);
         TestContext::new(consensus)
     };
-    let mut ctx = start(&config);
-    let mut archive = start(&config.to_builder().set_archival().build());
-    let processor = ctx.consensus.virtual_processor().clone();
+    let mut ctx = start(TestConsensus::with_db(open(true), &config, async_channel::unbounded().0));
+    let mut archive = start(TestConsensus::new(&config.to_builder().set_archival().build()));
+    let mut processor = ctx.consensus.virtual_processor().clone();
+    let restart = |ctx: TestContext, interrupted: bool| {
+        drop(ctx);
+        let db = open(false);
+        if interrupted {
+            // Simulate a crash after deleting the old frames but before publishing the checkpoint.
+            let mut batch = rocksdb::WriteBatch::default();
+            DbPruningStore::new(db.clone()).set_retention_checkpoint(&mut batch, 4.into()).unwrap();
+            db.write(batch).unwrap();
+        }
+        let config = config.to_builder().skip_adding_genesis().build();
+        TestContext::new(TestConsensus::with_db(db, &config, async_channel::unbounded().0))
+    };
     let genesis_tail = processor.active_frame_store.read().active_tail(0).unwrap();
     let spend = |i: usize| {
         Transaction::new(
@@ -844,15 +964,21 @@ async fn quhash_pruning_follows_the_retention_root() {
                 wait_for_pruning(&ctx, 12, 8).await;
                 let stores = processor.virtual_stores.read();
                 let active_frames = processor.active_frame_store.read();
-                assert_eq!(processor.block_queue_store.block_cursor(4.into()), Err(MissingKey::Block(4.into())));
-                assert_eq!(active_frames.active_tail(0), Err(MissingKey::ActiveFrame(0)));
-                assert!(matches!(processor.frame_data_store.frame(0, genesis_tail), Err(MissingKey::Frame(..))));
+                assert!(processor.block_queue_store.block_cursor(4.into()).optional().unwrap().is_none());
+                assert!(active_frames.active_tail(0).optional().unwrap().is_none());
+                assert!(processor.frame_data_store.frame(0, genesis_tail).optional().unwrap().is_none());
                 let root = processor.block_queue_store.block_cursor(8.into()).unwrap();
                 assert!(root.skip > 0);
                 let tail = active_frames.active_tail(1).unwrap();
                 assert_eq!(processor.frame_data_store.frame(1, tail).unwrap().prev_tail(), root.head_hash);
                 assert!(stores.spend_set.is_spent(&marker).unwrap());
+                drop(active_frames);
+                drop(stores);
+                drop(processor);
+                ctx = restart(ctx, true);
+                processor = ctx.consensus.virtual_processor().clone();
             }
+            45 => wait_for_pruning(&ctx, 12, 8).await,
             // Scanning the retained head consumes the marker. Detaching restores it.
             46 => assert!(!processor.virtual_stores.read().spend_set.is_spent(&marker).unwrap()),
             49 => assert!(processor.virtual_stores.read().spend_set.is_spent(&marker).unwrap()),
@@ -866,6 +992,17 @@ async fn quhash_pruning_follows_the_retention_root() {
     let time = config.genesis.timestamp + 50 * config.target_time_per_block();
     let expected = archive.build_block_template(0, time).block.header.utxo_commitment;
     assert_eq!(ctx.build_block_template(0, time).block.header.utxo_commitment, expected);
+
+    // Reopen after the reorg. The marker restored on detach must also survive a cold start.
+    drop(processor);
+    ctx = restart(ctx, false);
+    assert_eq!(ctx.consensus.get_sink(), 49.into());
+    assert!(ctx.consensus.virtual_stores().read().spend_set.is_spent(&marker).unwrap());
+    let block = ctx.build_block_template(0, time).block;
+    assert_eq!(block.header.utxo_commitment, expected);
+    let hash = block.header.hash;
+    ctx.validate_and_insert_block(block.to_immutable()).await;
+    assert_eq!(ctx.consensus.get_sink(), hash);
 }
 
 /// Three siblings spend distinct genesis outputs. Block 3 wins the equal-work tie.
@@ -892,7 +1029,7 @@ async fn quhash_spending_siblings(mut config: Config) -> (TestContext, Vec<Hash3
     let processor = ctx.consensus.virtual_processor().clone();
     let mut spends = Vec::new();
     let mut expected = config.genesis.utxo_commitment;
-    let initial_frames = processor.frame_data_store.frame_count();
+    let initial_frames = ctx.consensus.storage.quhash_frame_count();
 
     // The first sibling wins every equal-work tie. Each new spend changes virtual
     // but neither its frame nor its spend markers belong in the sink's queue yet.
@@ -920,9 +1057,9 @@ async fn quhash_spending_siblings(mut config: Config) -> (TestContext, Vec<Hash3
         assert_eq!(state.utxo_diff.remove.len(), spends.len());
         assert_ne!(root, expected);
         let seq = processor.block_queue_store.block_cursor(3u64.into()).unwrap().next_seq;
-        assert_eq!(processor.active_frame_store.read().active_tail(seq), Err(MissingKey::ActiveFrame(seq)));
-        assert_eq!(processor.frame_data_store.frame_count(), initial_frames);
-        assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), vec![false; spends.len()]);
+        assert!(processor.active_frame_store.read().active_tail(seq).optional().unwrap().is_none());
+        assert_eq!(ctx.consensus.storage.quhash_frame_count(), initial_frames);
+        assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq(std::iter::repeat_n(false, spends.len())));
         expected = root;
     }
     (ctx, spends)
@@ -935,7 +1072,7 @@ async fn quhash_queue_stays_at_sink_while_virtual_mergeset_grows() {
     let (mut ctx, spends) = quhash_spending_siblings(ConfigBuilder::new(TESTNET14_PARAMS).skip_proof_of_work().build()).await;
     let processor = ctx.consensus.virtual_processor().clone();
     let expected = processor.virtual_stores.read().state.get().unwrap().utxo_commitment.hash();
-    let initial_frames = processor.frame_data_store.frame_count();
+    let initial_frames = ctx.consensus.storage.quhash_frame_count();
 
     // The next block commits to the last virtual root and makes its frame active.
     ctx.build_block_template_row(0..1);
@@ -947,10 +1084,10 @@ async fn quhash_queue_stays_at_sink_while_virtual_mergeset_grows() {
     let stores = processor.virtual_stores.read();
     let cursor = processor.block_queue_store.block_cursor(merge).unwrap();
     assert_eq!(cursor.commitment(), expected);
-    assert_eq!(processor.frame_data_store.frame_count(), initial_frames + 1);
+    assert_eq!(ctx.consensus.storage.quhash_frame_count(), initial_frames + 1);
     assert_eq!(processor.active_frame_store.read().active_tail(cursor.next_seq - 1).unwrap(), cursor.tail_hash);
     assert!(processor.frame_data_store.frame(cursor.next_seq - 1, cursor.tail_hash).is_ok());
-    assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), [true; 3]);
+    assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
 }
 
 #[tokio::test]
@@ -1100,7 +1237,7 @@ async fn quhash_double_search_disqualified_test() {
     };
     let original_tails = {
         let stores = processor.virtual_stores.read();
-        assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), [true; 3]);
+        assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
         active_tails()
     };
 
@@ -1127,8 +1264,8 @@ async fn quhash_double_search_disqualified_test() {
         let branch = processor.block_queue_store.block_cursor(root).unwrap();
         let frame = processor.frame_data_store.frame(branch.next_seq - 1, branch.tail_hash).unwrap();
         assert!(frame.events().contains(&Event::Spend(spent)));
-        assert_eq!(processor.block_queue_store.block_cursor(tip), Err(MissingKey::Block(tip)));
-        assert_eq!(stores.spend_set.is_spent_batch(&spends).unwrap(), [true; 3]);
+        assert!(processor.block_queue_store.block_cursor(tip).optional().unwrap().is_none());
+        assert!(stores.spend_set.is_spent_batch(&spends).map(Result::unwrap).eq([true; 3]));
     }
     assert_disqualified_chains_merge(&mut ctx, sink, tips[0], tips[1]).await;
 }

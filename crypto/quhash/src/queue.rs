@@ -57,6 +57,15 @@ pub struct QueueUpdate {
     pub spends: SpendDiff,
 }
 
+impl QueueUpdate {
+    /// Seed the queue with creations in the supplied order. There is no parent to read.
+    pub fn seeded(digests: impl IntoIterator<Item = Hash384>) -> Self {
+        let mut cursor = Cursor::initial();
+        let frame = cursor.append_frame(digests.into_iter().map(Event::Create).collect());
+        Self { cursor, frame, spends: SpendDiff::default() }
+    }
+}
+
 /// A single mergeset in progress. The cursor initially covers the entire active
 /// queue at the selected parent, across all retained frames. As the head advances,
 /// the cursor tracks the unconsumed suffix of this inherited queue. New events

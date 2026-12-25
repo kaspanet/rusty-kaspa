@@ -1,9 +1,12 @@
 use super::*;
 use crate::memory::{MemoryActiveFrameStore, MemoryBlockQueueStore, MemoryFrameDataStore, MemorySpendSetStore};
+use kaspa_database::prelude::{StoreError, StoreResultUnitExt};
 use kaspa_quhash::{Event, Queue, QueueReader, QueueUpdate};
 
+mod persistence;
+
 pub(super) fn digest(i: u8) -> Hash384 {
-    Hash384::from_bytes([i; 48])
+    Hash384::from_bytes([i; Hash384::SIZE])
 }
 
 // These transitions start on the published history, with no pending edits.
@@ -28,17 +31,11 @@ impl QueueReader for ActiveQueue {
 }
 
 impl ActiveQueue {
-    pub(super) fn insert_block(
-        &self,
-        batch: &mut WriteBatch,
-        block: Hash,
-        cursor: Cursor,
-        frame: Option<Frame>,
-    ) -> Result<(), MissingKey> {
+    pub(super) fn insert_block(&self, batch: &mut WriteBatch, block: Hash, cursor: Cursor, frame: Option<Frame>) -> StoreResult<()> {
         if let Some(frame) = frame {
-            self.frames.insert_batch(batch, cursor.next_seq.strict_sub(1), cursor.tail_hash, frame)?;
+            self.frames.insert_batch(batch, cursor.next_seq.strict_sub(1), cursor.tail_hash, frame).idempotent()?;
         }
-        self.blocks.insert_batch(batch, block, cursor)
+        self.blocks.insert_batch(batch, block, cursor).map_err(Into::into)
     }
 
     pub(super) fn publish_block(&mut self, block: Hash, parent: Cursor, events: &[Event]) -> Cursor {
@@ -81,6 +78,22 @@ fn switching_forks_changes_only_the_active_suffix() {
     let prev = reader.frames.frame(1, child.cursor.tail_hash).unwrap().prev_tail();
     assert_eq!(prev, a.cursor.tail_hash);
     assert_eq!(reader.frames.frame(0, prev).unwrap().events(), &[Event::Create(digest(1))]);
+}
+
+#[test]
+fn duplicate_frame_insert_preserves_the_original() {
+    let reader = ActiveQueue::default();
+    let append = || Queue::new(Cursor::initial(), &reader).apply(&[Event::Create(digest(1))]).unwrap();
+    let first = append();
+    let tail = first.cursor.tail_hash;
+    let mut batch = WriteBatch::default();
+    reader.frames.insert_batch(&mut batch, 0, tail, first.frame.unwrap()).unwrap();
+    let original = reader.frames.frame(0, tail).unwrap();
+
+    let duplicate = reader.frames.insert_batch(&mut batch, 0, tail, append().frame.unwrap());
+    assert!(matches!(duplicate, Err(StoreError::KeyAlreadyExists(_))));
+    duplicate.idempotent().unwrap();
+    assert!(Arc::ptr_eq(&original, &reader.frames.frame(0, tail).unwrap()));
 }
 
 #[test]
@@ -142,7 +155,7 @@ fn draining_the_queue_updates_spends_without_appending_a_frame() {
     let first = reader.publish_block(1.into(), Cursor::initial(), &initial);
     let second = reader.publish_block(2.into(), first, &[Event::Spend(digest(7))]);
     assert_eq!(second.skip, 6);
-    assert_eq!(reader.spends.is_spent_batch(&[digest(7), digest(1), digest(7)]).unwrap(), [true, false, true]);
+    assert!(reader.spends.is_spent_batch(&[digest(7), digest(1), digest(7)]).map(Result::unwrap).eq([true, false, true]));
     assert!(reader.spends.is_spent(&digest(7)).unwrap());
 
     let rest = (1..=6).map(|i| Event::Spend(digest(i))).collect::<Vec<_>>();

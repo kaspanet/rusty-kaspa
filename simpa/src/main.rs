@@ -244,6 +244,7 @@ fn main_impl(mut args: Args) {
         let mut config = (*config).clone();
         config.process_genesis = false;
         let config = Arc::new(config);
+        let conn_builder = conn_builder.with_column_family_discovery();
         let (lifetime, db) = match (args.rocksdb_stats, args.rocksdb_stats_period_sec) {
             (true, Some(rocksdb_stats_period_sec)) => {
                 load_existing_db!(input_dir, conn_builder.enable_stats().with_stats_period(rocksdb_stats_period_sec))

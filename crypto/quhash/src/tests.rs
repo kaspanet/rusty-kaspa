@@ -43,6 +43,24 @@ fn record_and_initial_cursor_vectors() {
 }
 
 #[test]
+fn page_hash_matches_explicit_event_encoding() {
+    let events = events::<PAGE_SIZE>();
+    for len in 1..=PAGE_SIZE {
+        let page = &events[..len];
+        let mut state = hasher(PAGE);
+        state.write_len(len);
+        for event in page {
+            let (sign, digest) = match event {
+                Event::Create(digest) => (1, digest),
+                Event::Spend(digest) => (0, digest),
+            };
+            state.update(&[sign]).update(digest.as_bytes());
+        }
+        assert_eq!(page_hash(page), finalize(&state), "{len} events");
+    }
+}
+
+#[test]
 fn frame_vectors() {
     let events = events::<257>();
     assert_eq!(frame_root(&[]), None);

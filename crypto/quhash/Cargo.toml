@@ -22,6 +22,7 @@ kaspa-hashes.workspace = true
 rayon = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
+zerocopy.workspace = true
 
 [dev-dependencies]
 hex-literal.workspace = true

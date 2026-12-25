@@ -607,7 +607,11 @@ impl VirtualStateProcessor {
             CommitmentUpdate::QuHash(update) => {
                 let cursor = update.cursor;
                 if let Some(frame) = update.frame {
-                    self.frame_data_store.insert_batch(&mut batch, cursor.next_seq.strict_sub(1), cursor.tail_hash, frame).unwrap();
+                    // Sibling blocks can append the same frame.
+                    self.frame_data_store
+                        .insert_batch(&mut batch, cursor.next_seq.strict_sub(1), cursor.tail_hash, frame)
+                        .idempotent()
+                        .unwrap();
                 }
                 self.block_queue_store.insert_batch(&mut batch, current, cursor).unwrap();
             }
