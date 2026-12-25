@@ -1589,4 +1589,196 @@ mod tests {
         let count = mining_manager.transaction_count(TransactionQuery::TransactionsOnly);
         assert_eq!(expected_count, count, "{message} mempool transaction count: expected {}, got {}", expected_count, count);
     }
+
+    #[test]
+    fn test_evict_does_not_cascade_to_high_priority_child() {
+        const MAX_TRANSACTION_COUNT: usize = 3;
+        let consensus = Arc::new(ConsensusMock::new());
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
+        config.maximum_transaction_count = MAX_TRANSACTION_COUNT;
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        let funding_txs = create_and_add_funding_transactions(&consensus, 3);
+
+        // The parent is the cheapest ready transaction, but its chained child was submitted via RPC (high priority)
+        let parent = create_transaction(&funding_txs[0], DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let child = create_transaction(&parent, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let filler = create_transaction(&funding_txs[1], 10 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        for (tx, priority) in [(parent.clone(), Priority::Low), (child.clone(), Priority::High), (filler.clone(), Priority::Low)] {
+            let result = mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                priority,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "the pool should be full");
+
+        // Making room for the newcomer must skip the parent (evicting it would cascade to the high-priority child)
+        // and evict the filler instead
+        let newcomer = create_transaction(&funding_txs[2], 20 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            newcomer.clone(),
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(mining_manager.has_transaction(&parent.id(), TransactionQuery::TransactionsOnly), "the parent should stay");
+        assert!(
+            mining_manager.has_transaction(&child.id(), TransactionQuery::TransactionsOnly),
+            "the high-priority child should stay"
+        );
+        assert!(!mining_manager.has_transaction(&filler.id(), TransactionQuery::TransactionsOnly), "the filler should be evicted");
+        assert!(mining_manager.has_transaction(&newcomer.id(), TransactionQuery::TransactionsOnly));
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "after eviction");
+    }
+
+    #[test]
+    fn test_evict_counts_chained_redeemer_bytes() {
+        let consensus = Arc::new(ConsensusMock::new());
+        let funding_txs = create_and_add_funding_transactions(&consensus, 3);
+
+        let parent = create_transaction(&funding_txs[0], DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let child = create_transaction(&parent, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let filler = create_transaction(&funding_txs[1], 10 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let estimated_bytes = |tx: &Transaction| MutableTransaction::from_tx(tx.clone()).mempool_estimated_bytes();
+        let (parent_size, child_size, filler_size) = (estimated_bytes(&parent), estimated_bytes(&child), estimated_bytes(&filler));
+
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
+        config.mempool_size_limit = parent_size + child_size + filler_size;
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        for tx in [parent.clone(), child.clone(), filler.clone()] {
+            let result = mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_transaction_count(&mining_manager, 3, "the pool should be full");
+
+        // The newcomer is larger than the parent alone but fits once the chained child's bytes are counted as freed
+        let mut newcomer = create_transaction(&funding_txs[2], 5 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        newcomer.payload = vec![0u8; transaction_estimated_serialized_size(&parent) as usize];
+        newcomer.finalize();
+        let newcomer_size = estimated_bytes(&newcomer);
+        assert!(
+            parent_size < newcomer_size && newcomer_size <= parent_size + child_size,
+            "{parent_size} < {newcomer_size} <= {}",
+            parent_size + child_size
+        );
+
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            newcomer.clone(),
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "evicting the parent frees the child's bytes too: {result:?}");
+        assert!(!mining_manager.has_transaction(&parent.id(), TransactionQuery::TransactionsOnly), "the parent should be evicted");
+        assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::TransactionsOnly), "the child should be evicted");
+        assert!(mining_manager.has_transaction(&filler.id(), TransactionQuery::TransactionsOnly), "the filler should stay");
+        assert!(mining_manager.has_transaction(&newcomer.id(), TransactionQuery::TransactionsOnly));
+        assert_transaction_count(&mining_manager, 2, "after eviction");
+    }
+
+    #[test]
+    fn test_evict_does_not_cascade_to_higher_feerate_child() {
+        const MAX_TRANSACTION_COUNT: usize = 3;
+        let consensus = Arc::new(ConsensusMock::new());
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
+        config.maximum_transaction_count = MAX_TRANSACTION_COUNT;
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        let funding_txs = create_and_add_funding_transactions(&consensus, 3);
+
+        // The parent is the cheapest ready transaction, but the pair's combined feerate
+        // (total fee over total mass, child included) is higher than the newcomer's
+        let parent = create_transaction(&funding_txs[0], DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let child = create_transaction(&parent, 100 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let filler = create_transaction(&funding_txs[1], 10 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        for tx in [parent.clone(), child.clone(), filler.clone()] {
+            let result = mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "the pool should be full");
+
+        // Making room must skip the parent (the evicted pair's combined feerate beats the newcomer) and evict the filler instead
+        let newcomer = create_transaction(&funding_txs[2], 20 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            newcomer.clone(),
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(mining_manager.has_transaction(&parent.id(), TransactionQuery::TransactionsOnly), "the parent should stay");
+        assert!(
+            mining_manager.has_transaction(&child.id(), TransactionQuery::TransactionsOnly),
+            "the higher-feerate child should stay"
+        );
+        assert!(!mining_manager.has_transaction(&filler.id(), TransactionQuery::TransactionsOnly), "the filler should be evicted");
+        assert!(mining_manager.has_transaction(&newcomer.id(), TransactionQuery::TransactionsOnly));
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "after eviction");
+    }
+
+    #[test]
+    fn test_evict_large_low_fee_parent_with_tiny_high_fee_child() {
+        const MAX_TRANSACTION_COUNT: usize = 2;
+        let consensus = Arc::new(ConsensusMock::new());
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
+        config.maximum_transaction_count = MAX_TRANSACTION_COUNT;
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        let funding_txs = create_and_add_funding_transactions(&consensus, 2);
+
+        // A large low-feerate parent with a tiny child paying a far higher feerate than the newcomer.
+        // The pair's combined feerate (total fee / total mass) is still below the newcomer's, so a
+        // per-redeemer feerate check would pin the pair in the mempool even though evicting it is
+        // fee-positive overall.
+        let mut parent = create_transaction(&funding_txs[0], 50 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        parent.payload = vec![0u8; 10_000];
+        parent.finalize();
+        let child = create_transaction(&parent, 500 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        for tx in [parent.clone(), child.clone()] {
+            let result = mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "the pool should be full");
+
+        let newcomer = create_transaction(&funding_txs[1], 30 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            newcomer.clone(),
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "the pair's combined feerate is below the newcomer's: {result:?}");
+        assert!(!mining_manager.has_transaction(&parent.id(), TransactionQuery::TransactionsOnly), "the parent should be evicted");
+        assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::TransactionsOnly), "the child should be evicted");
+        assert!(mining_manager.has_transaction(&newcomer.id(), TransactionQuery::TransactionsOnly));
+        assert_transaction_count(&mining_manager, 1, "after eviction");
+    }
 }

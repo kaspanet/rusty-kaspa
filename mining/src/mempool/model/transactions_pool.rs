@@ -219,9 +219,12 @@ impl TransactionsPool {
     }
 
     /// Returns the exceeding low-priority transactions having the lowest fee rates in order
-    /// to make room for `transaction`. The returned transactions
-    /// are guaranteed to be unchained (no successor in mempool) and to not be parent of
-    /// `transaction`.
+    /// to make room for `transaction`. The returned transactions are guaranteed to not be
+    /// parent of `transaction` and to have no high-priority chained redeemer, since removing
+    /// a returned transaction also removes all its redeemers. The combined feerate (total fee
+    /// over total mass) of each evicted set (a returned transaction plus its redeemers) is not
+    /// above `transaction`'s feerate. The count and estimated bytes of those redeemers are
+    /// accounted for when checking whether enough room is freed.
     ///
     /// An error is returned if the mempool is filled with high priority transactions, or
     /// there are not enough lower feerate transactions that can be removed to accommodate `transaction`
@@ -241,6 +244,8 @@ impl TransactionsPool {
         let pending_cofactors = self.config.mempool_mass_cofactors;
         let feerate_threshold = transaction.calculated_feerate(&pending_cofactors).unwrap();
         let mut txs_to_remove = Vec::with_capacity(1); // Normally we expect a single removal
+        // All transactions that removing `txs_to_remove` will actually evict, including chained redeemers
+        let mut evicted_ids = TransactionIdSet::default();
         let mut selection_overall_size = 0;
         for tx in self
             .ready_transactions
@@ -254,6 +259,11 @@ impl TransactionsPool {
                 continue;
             }
 
+            // Removing `tx` cascades to its redeemers, so skip it if any of them is high priority
+            if redeemers.iter().any(|id| self.all_transactions.get(id).is_some_and(|mtx| mtx.priority == Priority::High)) {
+                continue;
+            }
+
             // We are iterating ready txs by ascending feerate so the pending tx has lower feerate than all remaining txs
             let tx_cofactors = self.config.mempool_mass_cofactors;
             if tx.feerate(&tx_cofactors) > feerate_threshold {
@@ -262,14 +272,33 @@ impl TransactionsPool {
                 return Err(err);
             }
 
-            txs_to_remove.push(tx.id());
-            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
-            {
-                selection_overall_size += tx.mtx.mempool_estimated_bytes();
+            // Removing `tx` cascades to its redeemers, so compare the pending transaction with the
+            // combined feerate (total fee over total mass) of the whole evicted set, `tx` included.
+            // A per-redeemer check would pin a large low-fee parent whose tiny child pays a high
+            // feerate, even when evicting the pair is fee-positive overall.
+            let (total_fee, total_mass) = redeemers
+                .iter()
+                .filter_map(|id| self.all_transactions.get(id))
+                .map(|mtx| mtx.fee_and_mass(&tx_cofactors))
+                .fold((0u64, 0u64), |(fee, mass), (f, m)| (fee.saturating_add(f), mass.saturating_add(m)));
+            if total_fee as f64 / total_mass as f64 > feerate_threshold {
+                continue;
             }
 
-            #[allow(clippy::arithmetic_side_effects, reason = "txs_to_remove.len() <= self.len()")]
-            let new_tx_count = self.len() + 1 - txs_to_remove.len();
+            txs_to_remove.push(tx.id());
+            for id in redeemers {
+                if evicted_ids.insert(id)
+                    && let Some(evicted_tx) = self.all_transactions.get(&id)
+                {
+                    #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
+                    {
+                        selection_overall_size += evicted_tx.mtx.mempool_estimated_bytes();
+                    }
+                }
+            }
+
+            #[allow(clippy::arithmetic_side_effects, reason = "evicted_ids.len() <= self.len()")]
+            let new_tx_count = self.len() + 1 - evicted_ids.len();
 
             #[allow(
                 clippy::arithmetic_side_effects,
