@@ -98,7 +98,7 @@ impl Mempool {
                 self.remove_transaction(x, true, TxRemovalReason::MakingRoom, format!(" for {}", transaction_id).as_str())?;
                 // self.transaction_pool.limit_transaction_count(&transaction) returns the
                 // lowest fee-rate `ready_transactions` that make enough room for `transaction`
-                // (skipping ancestors of `transaction` and roots with high-priority redeemers),
+                // (skipping ancestors of `transaction` and roots with high-priority or higher-feerate redeemers),
                 // but since each call to `self.remove_transaction`
                 // also removes all transactions dependant on `x` we might already have sufficient space, so
                 // we constantly check the break condition.

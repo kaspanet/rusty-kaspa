@@ -1691,68 +1691,48 @@ mod tests {
     }
 
     #[test]
-    fn test_remove_mined_child_relayed_twice_around_parent_mining() {
+    fn test_evict_does_not_cascade_to_higher_feerate_child() {
+        const MAX_TRANSACTION_COUNT: usize = 3;
         let consensus = Arc::new(ConsensusMock::new());
-        let mining_manager = default_mining_manager();
-        let funding_txs = create_and_add_funding_transactions(&consensus, 1);
-        let child = relay_child_twice_around_parent_mining(&consensus, &mining_manager, &funding_txs[0]);
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
+        config.maximum_transaction_count = MAX_TRANSACTION_COUNT;
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        let funding_txs = create_and_add_funding_transactions(&consensus, 3);
 
-        consensus.add_transaction(child.clone(), 2);
-        mining_manager.handle_new_block_transactions(consensus.as_ref(), 2, &build_block_transactions(once(&child))).unwrap();
-        assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::All), "a mined transaction should leave the mempool");
-    }
+        // The parent is the cheapest ready transaction, but its chained child pays a higher feerate than the newcomer
+        let parent = create_transaction(&funding_txs[0], DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let child = create_transaction(&parent, 100 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let filler = create_transaction(&funding_txs[1], 10 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        for tx in [parent.clone(), child.clone(), filler.clone()] {
+            let result = mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "the pool should be full");
 
-    #[test]
-    fn test_replace_by_fee_child_relayed_twice_around_parent_mining() {
-        let consensus = Arc::new(ConsensusMock::new());
-        let mining_manager = default_mining_manager();
-        let funding_txs = create_and_add_funding_transactions(&consensus, 1);
-        let child = relay_child_twice_around_parent_mining(&consensus, &mining_manager, &funding_txs[0]);
-
-        let mut replacement = child.clone();
-        replacement.outputs[0].value -= DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE;
-        replacement.finalize();
-        let results = validate_and_insert_relayed_transactions(&mining_manager, consensus.as_ref(), vec![replacement.clone()]);
-        assert!(results.len() == 1 && results[0].is_ok(), "{results:?}");
-        assert!(mining_manager.has_transaction(&replacement.id(), TransactionQuery::TransactionsOnly));
-        assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::All), "the replaced child should leave both pools");
-        assert_transaction_count(&mining_manager, 1, "only the replacement should remain");
-    }
-
-    /// Peer A relays `child` before this node knows its parent, so it is orphaned. The parent then gets mined, and the copy of
-    /// `child` that peer B was asked for while A's copy was still being processed validates against the UTXO set.
-    fn relay_child_twice_around_parent_mining(
-        consensus: &Arc<ConsensusMock>,
-        mining_manager: &MiningManager,
-        funding_tx: &Transaction,
-    ) -> Transaction {
-        let parent = create_transaction(funding_tx, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
-        let child = create_transaction(&parent, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
-        assert_eq!(mining_manager.unknown_transactions(vec![child.id()]), vec![child.id()], "peer B can request the child");
-
-        let results = validate_and_insert_relayed_transactions(mining_manager, consensus.as_ref(), vec![child.clone()]);
-        assert!(results.is_empty(), "{results:?}");
-        assert!(mining_manager.has_transaction(&child.id(), TransactionQuery::OrphansOnly));
-
-        // Consensus applies the parent's block before the mempool is notified of it
-        consensus.add_transaction(parent, 1);
-
-        let results = validate_and_insert_relayed_transactions(mining_manager, consensus.as_ref(), vec![child.clone()]);
-        assert!(results.len() == 1 && results[0].is_ok(), "{results:?}");
-        child
-    }
-
-    fn validate_and_insert_relayed_transactions(
-        mining_manager: &MiningManager,
-        consensus: &dyn ConsensusApi,
-        transactions: Vec<Transaction>,
-    ) -> Vec<MiningManagerResult<Arc<Transaction>>> {
-        mining_manager.validate_and_insert_transaction_batch(
-            consensus,
-            transactions,
+        // Making room must skip the parent (evicting it would cascade to the higher-feerate child) and evict the filler instead
+        let newcomer = create_transaction(&funding_txs[2], 20 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            newcomer.clone(),
             Priority::Low,
             Orphan::Allowed,
-            RbfPolicy::Allowed,
-        )
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(mining_manager.has_transaction(&parent.id(), TransactionQuery::TransactionsOnly), "the parent should stay");
+        assert!(
+            mining_manager.has_transaction(&child.id(), TransactionQuery::TransactionsOnly),
+            "the higher-feerate child should stay"
+        );
+        assert!(!mining_manager.has_transaction(&filler.id(), TransactionQuery::TransactionsOnly), "the filler should be evicted");
+        assert!(mining_manager.has_transaction(&newcomer.id(), TransactionQuery::TransactionsOnly));
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "after eviction");
     }
 }

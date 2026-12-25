@@ -221,8 +221,10 @@ impl TransactionsPool {
     /// Returns the exceeding low-priority transactions having the lowest fee rates in order
     /// to make room for `transaction`. The returned transactions are guaranteed to not be
     /// parent of `transaction` and to have no high-priority chained redeemer, since removing
-    /// a returned transaction also removes all its redeemers. The count and estimated bytes
-    /// of those redeemers are accounted for when checking whether enough room is freed.
+    /// a returned transaction also removes all its redeemers. No transaction in the evicted
+    /// set (returned transactions plus their redeemers) has a feerate above `transaction`'s.
+    /// The count and estimated bytes of those redeemers are accounted for when checking
+    /// whether enough room is freed.
     ///
     /// An error is returned if the mempool is filled with high priority transactions, or
     /// there are not enough lower feerate transactions that can be removed to accommodate `transaction`
@@ -268,6 +270,15 @@ impl TransactionsPool {
                 let err = RuleError::RejectMempoolIsFull;
                 debug!("Transaction {} with feerate {} has been rejected: {}", transaction.id(), feerate_threshold, err);
                 return Err(err);
+            }
+
+            // Removing `tx` cascades to its redeemers, so the feerate check covers the whole evicted set:
+            // skip `tx` if any redeemer pays a higher feerate than the pending transaction
+            if redeemers
+                .iter()
+                .any(|id| self.all_transactions.get(id).is_some_and(|mtx| mtx.feerate(&tx_cofactors) > feerate_threshold))
+            {
+                continue;
             }
 
             txs_to_remove.push(tx.id());
