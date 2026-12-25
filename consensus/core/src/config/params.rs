@@ -362,6 +362,9 @@ pub struct Params {
 
     /// DAGKnight activation DAA score
     pub dagknight_activation: ForkActivation,
+
+    /// Skips the UMC side states in dagknight's votes: every vote applies its whole run over the selected parent's committed state. A measurement knob, false on every network.
+    pub dagknight_no_speculative: bool,
 }
 
 impl Params {
@@ -544,6 +547,8 @@ impl Params {
             crescendo_activation: overrides.crescendo_activation.unwrap_or(self.crescendo_activation),
 
             dagknight_activation: overrides.dagknight_activation.unwrap_or(self.dagknight_activation),
+
+            dagknight_no_speculative: self.dagknight_no_speculative,
         }
     }
 }
@@ -658,6 +663,8 @@ pub const MAINNET_PARAMS: Params = Params {
     crescendo_activation: ForkActivation::new(110_165_000),
 
     dagknight_activation: ForkActivation::never(),
+
+    dagknight_no_speculative: false,
 };
 
 pub const TESTNET_PARAMS: Params = Params {
@@ -716,6 +723,8 @@ pub const TESTNET_PARAMS: Params = Params {
     crescendo_activation: ForkActivation::new(88_657_000),
 
     dagknight_activation: ForkActivation::never(),
+
+    dagknight_no_speculative: false,
 };
 
 // The DAGKnight testnet: equivalent to TESTNET_PARAMS, with its own genesis, an empty DNS
@@ -770,6 +779,8 @@ pub const SIMNET_PARAMS: Params = Params {
     crescendo_activation: ForkActivation::always(),
 
     dagknight_activation: ForkActivation::never(),
+
+    dagknight_no_speculative: false,
 };
 
 pub const DEVNET_PARAMS: Params = Params {
@@ -813,6 +824,8 @@ pub const DEVNET_PARAMS: Params = Params {
     crescendo_activation: ForkActivation::always(),
 
     dagknight_activation: ForkActivation::never(),
+
+    dagknight_no_speculative: false,
 };
 
 #[cfg(test)]

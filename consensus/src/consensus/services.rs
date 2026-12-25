@@ -148,6 +148,7 @@ impl ConsensusServices {
             reachability_service: reachability_service.clone(),
             counters: dagknight_counters.clone(),
             umc_tree_store: storage.dagknight_stores.umc_tree_store.clone(),
+            no_speculative: params.dagknight_no_speculative,
         };
 
         let coinbase_manager = CoinbaseManager::new(

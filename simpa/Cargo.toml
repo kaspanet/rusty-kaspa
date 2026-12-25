@@ -51,6 +51,7 @@ default = ["baseline-debugging"]
 heap = ["dhat", "kaspa-alloc/heap"]
 semaphore-trace = ["kaspa-utils/semaphore-trace"]
 baseline-debugging = ["kaspa-consensus/baseline-debugging"]
+speculative-debugging = ["kaspa-consensus/speculative-debugging"]
 
 [lints]
 workspace = true

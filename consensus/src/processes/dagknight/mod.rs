@@ -41,17 +41,26 @@ pub struct DagknightCounters {
     /// Total voting blocks (blues + reds, excluding grays) across all voting calls
     total_voting_blocks: AtomicU64,
     /// Total voting blocks the tree votes actually applied, beyond what the resumed speculative states already covered
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     total_applied_blocks: AtomicU64,
     /// Total voting blocks of the voted zones, the effort a from-scratch vote would spend
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     total_zone_blocks: AtomicU64,
     /// Votes answered from or extended on the side's published speculative state
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     total_from_speculative: AtomicU64,
     /// Votes rebuilt from the selected parent's committed state
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     total_from_committed: AtomicU64,
+    /// Votes answered from a content-key hit with zero applies
+    #[cfg(feature = "speculative-debugging")]
+    from_content_key: AtomicU64,
+    /// Fallbacks forced by the extension checks failing on colors or membership: a parent move is a normal miss, a content-key hit is a reuse, and neither counts
+    #[cfg(feature = "speculative-debugging")]
+    rebuilds_by_reclassification: AtomicU64,
+    /// Arrivals the shadow decides applied: what the pure committed path would have applied per vote
+    #[cfg(feature = "speculative-debugging")]
+    shadow_applied: AtomicU64,
     /// Baseline accepted, tree rejected
     #[cfg(feature = "baseline-debugging")]
     baseline_accepted_tree_rejected: AtomicU64,
@@ -66,14 +75,20 @@ impl DagknightCounters {
         Self {
             total_calls: AtomicU64::new(0),
             total_voting_blocks: AtomicU64::new(0),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_applied_blocks: AtomicU64::new(0),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_zone_blocks: AtomicU64::new(0),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_from_speculative: AtomicU64::new(0),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_from_committed: AtomicU64::new(0),
+            #[cfg(feature = "speculative-debugging")]
+            from_content_key: AtomicU64::new(0),
+            #[cfg(feature = "speculative-debugging")]
+            rebuilds_by_reclassification: AtomicU64::new(0),
+            #[cfg(feature = "speculative-debugging")]
+            shadow_applied: AtomicU64::new(0),
             #[cfg(feature = "baseline-debugging")]
             baseline_accepted_tree_rejected: AtomicU64::new(0),
             #[cfg(feature = "baseline-debugging")]
@@ -88,7 +103,7 @@ impl DagknightCounters {
     }
 
     /// Record how much of a vote's run the tree actually applied (the arrivals beyond what the resumed speculative state already covered) and whether the run resumed the side's published speculative state or rebuilt from the committed anchor.
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub fn record_speculative_stats(&self, applied_blocks: u64, from_speculative: bool) {
         self.total_applied_blocks.fetch_add(applied_blocks, Ordering::Relaxed);
         if from_speculative {
@@ -99,9 +114,27 @@ impl DagknightCounters {
     }
 
     /// Record the voted zone's voting blocks: the effort a from-scratch vote would spend on it.
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub fn record_zone_blocks(&self, zone_blocks: u64) {
         self.total_zone_blocks.fetch_add(zone_blocks, Ordering::Relaxed);
+    }
+
+    /// Record a vote answered from a content-key hit with zero applies.
+    #[cfg(feature = "speculative-debugging")]
+    pub fn record_from_content_key(&self) {
+        self.from_content_key.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a fallback the extension checks forced by failing on colors or membership.
+    #[cfg(feature = "speculative-debugging")]
+    pub fn record_rebuilds_by_reclassification(&self, rebuilds: u64) {
+        self.rebuilds_by_reclassification.fetch_add(rebuilds, Ordering::Relaxed);
+    }
+
+    /// Record the arrivals a shadow decide applied: the pure committed path's effort for the same votes.
+    #[cfg(feature = "speculative-debugging")]
+    pub fn record_shadow_applied(&self, applied: u64) {
+        self.shadow_applied.fetch_add(applied, Ordering::Relaxed);
     }
 
     /// Record a directional disagreement between the baseline and the tree vote.
@@ -114,7 +147,7 @@ impl DagknightCounters {
             (false, true) => {
                 self.baseline_rejected_tree_accepted.fetch_add(1, Ordering::Relaxed);
             }
-            _ => {} // agreement — no-op
+            _ => {} // agreement: nothing to record
         }
     }
 
@@ -123,14 +156,20 @@ impl DagknightCounters {
         DagknightCountersSnapshot {
             total_calls: self.total_calls.load(Ordering::Relaxed),
             total_voting_blocks: self.total_voting_blocks.load(Ordering::Relaxed),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_applied_blocks: self.total_applied_blocks.load(Ordering::Relaxed),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_zone_blocks: self.total_zone_blocks.load(Ordering::Relaxed),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_from_speculative: self.total_from_speculative.load(Ordering::Relaxed),
-            #[cfg(feature = "baseline-debugging")]
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
             total_from_committed: self.total_from_committed.load(Ordering::Relaxed),
+            #[cfg(feature = "speculative-debugging")]
+            from_content_key: self.from_content_key.load(Ordering::Relaxed),
+            #[cfg(feature = "speculative-debugging")]
+            rebuilds_by_reclassification: self.rebuilds_by_reclassification.load(Ordering::Relaxed),
+            #[cfg(feature = "speculative-debugging")]
+            shadow_applied: self.shadow_applied.load(Ordering::Relaxed),
             #[cfg(feature = "baseline-debugging")]
             baseline_accepted_tree_rejected: self.baseline_accepted_tree_rejected.load(Ordering::Relaxed),
             #[cfg(feature = "baseline-debugging")]
@@ -145,17 +184,26 @@ pub struct DagknightCountersSnapshot {
     pub total_calls: u64,
     pub total_voting_blocks: u64,
     /// Voting blocks the tree votes actually applied
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub total_applied_blocks: u64,
     /// Voting blocks of the voted zones, the effort a from-scratch vote would spend
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub total_zone_blocks: u64,
     /// Votes answered from or extended on the side's published speculative state
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub total_from_speculative: u64,
     /// Votes rebuilt from the selected parent's committed state
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub total_from_committed: u64,
+    /// Votes answered from a content-key hit with zero applies
+    #[cfg(feature = "speculative-debugging")]
+    pub from_content_key: u64,
+    /// Fallbacks forced by the extension checks failing on colors or membership
+    #[cfg(feature = "speculative-debugging")]
+    pub rebuilds_by_reclassification: u64,
+    /// Arrivals the shadow decides applied
+    #[cfg(feature = "speculative-debugging")]
+    pub shadow_applied: u64,
     /// Calls where the baseline accepted and the tree rejected
     #[cfg(feature = "baseline-debugging")]
     pub baseline_accepted_tree_rejected: u64,
@@ -171,14 +219,14 @@ impl DagknightCountersSnapshot {
     }
 
     /// Share of the votes answered from the side's published speculative state, in percent.
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub fn speculative_hit_rate(&self) -> f64 {
         let total = self.total_from_speculative + self.total_from_committed;
         if total == 0 { 0.0 } else { 100.0 * self.total_from_speculative as f64 / total as f64 }
     }
 
     /// Estimated share of the zone effort the persisted states (committed chain plus speculative runs) saved the votes from applying, in percent.
-    #[cfg(feature = "baseline-debugging")]
+    #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub fn effort_saved(&self) -> f64 {
         if self.total_zone_blocks == 0 {
             0.0
