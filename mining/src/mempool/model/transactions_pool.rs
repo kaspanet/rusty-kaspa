@@ -219,9 +219,10 @@ impl TransactionsPool {
     }
 
     /// Returns the exceeding low-priority transactions having the lowest fee rates in order
-    /// to make room for `transaction`. The returned transactions
-    /// are guaranteed to be unchained (no successor in mempool) and to not be parent of
-    /// `transaction`.
+    /// to make room for `transaction`. The returned transactions are guaranteed to not be
+    /// parent of `transaction` and to have no high-priority chained redeemer, since removing
+    /// a returned transaction also removes all its redeemers. The count and estimated bytes
+    /// of those redeemers are accounted for when checking whether enough room is freed.
     ///
     /// An error is returned if the mempool is filled with high priority transactions, or
     /// there are not enough lower feerate transactions that can be removed to accommodate `transaction`
@@ -241,6 +242,8 @@ impl TransactionsPool {
         let pending_cofactors = self.config.mempool_mass_cofactors;
         let feerate_threshold = transaction.calculated_feerate(&pending_cofactors).unwrap();
         let mut txs_to_remove = Vec::with_capacity(1); // Normally we expect a single removal
+        // All transactions that removing `txs_to_remove` will actually evict, including chained redeemers
+        let mut evicted_ids = TransactionIdSet::default();
         let mut selection_overall_size = 0;
         for tx in self
             .ready_transactions
@@ -254,6 +257,11 @@ impl TransactionsPool {
                 continue;
             }
 
+            // Removing `tx` cascades to its redeemers, so skip it if any of them is high priority
+            if redeemers.iter().any(|id| self.all_transactions.get(id).is_some_and(|mtx| mtx.priority == Priority::High)) {
+                continue;
+            }
+
             // We are iterating ready txs by ascending feerate so the pending tx has lower feerate than all remaining txs
             let tx_cofactors = self.config.mempool_mass_cofactors;
             if tx.feerate(&tx_cofactors) > feerate_threshold {
@@ -263,13 +271,19 @@ impl TransactionsPool {
             }
 
             txs_to_remove.push(tx.id());
-            #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
-            {
-                selection_overall_size += tx.mtx.mempool_estimated_bytes();
+            for id in redeemers {
+                if evicted_ids.insert(id)
+                    && let Some(evicted_tx) = self.all_transactions.get(&id)
+                {
+                    #[allow(clippy::arithmetic_side_effects, reason = "ARITH-SAFETY(COUNTER)")]
+                    {
+                        selection_overall_size += evicted_tx.mtx.mempool_estimated_bytes();
+                    }
+                }
             }
 
-            #[allow(clippy::arithmetic_side_effects, reason = "txs_to_remove.len() <= self.len()")]
-            let new_tx_count = self.len() + 1 - txs_to_remove.len();
+            #[allow(clippy::arithmetic_side_effects, reason = "evicted_ids.len() <= self.len()")]
+            let new_tx_count = self.len() + 1 - evicted_ids.len();
 
             #[allow(
                 clippy::arithmetic_side_effects,
