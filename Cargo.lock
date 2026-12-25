@@ -3110,6 +3110,8 @@ dependencies = [
  "kaspa-muhash",
  "kaspa-notify",
  "kaspa-pow",
+ "kaspa-quhash",
+ "kaspa-quhash-store",
  "kaspa-seq-commit",
  "kaspa-smt",
  "kaspa-smt-store",
@@ -3185,6 +3187,7 @@ dependencies = [
  "kaspa-math",
  "kaspa-merkle",
  "kaspa-muhash",
+ "kaspa-quhash",
  "kaspa-smt",
  "kaspa-txscript-errors",
  "kaspa-utils",
@@ -3757,6 +3760,29 @@ dependencies = [
  "num",
  "wasm-bindgen",
  "workflow-wasm",
+]
+
+[[package]]
+name = "kaspa-quhash"
+version = "2.3.0"
+dependencies = [
+ "blake2b_simd",
+ "hashbrown 0.15.5",
+ "hex-literal",
+ "kaspa-hashes",
+ "rayon",
+ "serde",
+ "serde_with",
+]
+
+[[package]]
+name = "kaspa-quhash-store"
+version = "2.3.0"
+dependencies = [
+ "kaspa-hashes",
+ "kaspa-quhash",
+ "parking_lot",
+ "rocksdb",
 ]
 
 [[package]]

@@ -31,6 +31,9 @@ kaspa-merkle.workspace = true
 kaspa-muhash = { workspace = true, features = ["std"] }
 kaspa-notify.workspace = true
 kaspa-pow.workspace = true
+kaspa-quhash = { workspace = true, features = ["parallel", "serde"] }
+# TODO(QuHash): Enable test-utils only for tests once consensus uses the RocksDB stores.
+kaspa-quhash-store = { workspace = true, features = ["test-utils"] }
 kaspa-seq-commit.workspace = true
 kaspa-smt.workspace = true
 kaspa-smt-store.workspace = true

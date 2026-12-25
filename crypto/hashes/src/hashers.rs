@@ -28,6 +28,7 @@ blake2b_hasher! {
     struct MerkleBranchHash => b"MerkleBranchHash",
     struct MuHashElementHash => b"MuHashElement",
     struct MuHashFinalizeHash => b"MuHashFinalize",
+    struct QuHashRoot => b"QuHashRoot",
     struct PersonalMessageSigningHash => b"PersonalMessageSigningHash",
     struct CovenantID => b"CovenantID",
 }

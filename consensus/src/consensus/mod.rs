@@ -55,6 +55,7 @@ use kaspa_consensus_core::{
     blockhash::BlockHashExtensions,
     blockstatus::BlockStatus,
     coinbase::MinerData,
+    constants::BLOCK_VERSION,
     daa_score_timestamp::DaaScoreTimestamp,
     errors::{
         coinbase::CoinbaseResult,
@@ -67,7 +68,6 @@ use kaspa_consensus_core::{
     mass::{ContextualMasses, NonContextualMasses},
     merkle::calc_hash_merkle_root,
     mining_rules::MiningRules,
-    muhash::MuHashExtensions,
     network::NetworkType,
     pruning::{PruningPointProof, PruningPointTrustedData, PruningPointsList, PruningProofMetadata},
     trusted::{ExternalGhostdagData, TrustedBlock},
@@ -75,6 +75,7 @@ use kaspa_consensus_core::{
         ComputeCommit, MutableTransaction, Transaction, TransactionId, TransactionIndexType, TransactionOutpoint,
         TransactionQueryResult, TransactionType, UtxoEntry,
     },
+    utxo::UtxoAccumulator,
 };
 use kaspa_consensus_notify::root::ConsensusNotificationRoot;
 
@@ -174,9 +175,37 @@ impl Consensus {
         creation_timestamp: u64,
         mining_rules: Arc<MiningRules>,
     ) -> Self {
+        // Only TestConsensus with a fresh temporary DB can use the in-memory queue.
+        // TODO(QuHash): Remove this guard and merge new_inner back into new once the stores are persistent.
+        assert_eq!(config.block_version(), BLOCK_VERSION, "QuHash requires persistent queue stores");
+        Self::new_inner(
+            db,
+            config,
+            pruning_lock,
+            notification_root,
+            counters,
+            tx_script_cache_counters,
+            creation_timestamp,
+            mining_rules,
+        )
+    }
+
+    fn new_inner(
+        db: Arc<DB>,
+        config: Arc<Config>,
+        pruning_lock: SessionLock,
+        notification_root: Arc<ConsensusNotificationRoot>,
+        counters: Arc<ProcessingCounters>,
+        tx_script_cache_counters: Arc<TxScriptCacheCounters>,
+        creation_timestamp: u64,
+        mining_rules: Arc<MiningRules>,
+    ) -> Self {
         let params = &config.params;
         let perf_params = &config.perf;
         let is_consensus_exiting: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+
+        // TODO(QuHash): Allow initialization from a verified pruning-point snapshot.
+        assert!(params.block_version() == BLOCK_VERSION || config.process_genesis, "in-memory QuHash must start from genesis");
 
         //
         // Storage layer
@@ -1135,14 +1164,24 @@ impl ConsensusApi for Consensus {
         trusted_set: &[TrustedBlock],
         header_only_chain_segment: &[Arc<Header>],
     ) -> PruningImportResult<()> {
+        // TODO(QuHash): Enable proof application when the sync flow supports queue snapshots.
+        if self.config.block_version() != BLOCK_VERSION {
+            return Err(PruningImportError::QuHashImportUnsupported);
+        }
         self.services.pruning_proof_manager.apply_proof(proof, trusted_set, header_only_chain_segment)
     }
 
     fn import_pruning_points(&self, pruning_points: PruningPointsList) -> PruningImportResult<()> {
+        // TODO(QuHash): Enable pruning-point import together with queue snapshot import.
+        if self.config.block_version() != BLOCK_VERSION {
+            return Err(PruningImportError::QuHashImportUnsupported);
+        }
         self.services.pruning_proof_manager.import_pruning_points(&pruning_points)
     }
 
     fn append_imported_pruning_point_utxos(&self, utxoset_chunk: &[(TransactionOutpoint, UtxoEntry)], current_multiset: &mut MuHash) {
+        // TODO(QuHash): Match each imported UTXO against the live digests derived from the queue.
+        assert_eq!(self.config.block_version(), BLOCK_VERSION, "QuHash pruning-point import requires a queue snapshot");
         let mut pruning_meta_write = self.pruning_meta_stores.write();
         pruning_meta_write.utxo_set.write_many(utxoset_chunk).unwrap();
 

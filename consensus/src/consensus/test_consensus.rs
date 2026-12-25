@@ -80,13 +80,14 @@ impl TestConsensus {
         Self { params: config.params.clone(), consensus, block_builder, _db_lifetime: Default::default() }
     }
 
+    // TODO(QuHash): Switch both temporary DB constructors back to Consensus::new when the stores are persistent.
     /// Creates a test consensus instance based on `config` with a temp DB and the provided `notification_sender`
     pub fn with_notifier(config: &Config, notification_sender: Sender<Notification>, context: SubscriptionContext) -> Self {
         let (db_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let notification_root = Arc::new(ConsensusNotificationRoot::with_context(notification_sender, context));
         let counters = Default::default();
         let tx_script_cache_counters = Default::default();
-        let consensus = Arc::new(Consensus::new(
+        let consensus = Arc::new(Consensus::new_inner(
             db,
             Arc::new(config.clone()),
             Default::default(),
@@ -108,7 +109,7 @@ impl TestConsensus {
         let notification_root = Arc::new(ConsensusNotificationRoot::new(dummy_notification_sender));
         let counters = Default::default();
         let tx_script_cache_counters = Default::default();
-        let consensus = Arc::new(Consensus::new(
+        let consensus = Arc::new(Consensus::new_inner(
             db,
             Arc::new(config.clone()),
             Default::default(),

@@ -1,6 +1,10 @@
-/// BLOCK_VERSION represents the current block version. This denotes the use of
-/// the new sequencing commit described in KIP-21.
+/// The block version introduced by KIP-21, with a sequencing commitment and MuHash.
 pub const BLOCK_VERSION: u16 = 2;
+
+/// The block version activated by the PQ hardfork. During migration the UTXO
+/// commitment binds MuHash, QuHash and the migration cursor. After migration,
+/// or when PQ is active from genesis, it commits to QuHash alone.
+pub const BLOCK_VERSION_PQ: u16 = 3;
 
 /// TX_VERSION is the current latest supported transaction version.
 pub const TX_VERSION: u16 = 0;

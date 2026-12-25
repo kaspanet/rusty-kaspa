@@ -16,6 +16,7 @@ members = [
     "consensus/client",
     "consensus/notify",
     "consensus/pow",
+    "consensus/quhash-store",
     "consensus/seq-commit",
     "consensus/smt-store",
     "consensus/wasm",
@@ -26,6 +27,7 @@ members = [
     "math",
     "crypto/hashes",
     "crypto/muhash",
+    "crypto/quhash",
     "crypto/addresses",
     "crypto/merkle",
     "crypto/smt",
@@ -127,6 +129,8 @@ kaspa-p2p-lib = { version = "2.3.0", path = "protocol/p2p" }
 kaspa-p2p-mining = { version = "2.3.0", path = "protocol/mining" }
 kaspa-perf-monitor = { version = "2.3.0", path = "metrics/perf_monitor" }
 kaspa-pow = { version = "2.3.0", path = "consensus/pow" }
+kaspa-quhash = { version = "2.3.0", path = "crypto/quhash", default-features = false }
+kaspa-quhash-store = { version = "2.3.0", path = "consensus/quhash-store" }
 kaspa-rpc-core = { version = "2.3.0", path = "rpc/core" }
 kaspa-seq-commit = { version = "2.3.0", path = "consensus/seq-commit" }
 kaspa-rpc-macros = { version = "2.3.0", path = "rpc/macros" }

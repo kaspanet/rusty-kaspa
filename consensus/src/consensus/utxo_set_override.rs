@@ -4,7 +4,10 @@ mod utxo_set_override_inner {
 
     use itertools::Itertools;
     use kaspa_consensus_core::{
-        api::ConsensusApi, config::Config, header::Header, muhash::MuHashExtensions, utxo::utxo_collection::UtxoCollection,
+        api::ConsensusApi,
+        config::Config,
+        header::Header,
+        utxo::{UtxoAccumulator, utxo_collection::UtxoCollection},
     };
     use kaspa_hashes::Hash;
     use kaspa_muhash::MuHash;
