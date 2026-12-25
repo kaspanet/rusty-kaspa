@@ -16,6 +16,9 @@ pub mod consensus_integration_tests;
 pub mod consensus_pipeline_tests;
 
 #[cfg(test)]
+pub mod stwo_consensus_tests;
+
+#[cfg(test)]
 pub mod daemon_integration_tests;
 
 #[cfg(test)]

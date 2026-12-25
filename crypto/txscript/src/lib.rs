@@ -5,6 +5,7 @@ pub mod caches;
 pub mod covenants;
 mod data_stack;
 pub mod error;
+mod field;
 pub mod hex;
 pub mod opcodes;
 pub mod result;
@@ -132,6 +133,7 @@ pub struct TxScriptEngine<'a, T: VerifiableTransaction, Reused: SigHashReusedVal
     cond_stack: Vec<OpCond>, // Following if stacks, and whether it is running
 
     num_ops: i32,
+    field: Option<field::Field>,
     runtime_resource_meter: RuntimeResourceMeter,
     opcode_execution_log_buffer: Option<&'a mut dyn Write>,
 }
@@ -361,6 +363,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx,
             cond_stack: vec![],
             num_ops: 0,
+            field: None,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -450,6 +453,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx,
             cond_stack: Default::default(),
             num_ops: 0,
+            field: None,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -479,6 +483,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             ctx: EngineCtx::new(sig_cache).with_reused(reused_values),
             cond_stack: Default::default(),
             num_ops: 0,
+            field: None,
             runtime_resource_meter,
             opcode_execution_log_buffer: None,
         }
@@ -571,6 +576,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         // Alt stack doesn't persist
         self.astack.clear();
         self.num_ops = 0; // number of ops is per script.
+        self.field = None;
 
         script_result
     }
@@ -2601,27 +2607,25 @@ mod bitcoind_tests {
     }
 
     impl JsonTestRow {
-        fn test_row(&self, flags: EngineFlags) -> Result<(), TestError> {
-            // Parse test to objects
+        fn test_row(&self, pq_opcodes_enabled: bool) -> Result<(), TestError> {
             let (sig_script, script_pub_key, expected_result) = match self.clone() {
-                JsonTestRow::Test(sig_script, sig_pub_key, _, expected_result) => (sig_script, sig_pub_key, expected_result),
-                JsonTestRow::TestWithComment(sig_script, sig_pub_key, _, expected_result, _) => {
-                    (sig_script, sig_pub_key, expected_result)
+                JsonTestRow::Test(sig_script, script_pub_key, _, expected_result)
+                | JsonTestRow::TestWithComment(sig_script, script_pub_key, _, expected_result, _) => {
+                    (sig_script, script_pub_key, expected_result)
                 }
-                JsonTestRow::Comment(_) => {
-                    return Ok(());
-                }
+                JsonTestRow::Comment(_) => return Ok(()),
             };
 
-            let result = Self::run_test(sig_script, script_pub_key, flags);
-
-            match Self::result_name(result.clone()).contains(&expected_result.as_str()) {
-                true => Ok(()),
-                false => Err(TestError { expected_result, result }),
+            let result = Self::run_test(sig_script, script_pub_key, pq_opcodes_enabled);
+            if Self::result_name(result.clone()).contains(&expected_result.as_str()) {
+                Ok(())
+            } else {
+                Err(TestError { expected_result, result })
             }
         }
 
-        fn run_test(sig_script: String, script_pub_key: String, flags: EngineFlags) -> Result<(), UnifiedError> {
+        fn run_test(sig_script: String, script_pub_key: String, pq_opcodes_enabled: bool) -> Result<(), UnifiedError> {
+            let flags = EngineFlags::default();
             let script_sig = opcodes::parse_short_form_with_flags(sig_script, flags).map_err(UnifiedError::ScriptBuilderError)?;
             let script_pub_key = ScriptPublicKey::from_vec(
                 0,
@@ -2674,7 +2678,10 @@ mod bitcoind_tests {
                 &populated_tx.tx().inputs[0],
                 0,
                 &populated_tx.entries[0],
-                EngineCtx::new(&sig_cache).with_reused(&reused_values).with_seq_commit_accessor_opt(Some(&MockSeqCommitAccessor)),
+                EngineCtx::new(&sig_cache)
+                    .with_reused(&reused_values)
+                    .with_seq_commit_accessor_opt(Some(&MockSeqCommitAccessor))
+                    .with_pq_opcodes(pq_opcodes_enabled),
                 flags,
             );
             vm.execute().map_err(UnifiedError::TxScriptError)
@@ -2759,34 +2766,42 @@ mod bitcoind_tests {
         }
     }
 
-    fn run_json_test_file(file_name: &str, flags: EngineFlags) {
+    const PRE_PQ: &str = "script_tests.json";
+    const POST_PQ: &str = "script_tests_pq.json";
+
+    fn load_json_tests(file_name: &str) -> Vec<JsonTestRow> {
         let file =
             File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("test-data").join(file_name)).expect("Could not find test file");
-        let reader = BufReader::new(file);
+        serde_json::from_reader(BufReader::new(file)).unwrap_or_else(|error| panic!("Failed parsing {file_name}: {error}"))
+    }
 
-        // Read the JSON contents of the file as an instance of `User`.
-        let tests: Vec<JsonTestRow> = serde_json::from_reader(reader).expect("Failed Parsing {:?}");
-        for row in tests {
-            if let Err(error) = row.test_row(flags) {
-                panic!("Test: {:?} failed for {}: {:?}", row.clone(), file_name, error);
+    fn run_json_test_file(file_name: &str, pq_opcodes_enabled: bool) {
+        for row in load_json_tests(file_name) {
+            if let Err(error) = row.test_row(pq_opcodes_enabled) {
+                panic!("Test: {:?} failed for {}: {:?}", row, file_name, error);
             }
         }
     }
 
     #[test]
-    fn test_bitcoind_tests() {
-        run_json_test_file("script_tests.json", Default::default());
+    fn test_pre_pq_bitcoind_tests() {
+        run_json_test_file(PRE_PQ, false);
+    }
+
+    #[test]
+    fn test_pq_bitcoind_tests() {
+        run_json_test_file(POST_PQ, true);
     }
 
     #[test]
     fn test_script_pub_keys_from_json_roundtrip_through_string_format() {
-        let file_name = "script_tests.json";
-        let file =
-            File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("test-data").join(file_name)).expect("Could not find test file");
-        let reader = BufReader::new(file);
-        let tests: Vec<JsonTestRow> = serde_json::from_reader(reader).expect("Failed Parsing {:?}");
+        for file_name in [PRE_PQ, POST_PQ] {
+            check_script_pub_key_roundtrips(file_name);
+        }
+    }
 
-        for row in tests {
+    fn check_script_pub_key_roundtrips(file_name: &str) {
+        for row in load_json_tests(file_name) {
             let script_pub_key = match row.clone() {
                 JsonTestRow::Test(_, script_pub_key, _, _) => script_pub_key,
                 JsonTestRow::TestWithComment(_, script_pub_key, _, _, _) => script_pub_key,

@@ -1280,6 +1280,69 @@
     "OpBlake3 errors on empty stack"
   ],
   [
+    "0",
+    "SPHINCS",
+    "",
+    "BAD_OPCODE",
+    "SPHINCS is disabled before PQ activation"
+  ],
+  [
+    "1",
+    "SIG_HASH",
+    "",
+    "BAD_OPCODE",
+    "SIG_HASH is disabled before PQ activation"
+  ],
+  [
+    "0",
+    "WOTS_C",
+    "",
+    "BAD_OPCODE",
+    "WOTS_C is disabled before PQ activation"
+  ],
+  [
+    "'abc'",
+    "BLAKE2S",
+    "",
+    "BAD_OPCODE",
+    "BLAKE2S is disabled before PQ activation"
+  ],
+  [
+    "1 2",
+    "FIELD_ADD",
+    "",
+    "BAD_OPCODE",
+    "FIELD_ADD is disabled before PQ activation"
+  ],
+  [
+    "1 2",
+    "FIELD_SUB",
+    "",
+    "BAD_OPCODE",
+    "FIELD_SUB is disabled before PQ activation"
+  ],
+  [
+    "1 2",
+    "FIELD_MUL",
+    "",
+    "BAD_OPCODE",
+    "FIELD_MUL is disabled before PQ activation"
+  ],
+  [
+    "0 'abc' 0 0 0 1",
+    "MERKLE_FOLD",
+    "",
+    "BAD_OPCODE",
+    "MERKLE_FOLD is disabled before PQ activation"
+  ],
+  [
+    "7 0",
+    "FIELD_DEFINE",
+    "",
+    "BAD_OPCODE",
+    "FIELD_DEFINE is disabled before PQ activation"
+  ],
+  [
     "0x09 0x746573742064617461 0x20 0x4242424242424242424242424242424242424242424242424242424242424242",
     "BLAKE3_WITH_KEY 0x20 0x3f273d8cd6fbf7ccf9989dea311053c49a59914743acb835549ed6106f3c2554 EQUAL",
     "",

@@ -23,6 +23,7 @@ ark-groth16.workspace = true
 ark-relations.workspace = true
 ark-serialize.workspace = true
 ark-snark.workspace = true
+blake2.workspace = true
 blake2b_simd.workspace = true
 blake3.workspace = true
 borsh.workspace = true
@@ -34,6 +35,7 @@ itertools.workspace = true
 js-sys = { workspace = true, optional = true }
 kaspa-addresses.workspace = true
 kaspa-consensus-core.workspace = true
+kaspa-field-tower = { workspace = true, features = ["residues"] }
 kaspa-hashes.workspace = true
 kaspa-txscript-errors = { workspace = true, features = ["std"] }
 kaspa-utils.workspace = true
@@ -72,10 +74,12 @@ risc0-zkvm-platform = { workspace = true, features = ["export-syscalls"] }
 blake3.workspace = true
 
 [dev-dependencies]
+ark-ff.workspace = true
 bytemuck.workspace = true
 criterion.workspace = true
 rayon.workspace = true
 kaspa-core.workspace = true
+num-bigint.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
 wasm-bindgen-test.workspace = true
@@ -83,6 +87,11 @@ wasm-bindgen-test.workspace = true
 [[bench]]
 name = "zk_precompiles"
 path = "benches/zk_precompiles.rs"
+harness = false
+
+[[bench]]
+name = "field_pricing"
+path = "benches/field_pricing.rs"
 harness = false
 
 [[bench]]

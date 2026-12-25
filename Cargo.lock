@@ -3335,6 +3335,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaspa-field-tower"
+version = "2.3.0"
+dependencies = [
+ "ruint",
+]
+
+[[package]]
 name = "kaspa-grpc-client"
 version = "2.3.0"
 dependencies = [
@@ -4011,6 +4018,7 @@ dependencies = [
  "async-channel",
  "async-trait",
  "bincode",
+ "blake2",
  "chrono",
  "clap",
  "criterion",
@@ -4074,10 +4082,12 @@ version = "2.3.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
+ "ark-ff",
  "ark-groth16",
  "ark-relations",
  "ark-serialize",
  "ark-snark",
+ "blake2",
  "blake2b_simd",
  "blake3",
  "borsh",
@@ -4093,12 +4103,14 @@ dependencies = [
  "kaspa-addresses",
  "kaspa-consensus-core",
  "kaspa-core",
+ "kaspa-field-tower",
  "kaspa-hashes",
  "kaspa-r0-recursion-legacy",
  "kaspa-txscript-errors",
  "kaspa-utils",
  "kaspa-wasm-core",
  "log",
+ "num-bigint",
  "parking_lot",
  "rand 0.8.6",
  "rayon",

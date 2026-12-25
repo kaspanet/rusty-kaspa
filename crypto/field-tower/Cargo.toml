@@ -1,0 +1,12 @@
+[package]
+name = "kaspa-field-tower"
+description = "Arithmetic over towers of polynomial quotient rings"
+version.workspace = true
+edition = "2024"
+license = "ISC"
+
+[features]
+residues = ["dep:ruint"]
+
+[dependencies]
+ruint = { workspace = true, optional = true }

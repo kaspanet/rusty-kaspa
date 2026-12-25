@@ -1,0 +1,601 @@
+// Reference tags:
+// [HAC n]: "Handbook of Applied Cryptography", item or section n. https://cacr.uwaterloo.ca/hac/
+// [SEC1 §n]: "SEC 1: Elliptic Curve Cryptography", version 2.0, section n. https://www.secg.org/sec1-v2.pdf
+// [FIPS197 n]: NIST FIPS 197 (2023 update), section or equation n. https://doi.org/10.6028/NIST.FIPS.197-upd1
+// Code references are formatted as `owner/repo@commit path:lines`.
+
+use crate::TxScriptError;
+pub use kaspa_field_tower::FieldOp;
+use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ResidueTower, TowerError};
+
+// This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
+// The base prices were calibrated on the former Montgomery implementation using twice the measured operation time
+// at the rate established by one signature check.
+// L is the number of 64-bit limbs in the selected backend. A price with [a, b, c] is a + b * L + c * L^2.
+
+// The price to prepare the modulus is this number times L^2.
+const DEFINE_UNITS_PER_SQUARE_LIMB: u64 = 6_000;
+// The price for each coefficient in the description of a tower.
+const COEFFICIENT_UNITS: [u64; 3] = [500, 0, 25];
+// An addition or a subtraction: the price for the call, and the price for each base number in the element.
+const ADD_CALL_UNITS: u64 = 1_060;
+const ADD_NUMBER_UNITS: [u64; 3] = [435, 58, 59];
+// A multiplication: the price for the call, for each base number in the element, and for each base multiplication.
+const MUL_CALL_UNITS: u64 = 1_020;
+const MUL_NUMBER_UNITS: [u64; 3] = [540, 92, 55];
+const MUL_PRODUCT_UNITS: [u64; 3] = [72, 23, 25];
+
+pub struct Field {
+    math: ResidueTower,
+    limbs: u64,
+}
+
+/// Evaluates the inherited pricing polynomial at the backend's fixed limb count.
+fn price(numbers: [u64; 3], limbs: u64) -> u128 {
+    let [constant, linear, quadratic] = numbers.map(u128::from);
+    let l = u128::from(limbs);
+    constant.saturating_add(linear.saturating_mul(l)).saturating_add(quadratic.saturating_mul(l).saturating_mul(l))
+}
+
+fn pricing_limbs(width: usize) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    // Widths above the largest backend are still charged using their encoded length.
+    let backend_width = BACKEND_BYTE_WIDTHS.iter().copied().find(|&limit| width <= limit).unwrap_or(width);
+    backend_width.div_ceil(8) as u64
+}
+
+impl Field {
+    pub fn define(p: &[u8], levels: &[u8]) -> Result<Self, TxScriptError> {
+        let math = ResidueTower::define(p, levels).map_err(|error| match error {
+            DefineError::InvalidModulus => {
+                TxScriptError::InvalidState("expected a minimally encoded modulus between 2 and 2^4096 - 1".into())
+            }
+            DefineError::Tower(error) => field_error(error),
+        })?;
+        Ok(Self { math, limbs: pricing_limbs(p.len()) })
+    }
+
+    /// Applies the given operation to the field elements `a` and `b`.
+    pub fn apply(&mut self, op: FieldOp, a: &[u8], b: &[u8]) -> Result<Vec<u8>, TxScriptError> {
+        self.math.apply(op, a, b).map_err(field_error)
+    }
+
+    /// Returns the number of units required for the given operation and width.
+    pub fn units(&self, op: FieldOp, width: usize) -> Result<u64, TxScriptError> {
+        let (degree, products) = self.math.operation_counts(op, width).map_err(field_error)?;
+        Ok(operation_units(op, self.limbs, degree, products))
+    }
+
+    /// Computes the definition charge from the encoded lengths before validation.
+    pub fn define_units(p: &[u8], levels_len: usize) -> u64 {
+        let limbs = pricing_limbs(p.len());
+        let coefficients = levels_len.div_ceil(p.len().max(1)) as u128;
+        let units = price([0, 0, DEFINE_UNITS_PER_SQUARE_LIMB], limbs)
+            .saturating_add(coefficients.saturating_mul(price(COEFFICIENT_UNITS, limbs)));
+        u64::try_from(units).unwrap_or(u64::MAX)
+    }
+}
+
+fn operation_units(op: FieldOp, limbs: u64, d: usize, count: u128) -> u64 {
+    let d = d as u128;
+    let units = match op {
+        FieldOp::Add | FieldOp::Sub => (ADD_CALL_UNITS as u128).saturating_add(d.saturating_mul(price(ADD_NUMBER_UNITS, limbs))),
+        FieldOp::Mul => {
+            let base_product_units = price(MUL_PRODUCT_UNITS, limbs);
+            let product_units = if matches!(limbs, 2 | 4) {
+                // Dense towers repeat this charge many times. Before the TN14 adjustment, 18 of 168 in-budget
+                // VM cases fell below the 2x Schnorr target, all on these backends. The lowest margin
+                // was 1.69x at 9 bytes and degree 32. Adding 25% per product projected a 2.11x minimum
+                // on those backends. Round up each product before applying the count.
+                // Lowering a price later preserves committed budgets. Raising it could break existing spends.
+                // See crypto/field-tower/verification/pricing.md for the measurements and their limits.
+                base_product_units.saturating_mul(5).div_ceil(4)
+            } else {
+                base_product_units
+            };
+            (MUL_CALL_UNITS as u128)
+                .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
+                .saturating_add(count.saturating_mul(product_units))
+        }
+    };
+    u64::try_from(units).unwrap_or(u64::MAX)
+}
+
+fn field_error(error: TowerError) -> TxScriptError {
+    let reason = match error {
+        TowerError::DegreeOverflow => format!("field extension degree exceeds {MAX_DEGREE}"),
+        TowerError::MalformedExtension => "malformed field extension level".to_string(),
+        TowerError::NonCanonicalElement => "field element is not canonical".to_string(),
+        TowerError::InvalidOperandWidth => "operand width does not match the defined field".to_string(),
+    };
+    TxScriptError::InvalidState(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaspa_field_tower::{Base as ArithmeticBase, Tower};
+    use num_bigint::BigUint;
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    /// The reference for these tests: Z_p with `num-bigint` arithmetic and without Montgomery form.
+    struct BigBase(BigUint);
+
+    impl ArithmeticBase for BigBase {
+        type E = BigUint;
+        fn width(&self) -> usize {
+            width_of(&self.0)
+        }
+        fn decode(&self, bytes: &[u8]) -> Option<BigUint> {
+            let v = BigUint::from_bytes_le(bytes);
+            (v < self.0).then_some(v)
+        }
+        fn encode(&self, e: &BigUint, out: &mut Vec<u8>) {
+            out.extend(limb(e, width_of(&self.0)));
+        }
+        fn zero(&self) -> BigUint {
+            BigUint::ZERO
+        }
+        fn add(&self, a: &BigUint, b: &BigUint) -> BigUint {
+            (a + b) % &self.0
+        }
+        fn sub(&self, a: &BigUint, b: &BigUint) -> BigUint {
+            (a + &self.0 - b) % &self.0
+        }
+        fn mul(&self, a: &BigUint, b: &BigUint) -> BigUint {
+            a * b % &self.0
+        }
+    }
+
+    const P: u32 = (1 << 31) - 1;
+
+    fn m31_levels() -> Vec<u8> {
+        [&[2u8][..], &enc(&[P - 1, 0]), &[2], &enc(&[2, 1, 0, 0])].concat()
+    }
+
+    fn m31_tower() -> Field {
+        Field::define(&P.to_le_bytes(), &m31_levels()).unwrap()
+    }
+
+    fn enc(limbs: &[u32]) -> Vec<u8> {
+        limbs.iter().flat_map(|l| l.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn matches_stwo_field_arithmetic() {
+        let mut f = m31_tower();
+        let vectors: serde_json::Value = serde_json::from_str(include_str!("../test-data/stwo/qm31_vectors.json")).unwrap();
+        let bytes = |v: &serde_json::Value| crate::hex::decode(v.as_str().unwrap()).unwrap();
+        for v in vectors.as_array().unwrap() {
+            let (a, b) = (bytes(&v["a"]), bytes(&v["b"]));
+            assert_eq!(f.apply(FieldOp::Add, &a, &b).unwrap(), bytes(&v["add"]), "add {v}");
+            assert_eq!(f.apply(FieldOp::Sub, &a, &b).unwrap(), bytes(&v["sub"]), "sub {v}");
+            assert_eq!(f.apply(FieldOp::Mul, &a, &b).unwrap(), bytes(&v["mul"]), "mul {v}");
+            if !v["inv"].is_null() {
+                assert_eq!(
+                    f.apply(FieldOp::Mul, &a, &bytes(&v["inv"])).unwrap(),
+                    [enc(&[1]), vec![0; a.len() - 4]].concat(),
+                    "inv {v}"
+                );
+            }
+        }
+        assert_eq!(vectors.as_array().unwrap().len(), 480);
+    }
+
+    #[test]
+    fn widths_follow_the_tower() {
+        let mut f = m31_tower();
+        assert_eq!(f.apply(FieldOp::Mul, &enc(&[0, 1]), &enc(&[0, 1])).unwrap(), enc(&[P - 1, 0]));
+        assert_eq!(f.apply(FieldOp::Mul, &enc(&[3]), &enc(&[1, 2, 3, 4])).unwrap(), enc(&[3, 6, 9, 12]));
+        assert_eq!(f.apply(FieldOp::Mul, &enc(&[2]), &enc(&[1 << 30])).unwrap(), enc(&[1]));
+        assert!(f.apply(FieldOp::Add, &enc(&[P]), &enc(&[1])).is_err());
+        assert!(f.apply(FieldOp::Add, &[0u8; 12], &enc(&[1])).is_err());
+        assert!(Field::define(&[1], &[]).is_err());
+        assert!(Field::define(&P.to_le_bytes(), &[2, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn mixed_scalar_mul_matches_padded_operands() {
+        let mut f = m31_tower();
+        let mut mul = |a: &[u8], b: &[u8]| f.apply(FieldOp::Mul, a, b).unwrap();
+        let coefficients = [1 << 30, P - 1, 0, 2];
+        for degree in [2, 4] {
+            let extension = enc(&coefficients[..degree]);
+            for value in [0, 1, 3, P - 1] {
+                let scalar = enc(&[value]);
+                let mut padded = scalar.clone();
+                padded.resize(extension.len(), 0);
+                assert_eq!(mul(&scalar, &extension), mul(&padded, &extension));
+                assert_eq!(mul(&extension, &scalar), mul(&extension, &padded));
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_scalar_mul_rejects_invalid_operands() {
+        let mut f = m31_tower();
+        for (scalar, extension, reason) in [
+            (enc(&[P]), enc(&[1, 2]), "field element is not canonical"),
+            (enc(&[0]), enc(&[1, 2, 3, P]), "field element is not canonical"),
+            (enc(&[P]), enc(&[1, 2, 3]), "operand width does not match the defined field"),
+        ] {
+            let expected = Err(TxScriptError::InvalidState(reason.to_string()));
+            assert_eq!(f.apply(FieldOp::Mul, &scalar, &extension), expected);
+            assert_eq!(f.apply(FieldOp::Mul, &extension, &scalar), expected);
+        }
+    }
+
+    fn width_of(p: &BigUint) -> usize {
+        (p.bits() as usize).div_ceil(8)
+    }
+
+    fn limb(v: &BigUint, w: usize) -> Vec<u8> {
+        let mut b = v.to_bytes_le();
+        b.resize(w, 0);
+        b
+    }
+
+    fn encode(p: &BigUint, coefficients: &[BigUint]) -> Vec<u8> {
+        coefficients.iter().flat_map(|c| limb(c, width_of(p))).collect()
+    }
+
+    fn random_coefficients(rng: &mut StdRng, p: &BigUint, d: usize) -> Vec<BigUint> {
+        (0..d).map(|_| BigUint::from_bytes_le(&(0..width_of(p) + 8).map(|_| rng.r#gen::<u8>()).collect::<Vec<_>>()) % p).collect()
+    }
+
+    fn random_element(rng: &mut StdRng, p: &BigUint, d: usize) -> Vec<u8> {
+        encode(p, &random_coefficients(rng, p, d))
+    }
+
+    #[test]
+    fn random_towers_obey_ring_laws() {
+        let two = BigUint::from(2u8);
+        let moduli: Vec<BigUint> =
+            [2u64, 3, 6, 15, 251, 256, 65537, (1 << 31) - 1, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001, u64::MAX - 58]
+                .into_iter()
+                .map(BigUint::from)
+                .chain([
+                    two.pow(64),
+                    two.pow(64) + 1u8,
+                    two.pow(127) - 1u8,
+                    two.pow(255) - 19u8,
+                    two.pow(100) + 277u32,
+                    two.pow(521) - 1u8,
+                ])
+                .collect();
+        let mut rng = StdRng::seed_from_u64(42);
+        for p in &moduli {
+            for _ in 0..12 {
+                let mut levels = vec![];
+                let mut degrees = vec![1usize];
+                while rng.gen_bool(0.6) {
+                    let (s, k) = (*degrees.last().unwrap(), rng.gen_range(2..=3usize));
+                    if s * k > 12 {
+                        break;
+                    }
+                    let mut r = random_coefficients(&mut rng, p, s * k);
+                    if rng.gen_bool(0.5) {
+                        r[s..].iter_mut().for_each(|c| *c = BigUint::ZERO);
+                    }
+                    levels.push(k as u8);
+                    levels.extend(encode(p, &r));
+                    degrees.push(s * k);
+                }
+                let mut f = Field::define(&p.to_bytes_le(), &levels).unwrap();
+                let mut op = |op: FieldOp, a: &[u8], b: &[u8]| f.apply(op, a, b).unwrap();
+                for &d in &degrees {
+                    let (a, b, c) = (random_element(&mut rng, p, d), random_element(&mut rng, p, d), random_element(&mut rng, p, d));
+                    let lift = |c0: BigUint| encode(p, &[vec![c0], vec![BigUint::ZERO; d - 1]].concat());
+                    let one = lift(BigUint::from(1u8));
+                    let (add, sub, mul) = (FieldOp::Add, FieldOp::Sub, FieldOp::Mul);
+                    assert_eq!(op(add, &a, &b), op(add, &b, &a), "p {p} levels {levels:?}");
+                    assert_eq!(op(mul, &a, &b), op(mul, &b, &a), "p {p} levels {levels:?}");
+                    let (ab, bc) = (op(add, &a, &b), op(add, &b, &c));
+                    let (a_times_b, b_times_c) = (op(mul, &a, &b), op(mul, &b, &c));
+                    assert_eq!(op(add, &ab, &c), op(add, &a, &bc), "p {p} levels {levels:?}");
+                    assert_eq!(op(mul, &a_times_b, &c), op(mul, &a, &b_times_c), "p {p} levels {levels:?}");
+                    let a_times_c = op(mul, &a, &c);
+                    assert_eq!(op(mul, &a, &bc), op(add, &a_times_b, &a_times_c), "p {p} levels {levels:?}");
+                    let a_minus_b = op(sub, &a, &b);
+                    assert_eq!(op(add, &a_minus_b, &b), a, "p {p} levels {levels:?}");
+                    assert_eq!(op(mul, &a, &one), a, "p {p} levels {levels:?}");
+                    assert_eq!(op(mul, &a, &b), op(mul, &a, &b), "p {p} levels {levels:?}");
+                    let s = random_coefficients(&mut rng, p, 1).remove(0);
+                    let (s, padded) = (encode(p, std::slice::from_ref(&s)), lift(s));
+                    assert_eq!(op(mul, &s, &a), op(mul, &padded, &a), "p {p} levels {levels:?}");
+                    assert_eq!(op(sub, &a, &s), op(sub, &a, &padded), "p {p} levels {levels:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matches_arkworks_bn254_towers() {
+        use ark_bn254::{Fq, Fq2, Fq2Config, Fq6, Fq6Config, Fq12, Fq12Config};
+        use ark_ff::{BigInteger, Fp2Config, Fp6Config, Fp12Config, PrimeField, UniformRand, Zero};
+        let fq = |x: &Fq| {
+            let mut b = x.into_bigint().to_bytes_le();
+            b.resize(32, 0);
+            b
+        };
+        let fq2 = |x: &Fq2| [fq(&x.c0), fq(&x.c1)].concat();
+        let fq6 = |x: &Fq6| [fq2(&x.c0), fq2(&x.c1), fq2(&x.c2)].concat();
+        let fq12 = |x: &Fq12| [fq6(&x.c0), fq6(&x.c1)].concat();
+        let levels = [
+            vec![2],
+            fq(&Fq2Config::NONRESIDUE),
+            vec![0; 32],
+            vec![3],
+            fq2(&Fq6Config::NONRESIDUE),
+            vec![0; 128],
+            vec![2],
+            fq6(&Fq12Config::NONRESIDUE),
+            vec![0; 192],
+        ]
+        .concat();
+        let mut f = Field::define(&Fq::MODULUS.to_bytes_le(), &levels).unwrap();
+        let mut rng = StdRng::seed_from_u64(7);
+        for _ in 0..20 {
+            let (a, b, s) = (Fq12::rand(&mut rng), Fq12::rand(&mut rng), Fq::rand(&mut rng));
+            assert_eq!(f.apply(FieldOp::Add, &fq12(&a), &fq12(&b)).unwrap(), fq12(&(a + b)));
+            assert_eq!(f.apply(FieldOp::Sub, &fq12(&a), &fq12(&b)).unwrap(), fq12(&(a - b)));
+            assert_eq!(f.apply(FieldOp::Mul, &fq12(&a), &fq12(&b)).unwrap(), fq12(&(a * b)));
+            assert_eq!(f.apply(FieldOp::Mul, &fq6(&a.c0), &fq6(&b.c1)).unwrap(), fq6(&(a.c0 * b.c1)));
+            assert_eq!(f.apply(FieldOp::Mul, &fq2(&a.c0.c2), &fq2(&b.c1.c1)).unwrap(), fq2(&(a.c0.c2 * b.c1.c1)));
+            let lifted = Fq12::new(Fq6::new(Fq2::new(s, Fq::zero()), Fq2::zero(), Fq2::zero()), Fq6::zero());
+            assert_eq!(f.apply(FieldOp::Mul, &fq(&s), &fq12(&a)).unwrap(), fq12(&(lifted * a)));
+        }
+    }
+
+    #[test]
+    fn matches_risc0_baby_bear_extension() {
+        use risc0_core::field::baby_bear::{Elem, ExtElem, P as BP};
+        let enc = |x: &ExtElem| x.elems().iter().flat_map(|e| e.as_u32().to_le_bytes()).collect::<Vec<u8>>();
+        let mut f = Field::define(&BP.to_le_bytes(), &[vec![4u8], (BP - 11).to_le_bytes().to_vec(), vec![0; 12]].concat()).unwrap();
+        let mut rng = StdRng::seed_from_u64(9);
+        let mut random = || {
+            ExtElem::new(
+                Elem::new(rng.gen_range(0..BP)),
+                Elem::new(rng.gen_range(0..BP)),
+                Elem::new(rng.gen_range(0..BP)),
+                Elem::new(rng.gen_range(0..BP)),
+            )
+        };
+        for _ in 0..200 {
+            let (a, b) = (random(), random());
+            assert_eq!(f.apply(FieldOp::Add, &enc(&a), &enc(&b)).unwrap(), enc(&(a + b)));
+            assert_eq!(f.apply(FieldOp::Sub, &enc(&a), &enc(&b)).unwrap(), enc(&(a - b)));
+            assert_eq!(f.apply(FieldOp::Mul, &enc(&a), &enc(&b)).unwrap(), enc(&(a * b)));
+        }
+    }
+
+    // The modulus of the base field of BLS12-381 in hexadecimal. See RFC 9380, section 8.8.1.
+    const BLS12_381_P: &[u8] = b"1a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
+
+    #[test]
+    fn every_size_agrees_with_the_biguint_reference() {
+        let (one, two) = (BigUint::from(1u8), BigUint::from(2u8));
+        let mut rng = StdRng::seed_from_u64(13);
+        let mut moduli: Vec<BigUint> =
+            [2, 3, 6, 256, P as u64, 1 << 32, 15 * (1 << 27) + 1, 0xffff_ffff_0000_0001].into_iter().map(BigUint::from).collect();
+        moduli.extend([two.pow(255) - 19u8, BigUint::parse_bytes(BLS12_381_P, 16).unwrap()]);
+        // Exercise both sides of each 64-bit limb boundary, including the first even modulus above it.
+        for bits in (64..4096).step_by(64) {
+            let boundary = two.pow(bits);
+            moduli.extend([&boundary - 1u8, boundary]);
+        }
+        moduli.push(two.pow(4096) - 1u8);
+        for bits in [65u32, 100, 191, 254, 321, 383, 500, 700, 1000] {
+            let v = BigUint::from_bytes_le(&(0..128).map(|_| rng.r#gen::<u8>()).collect::<Vec<_>>());
+            moduli.push((v % two.pow(bits - 1)) | two.pow(bits - 1) | &one);
+        }
+        for p in &moduli {
+            // A debug build is slow for a large modulus. Thus, a large modulus gets a smaller tower and fewer rounds.
+            let small = p.bits() <= 512;
+            let mut levels = [vec![2u8], random_element(&mut rng, p, 2)].concat();
+            if small {
+                levels.extend([vec![3u8], random_element(&mut rng, p, 6)].concat());
+            }
+            let bytes = p.to_bytes_le();
+            let (mut field, mut big) = (Field::define(&bytes, &levels).unwrap(), Tower::new(BigBase(p.clone()), &levels).unwrap());
+            let limbs = p.bits().div_ceil(64).next_power_of_two();
+            assert_eq!(Field::define_units(&bytes, 0), DEFINE_UNITS_PER_SQUARE_LIMB * limbs * limbs, "p {p}");
+            let edges = [BigUint::ZERO, one.clone(), p - 1u8];
+            let pairs: &[(usize, usize)] = if small { &[(1, 1), (2, 2), (6, 6), (1, 6), (6, 2)] } else { &[(1, 1), (2, 2), (1, 2)] };
+            for i in 0..if small { 60 } else { 12 } {
+                for &(da, db) in pairs {
+                    let mut pick = |k: usize, d: usize| {
+                        if i < 9 { encode(p, &vec![edges[k % 3].clone(); d]) } else { random_element(&mut rng, p, d) }
+                    };
+                    let (a, b) = (pick(i / 3, da), pick(i, db));
+                    for op in [FieldOp::Add, FieldOp::Sub, FieldOp::Mul] {
+                        assert_eq!(field.apply(op, &a, &b).unwrap(), big.apply(op, &a, &b).unwrap(), "p {p}");
+                        let (degree, products) = big.operation_counts(op, a.len()).unwrap();
+                        assert_eq!(field.units(op, a.len()).unwrap(), operation_units(op, limbs, degree, products), "p {p}");
+                    }
+                }
+            }
+            let w = width_of(p);
+            for not_canonical in [limb(p, w), vec![0xff; w]] {
+                assert!(field.apply(FieldOp::Add, &not_canonical, &limb(&one, w)).is_err(), "p {p}");
+                assert!(big.apply(FieldOp::Add, &not_canonical, &limb(&one, w)).is_err(), "p {p}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_an_unsupported_modulus() {
+        let two = BigUint::from(2u8);
+        for p in [&[][..], &[0], &[1], &[3, 0], &[2, 0], &[0, 0]] {
+            assert!(Field::define(p, &[]).is_err(), "p {p:?}");
+        }
+        for p in [two.pow(4096), two.pow(4096) + 1u8, two.pow(8192) - 1u8] {
+            assert!(Field::define(&p.to_bytes_le(), &[]).is_err(), "p {p}");
+        }
+    }
+
+    #[test]
+    fn definition_prices_use_encoded_lengths_even_for_invalid_moduli() {
+        assert_eq!(Field::define_units(&[], 5), 5 * 500);
+        assert_eq!(Field::define_units(&[1], 5), 6_000 + 5 * 525);
+        assert_eq!(Field::define_units(&[3, 0], 5), 6_000 + 3 * 525);
+        assert_eq!(Field::define_units(&[0; 17], 18), 96_000 + 2 * 900);
+        assert_eq!(Field::define_units(&[0xff; 513], 514), 25_350_000 + 2 * 106_125);
+        let saturated = (usize::MAX as u128 * 525 + 6_000).min(u64::MAX as u128) as u64;
+        assert_eq!(Field::define_units(&[2], usize::MAX), saturated);
+    }
+
+    #[test]
+    fn prices_follow_the_size_of_the_modulus() {
+        let two = BigUint::from(2u8);
+        // The modulus, then the prices of an addition, of a multiplication and of the definition of Z_p.
+        let cases = [
+            (BigUint::from(2u8), 1_612, 1_827, 6_000),
+            (BigUint::from(P), 1_612, 1_827, 6_000),
+            (two.pow(64) - 1u8, 1_612, 1_827, 6_000),
+            (two.pow(64), 1_847, 2_237, 24_000),
+            (two.pow(128), 2_671, 3_513, 96_000),
+            (two.pow(255) - 19u8, 2_671, 3_513, 96_000),
+            (BigUint::parse_bytes(BLS12_381_P, 16).unwrap(), 5_735, 7_672, 384_000),
+            (two.pow(385) + 1u8, 5_735, 7_672, 384_000),
+            (two.pow(768) + 1u8, 17_527, 23_952, 1_536_000),
+            (two.pow(4096) - 1u8, 246_871, 336_672, 24_576_000),
+        ];
+        for (p, add, mul, define) in cases {
+            let (bytes, width) = (p.to_bytes_le(), width_of(&p));
+            let field = Field::define(&bytes, &[]).unwrap();
+            assert_eq!(field.units(FieldOp::Add, width).unwrap(), add, "p {p}");
+            assert_eq!(field.units(FieldOp::Sub, width).unwrap(), add, "p {p}");
+            assert_eq!(field.units(FieldOp::Mul, width).unwrap(), mul, "p {p}");
+            assert_eq!(Field::define_units(&bytes, 0), define, "p {p}");
+        }
+        // A tower element has more than one base number. An element with 2 base numbers needs 5 base multiplications.
+        // A QM31 element has 4 base numbers and needs 25 base multiplications.
+        let qm31 = m31_tower();
+        assert_eq!(qm31.units(FieldOp::Add, 8).unwrap(), 1_060 + 2 * 552);
+        assert_eq!(qm31.units(FieldOp::Mul, 8).unwrap(), 1_020 + 2 * 687 + 5 * 120);
+        assert_eq!(qm31.units(FieldOp::Sub, 16).unwrap(), 1_060 + 4 * 552);
+        assert_eq!(qm31.units(FieldOp::Mul, 16).unwrap(), 1_020 + 4 * 687 + 25 * 120);
+        // The description of the QM31 tower has 7 coefficients.
+        assert_eq!(Field::define_units(&P.to_le_bytes(), m31_levels().len()), 6_000 + 7 * 525);
+    }
+
+    /// This benchmark measures BN254 tower operations on each base-field backend and on the Arkworks `Fq12` type.
+    #[test]
+    #[ignore = "benchmark: cargo test --release -p kaspa-txscript --lib bn254_backend_speed -- --ignored --nocapture"]
+    fn bn254_backend_speed() {
+        use ark_bn254::{Fq, Fq12};
+        use ark_ff::{BigInt, BigInteger, Field as _, PrimeField};
+        struct Ark;
+        impl ArithmeticBase for Ark {
+            type E = Fq;
+            fn width(&self) -> usize {
+                32
+            }
+            fn decode(&self, bytes: &[u8]) -> Option<Fq> {
+                let mut limbs = [0u64; 4];
+                limbs.iter_mut().zip(bytes.chunks(8)).for_each(|(l, c)| *l = u64::from_le_bytes(c.try_into().unwrap()));
+                Fq::from_bigint(BigInt(limbs))
+            }
+            fn encode(&self, e: &Fq, out: &mut Vec<u8>) {
+                out.extend(e.into_bigint().0.iter().flat_map(|l| l.to_le_bytes()));
+            }
+            fn zero(&self) -> Fq {
+                Fq::from(0u8)
+            }
+            fn add(&self, a: &Fq, b: &Fq) -> Fq {
+                *a + *b
+            }
+            fn sub(&self, a: &Fq, b: &Fq) -> Fq {
+                *a - *b
+            }
+            fn mul(&self, a: &Fq, b: &Fq) -> Fq {
+                *a * *b
+            }
+        }
+
+        let p = BigUint::from_bytes_le(&Fq::MODULUS.to_bytes_le());
+        let small =
+            |v: &[u32], d: usize| encode(&p, &(0..d).map(|i| BigUint::from(v.get(i).copied().unwrap_or(0))).collect::<Vec<_>>());
+        // u^2 = -1, v^3 = 9 + u, w^2 = v
+        let levels =
+            [vec![2], encode(&p, &[&p - 1u8, BigUint::ZERO]), vec![3], small(&[9, 1], 6), vec![2], small(&[0, 0, 1], 12)].concat();
+        let mut big = Tower::new(BigBase(p.clone()), &levels).unwrap();
+        let mut ruint = Field::define(&p.to_bytes_le(), &levels).unwrap();
+        let mut ark = Tower::new(Ark, &levels).unwrap();
+        let native = |op: FieldOp, a: &[u8], b: &[u8]| {
+            let dec = |x: &[u8]| Fq12::from_base_prime_field_elems(x.chunks(32).map(|c| Ark.decode(c).unwrap())).unwrap();
+            let (a, b) = (dec(a), dec(b));
+            let r = match op {
+                FieldOp::Add => a + b,
+                FieldOp::Sub => a - b,
+                FieldOp::Mul => a * b,
+            };
+            let mut out = vec![];
+            r.to_base_prime_field_elements().for_each(|c| Ark.encode(&c, &mut out));
+            out
+        };
+
+        let mut rng = StdRng::seed_from_u64(1);
+        for (name, op, d) in
+            [("Fq12 mul", FieldOp::Mul, 12), ("Fq12 add", FieldOp::Add, 12), ("Fq2 mul", FieldOp::Mul, 2), ("Fq mul", FieldOp::Mul, 1)]
+        {
+            let pairs: Vec<_> = (0..64).map(|_| (random_element(&mut rng, &p, d), random_element(&mut rng, &p, d))).collect();
+            for (a, b) in &pairs {
+                let expected = big.apply(op, a, b).unwrap();
+                assert_eq!(ruint.apply(op, a, b).unwrap(), expected);
+                assert_eq!(ark.apply(op, a, b).unwrap(), expected);
+                assert!(d != 12 || native(op, a, b) == expected);
+            }
+            type Apply<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Vec<u8>;
+            let time = |f: Apply| {
+                let (start, mut rounds) = (std::time::Instant::now(), 0u32);
+                while start.elapsed().as_millis() < 300 {
+                    pairs.iter().for_each(|(a, b)| drop(std::hint::black_box(f(std::hint::black_box(a), b))));
+                    rounds += 1;
+                }
+                start.elapsed().as_nanos() as f64 / (rounds as f64 * pairs.len() as f64)
+            };
+            let b = time(&mut |a, b| big.apply(op, a, b).unwrap());
+            let r = time(&mut |a, b| ruint.apply(op, a, b).unwrap());
+            let a = time(&mut |a, b| ark.apply(op, a, b).unwrap());
+            let n = (d == 12).then(|| time(&mut |a, b| native(op, a, b)));
+            println!(
+                "{name:8}  BigUint {b:8.0} ns | ruint {r:7.0} ns ({:5.1}x) | Arkworks base {a:7.0} ns ({:5.1}x) | native Arkworks {}",
+                b / r,
+                b / a,
+                n.map_or("-".to_string(), |n| format!("{n:7.0} ns ({:5.1}x)", b / n)),
+            );
+        }
+    }
+
+    #[test]
+    fn quadratic_mul_handles_sparse_reduction_terms() {
+        // (1 + 2*x)(3 + 4*x) = 3 + 10*x + 8*x^2 before reduction modulo 17.
+        for (constant, linear, expected) in [(0, 0, [3u8, 10]), (5, 0, [9, 10]), (0, 7, [3, 15]), (5, 7, [9, 15])] {
+            let mut f = Field::define(&[17], &[2, constant, linear]).unwrap();
+            assert_eq!(f.apply(FieldOp::Mul, &[1, 2], &[3, 4]).unwrap(), expected, "reduction coefficients [{constant}, {linear}]");
+        }
+    }
+
+    #[test]
+    fn goldilocks_extension_matches_winterfell_formula() {
+        const G: u64 = 0xffff_ffff_0000_0001;
+        let mut f = Field::define(&G.to_le_bytes(), &[&[2u8][..], &(G - 2).to_le_bytes(), &1u64.to_le_bytes()].concat()).unwrap();
+        let mul = |a: u64, b: u64| (a as u128 * b as u128 % G as u128) as u64;
+        let add = |a: u64, b: u64| ((a as u128 + b as u128) % G as u128) as u64;
+        let enc = |a: [u64; 2]| [a[0].to_le_bytes(), a[1].to_le_bytes()].concat();
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..200 {
+            let (a, b) = ([rng.gen_range(0..G), rng.gen_range(0..G)], [rng.gen_range(0..G), rng.gen_range(0..G)]);
+            let high = mul(a[1], b[1]);
+            let expected = [add(mul(a[0], b[0]), G - mul(2, high)), add(add(mul(a[0], b[1]), mul(a[1], b[0])), high)];
+            assert_eq!(f.apply(FieldOp::Mul, &enc(a), &enc(b)).unwrap(), enc(expected));
+        }
+    }
+}
+
+#[cfg(test)]
+mod pricing;
