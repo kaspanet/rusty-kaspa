@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use kaspa_consensus_core::{BlockHashMap, KType};
 use kaspa_core::debug;
+use kaspa_database::prelude::StoreError;
 use kaspa_hashes::{BlockHash, Hash};
 use num_traits::Zero;
 
@@ -88,6 +89,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 
     /// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
     /// A registration whose publish never committed rebuilds at the id the key already has.
+    /// A publish that lost the id to a concurrent vote for the identical view answers from the state that won it.
     /// Returns the qualification and the root minimum it rests on.
     fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>) {
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
@@ -118,12 +120,25 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             return (accepted, minimum);
         }
         // A view new to the zone registers its key; the idempotent registration answers a registered-but-unpublished key with the id it already has, so the crash window burns no id.
-        let publishes_at = tree.register_version(content_key).expect("content key registration failed");
+        let publishes_at = tree.register_version(content_key.clone()).expect("content key registration failed");
         let mut builder = tree.begin(k, OpenTree { extends: Some(resume.extends), publishes_at }, is_ancestor);
         let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit);
         let entry = SpeculativeEntry { id: publishes_at, sp, events: events.to_vec() };
-        tree.publish_speculative(k, builder.finish(), &side, &entry, publishes_at).expect("speculative publish failed");
-        (accepted, minimum)
+        match tree.publish_speculative(k, builder.finish(), &side, &entry, publishes_at) {
+            Ok(_) => (accepted, minimum),
+            // A concurrent vote for the identical view won this id's publish: the state it left there is this view's own answer, the identical colored arrival multiset lands on the same scores, so the losing vote answers from it and records its run against it.
+            Err(StoreError::KeyAlreadyExists(_)) => {
+                let id = tree
+                    .resolve_anchor(&content_key)
+                    .expect("content key resolution failed")
+                    .expect("the key the vote registered resolves at its id");
+                tree.record_speculative(&side, &entry).expect("speculative row write failed");
+                let accepted = tree.qualifies(k, id, self.deficit).expect("content state qualification read failed");
+                let minimum = tree.minimum_score(k, id).expect("content state minimum read failed");
+                (accepted, minimum)
+            }
+            Err(error) => panic!("speculative publish failed: {error:?}"),
+        }
     }
 
     /// What this vote's run builds on: the side's previous run when it can be
