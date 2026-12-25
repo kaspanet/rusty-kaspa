@@ -77,9 +77,9 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         let voting_blocks = (blues.len() + reds.len()) as u64;
         let is_ancestor = |a: Hash, b: Hash| self.reachability_service.is_dag_ancestor_of(a, b);
         let helper = BaselineCascadeHelper::new(blues, reds, deficit_work, &is_ancestor, conflict_genesis);
-        let (total_vote, root_minimum) = helper.compute_all_votes();
+        let outcome = helper.compute_all_votes();
 
-        VoteResult { root_minimum, accepted: total_vote >= SignedWork::zero(), voting_blocks }
+        VoteResult { root_minimum: outcome.root_minimum, accepted: outcome.genesis_vote >= SignedWork::zero(), voting_blocks }
     }
 }
 
@@ -93,6 +93,14 @@ struct BaselineCascadeHelper<'a> {
     conflict_genesis: Hash,
 }
 
+/// The cascade's distilled votes: the conflict genesis's own vote, and the root minimum every vote together leaves.
+struct CascadeOutcome {
+    /// The conflict genesis's own vote.
+    genesis_vote: SignedWork,
+    /// The root minimum over the voted zone.
+    root_minimum: SignedWork,
+}
+
 impl<'a> BaselineCascadeHelper<'a> {
     fn new(
         blues: Vec<(Hash, BlueWorkType, BlueWorkType)>,
@@ -104,7 +112,7 @@ impl<'a> BaselineCascadeHelper<'a> {
         Self { blues, reds, deficit, is_ancestor, conflict_genesis }
     }
 
-    fn compute_all_votes(&self) -> (SignedWork, SignedWork) {
+    fn compute_all_votes(&self) -> CascadeOutcome {
         use std::collections::BinaryHeap;
 
         let mut votes: HashMap<Hash, SignedWork> = HashMap::new();
@@ -142,7 +150,7 @@ impl<'a> BaselineCascadeHelper<'a> {
         let red_work: BlueWorkType = self.reds.iter().map(|&(_, work, _)| work).sum();
         let root_minimum = signed_blue_work + SignedWork::from(self.deficit) - SignedWork::from(red_work);
 
-        (votes[&self.conflict_genesis], root_minimum)
+        CascadeOutcome { genesis_vote: votes[&self.conflict_genesis], root_minimum }
     }
 }
 

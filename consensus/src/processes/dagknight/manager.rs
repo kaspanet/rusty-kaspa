@@ -32,7 +32,7 @@ use crate::{
             AncestryProbe, AppendableSegmentTreeApi, Arrival, OpenTree, TreeBuilder,
             topology_iterator::TopologyIterator,
             umc_tree::{PublishedVersion, UmcTreeStore, UmcTreeStores},
-            umc_voting::{ColoringReader, SignedWork, foreign_reds, merged_blues},
+            umc_voting::{ColoringReader, ForeignRedsSide, SignedWork, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
         ghostdag::ordering::SortableBlock,
@@ -148,13 +148,11 @@ impl<
     }
 
     /// Commit the coloring of an uncolored block, allocating the conflict's
-    /// version id at this evaluation point. Callers check `has` first: the
-    /// store refuses a key that already has data.
+    /// version id at this evaluation point. The store refuses a key that already has data.
     ///
     /// A committed manager publishes the block's UMC state under the same id
-    /// in the same batch, so a colored block always has its state. A failed
-    /// commit propagates, and callers treat it as fatal: the coloring read
-    /// cache takes the entry when it is staged.
+    /// in the same batch, so a colored block always has its state.
+    /// A failed commit propagates: the coloring read cache takes the entry when it is staged.
     pub fn insert(&self, pov_hash: Hash, coloring: Arc<ColoringData>) -> Result<(), StoreError> {
         let key = self.get_key(pov_hash);
         let version = self.coloring_store.allocate_version()?;
@@ -193,7 +191,12 @@ impl<
         let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
         let mut arrivals: Vec<Arrival<Hash, SignedWork>> = merged_blues(coloring, &work).collect();
         arrivals.push(Arrival { block: pov_hash, blue: true, work: work(pov_hash) });
-        arrivals.extend(foreign_reds(coloring, pov_hash, self.root, &self.reachability_service, &work));
+        arrivals.extend(foreign_reds(
+            coloring,
+            ForeignRedsSide { side_block: pov_hash, conflict_genesis: self.root },
+            &self.reachability_service,
+            &work,
+        ));
         arrivals
     }
 
@@ -734,17 +737,16 @@ mod tests {
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
+    use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::processes::dagknight::umc_tree::{
-        Capacities, LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores,
-        VersionMetadata,
+        LeafScore, MemoryUmcTreeStore, NodeRecord, NodeRef, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores, VersionMetadata,
     };
     use crate::processes::dagknight::umc_voting::SignedWork;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use itertools::Itertools;
     use kaspa_consensus_core::blockhash::{BlockHashExtensions, ORIGIN};
     use kaspa_consensus_core::header::Header;
-    use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{CachePolicy, ConnBuilder, DB, StoreResult, VersionMap, VersionNamespaces};
+    use kaspa_database::prelude::{CachePolicy, DB, StoreResult};
     use kaspa_database::utils::DbLifetime;
     use kaspa_math::Uint192;
     use num_traits::Zero;
@@ -2477,7 +2479,9 @@ mod tests {
     struct ZoneStores {
         /// Shared database handle, for checks that read around the stores' caches.
         db: Arc<DB>,
+        /// The conflict-zone coloring store over the rig's database.
         coloring_store: Arc<DbConflictZoneColoringStore>,
+        /// The UMC tree facade over the rig's database.
         tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
         /// Keeps the database alive; declared last so it drops after the stores
         /// that hold database references.
@@ -2489,14 +2493,13 @@ mod tests {
     type ZoneManager =
         ConflictZoneManager<DbConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>;
 
+    /// The shared-id-image rig: the coloring store and the tree facade over one temporary database.
     fn zone_stores() -> ZoneStores {
-        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
-        let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
-        let coloring_store = Arc::new(DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions.clone()));
-        let tree_store = Arc::new(UmcTreeStores::new(db.clone(), versions, Capacities::PRODUCTION));
+        let (_lt, tree_store, coloring_store, db) = test_facade_with_coloring();
         ZoneStores { db, coloring_store, tree_store, _lt }
     }
 
+    /// The committed manager under test, over the rig's stores.
     fn zone_manager(
         stores: &ZoneStores,
         k: KType,
@@ -2578,6 +2581,14 @@ mod tests {
         zone
     }
 
+    /// The zone and the block whose state the oracle recomputes.
+    struct OracleInput {
+        /// The conflict genesis the zone roots at.
+        root: Hash,
+        /// The block whose published state the oracle recomputes.
+        x: Hash,
+    }
+
     /// The state the insert wrapper must publish for `x`, recomputed from the
     /// fixture DAG and the manager's colorings without touching the
     /// state-building path. The leaves are, in arrival order, the merged blues
@@ -2591,10 +2602,10 @@ mod tests {
     fn oracle_state(
         manager: &ZoneManager,
         reachability: &MTReachabilityService<MemoryReachabilityStore>,
-        root: Hash,
-        x: Hash,
+        zone: OracleInput,
         unit_work: SignedWork,
     ) -> Vec<LeafScore<Hash, SignedWork>> {
+        let OracleInput { root, x } = zone;
         // The selected-parent chain from the root down to x: the order the
         // fill builds the states in.
         let mut chain = vec![x];
@@ -2666,7 +2677,7 @@ mod tests {
             let key = ConflictZoneColoringKey::new(root, block, k, false);
             let version = tree.resolve_anchor(&key).unwrap().unwrap_or_else(|| panic!("block {block:?}'s coloring registered no id"));
             assert!(tree.metadata(k, version).unwrap().is_some(), "block {block:?} published its state");
-            let expected = oracle_state(manager, reachability, root, block, unit_work);
+            let expected = oracle_state(manager, reachability, OracleInput { root, x: block }, unit_work);
             assert_eq!(tree.scores(k, version).unwrap(), expected, "state of block {block:?} at k {k}");
         }
     }
@@ -2944,11 +2955,8 @@ mod tests {
     }
 
     /// A refused state publish commits no coloring either: the two ride one
-    /// batch, so nothing of a block whose state cannot publish is durable. The
-    /// registering store's read cache already holds the staged coloring, which
-    /// is why callers treat a failed insert as fatal; a store over the same
-    /// database with an empty cache sees neither the coloring nor its
-    /// registration.
+    /// batch, so nothing of a block whose state cannot publish is durable.
+    /// The registering store's read cache already holds the staged coloring; a store over the same database with an empty cache sees neither the coloring nor its registration.
     #[test]
     fn test_a_refused_state_publish_commits_no_coloring() {
         let stores = zone_stores();
@@ -3753,10 +3761,12 @@ mod anchor_search_probes {
     }
 
     impl NodeColoringStore {
+        /// A store over `store` whose committed-coloring log starts empty.
         fn new(store: Arc<DbConflictZoneColoringStore>) -> Self {
             Self { store, written: Mutex::new(Vec::new()) }
         }
 
+        /// Every committed coloring the log holds.
         fn probe_entries(&self) -> Vec<(ConflictZoneColoringKey, Arc<ColoringData>)> {
             self.written.lock().clone()
         }
@@ -4187,7 +4197,7 @@ mod anchor_search_probes {
                 MTReachabilityService::new(reachability.clone()),
             );
             topology_store.insert(h(1), Arc::new(topology.genesis_ghostdag_data())).unwrap();
-            let (tree_lifetime, tree_store, coloring_store) = test_facade_with_coloring();
+            let (tree_lifetime, tree_store, coloring_store, _db) = test_facade_with_coloring();
             let executor = Executor {
                 genesis_hash: h(1),
                 coloring_store: Arc::new(NodeColoringStore::new(coloring_store)),

@@ -162,14 +162,13 @@ mod tests {
 
     use super::*;
     use kaspa_database::create_temp_db;
-    use kaspa_database::prelude::{ConnBuilder, StoreError, VersionNamespaces};
+    use kaspa_database::prelude::{ConnBuilder, DbKey, StoreError, VersionNamespaces};
 
     use super::super::mem::MemoryUmcTreeStore;
     use super::super::records::LeafScore;
     use super::super::records::NodeCoord;
     use super::super::test_support::{AnchorInput, anchor_key, never, register};
     use crate::processes::dagknight::AppendableSegmentTreeApi;
-    use kaspa_database::prelude::DbKey;
 
     type Facade = UmcTreeStores<u64, i64>;
 
