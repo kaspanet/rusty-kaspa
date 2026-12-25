@@ -1,4 +1,10 @@
-use std::{fs, path::PathBuf, process::exit, sync::Arc, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::exit,
+    sync::Arc,
+    time::Duration,
+};
 
 use async_channel::unbounded;
 use kaspa_build_info::git;
@@ -12,7 +18,7 @@ use kaspa_consensus_notify::{root::ConsensusNotificationRoot, service::NotifySer
 use kaspa_core::{core::Core, debug, info};
 use kaspa_core::{kaspad_env::version, task::tick::TickService};
 use kaspa_database::{
-    prelude::{CachePolicy, DbWriter, DirectDbWriter, RocksDbPreset},
+    prelude::{CachePolicy, DbWriter, DirectDbWriter, RocksDbPreset, delete_wal_subdir},
     registry::DatabaseStorePrefixes,
 };
 use kaspa_grpc_server::service::GrpcService;
@@ -218,6 +224,16 @@ pub fn create_core(args: Args, fd_total_budget: i32) -> (Arc<Core>, Arc<RpcCoreS
     create_core_with_runtime(&rt, &args, fd_total_budget)
 }
 
+/// Deletes `db_dir` with all the databases in it, along with their WAL subdirectories if a custom WAL directory is set.
+fn delete_databases(db_dir: &Path, wal_dir: Option<&Path>) {
+    let consensus_dbs = fs::read_dir(db_dir.join(CONSENSUS_DB)).into_iter().flatten().map(|entry| entry.unwrap().path());
+    let db_paths = [db_dir.join(META_DB), db_dir.join(UTXOINDEX_DB)].into_iter().chain(consensus_dbs).collect::<Vec<_>>();
+    fs::remove_dir_all(db_dir).unwrap();
+    for db_path in db_paths {
+        delete_wal_subdir(wal_dir, &db_path).unwrap();
+    }
+}
+
 /// Configure RocksDB parameters from CLI arguments.
 ///
 /// Returns: (preset, mem_budget, cache_budget, wal_directory)
@@ -368,7 +384,7 @@ pub fn create_core_with_runtime(runtime: &Runtime, args: &Args, fd_total_budget:
 do you confirm? (answer y/n or pass --yes to the Kaspad command line to confirm all interactive questions)";
         get_user_approval_or_exit(msg, args.yes);
         info!("Deleting databases");
-        fs::remove_dir_all(&db_dir).unwrap();
+        delete_databases(&db_dir, wal_dir.as_deref());
     }
 
     fs::create_dir_all(consensus_db_dir.as_path()).unwrap();
@@ -541,7 +557,7 @@ Do you confirm? (y/n)";
         drop(meta_db);
 
         // Delete
-        fs::remove_dir_all(db_dir.clone()).unwrap();
+        delete_databases(&db_dir, wal_dir.as_deref());
 
         // Recreate the empty folders
         fs::create_dir_all(consensus_db_dir.as_path()).unwrap();
@@ -653,6 +669,7 @@ Do you confirm? (y/n)";
             get_user_approval_or_exit(msg, args.yes);
             drop(utxoindex_db);
             fs::remove_dir_all(utxoindex_db_dir.as_path()).unwrap();
+            delete_wal_subdir(wal_dir.as_deref(), &utxoindex_db_dir).unwrap();
             fs::create_dir_all(utxoindex_db_dir.as_path()).unwrap();
 
             utxoindex_db = kaspa_database::prelude::ConnBuilder::default()
@@ -799,4 +816,36 @@ Do you confirm? (y/n)";
     core.bind(async_runtime);
 
     (core, rpc_core_service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaspa_database::{prelude::ConnBuilder, utils::get_kaspa_tempdir};
+
+    #[test]
+    fn test_reset_databases_with_custom_wal_dir() {
+        let tempdir = get_kaspa_tempdir();
+        let (db_dir, wal_dir) = (tempdir.path().join(DEFAULT_DATA_DIR), tempdir.path().join("wal"));
+        let db_paths = [db_dir.join(META_DB), db_dir.join(UTXOINDEX_DB), db_dir.join(CONSENSUS_DB).join("consensus-001")];
+        let build_dbs = || {
+            for db_path in db_paths.iter() {
+                fs::create_dir_all(db_path).unwrap();
+                let db = ConnBuilder::default()
+                    .with_db_path(db_path.clone())
+                    .with_files_limit(10)
+                    .with_wal_dir(Some(wal_dir.clone()))
+                    .build()
+                    .unwrap();
+                db.put(b"key", b"value").unwrap();
+            }
+        };
+
+        build_dbs();
+        delete_databases(&db_dir, Some(&wal_dir));
+        assert!(!db_dir.exists());
+
+        // Recreating the same databases, as a reset does, must not hit the WAL log files of the deleted ones
+        build_dbs();
+    }
 }
