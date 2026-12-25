@@ -1114,6 +1114,35 @@ mod tests {
         assert_eq!(stores.scores(0, id).unwrap(), leaf_scores(&[(3, 0)]), "the state committed with the publish");
     }
 
+    /// A registration that began before the winner's committed and lands after it keeps the id already standing: the key's entry never moves to the latecomer's still-unpublished id, so the losing vote's fallback resolves the winner's published state and its qualification answers.
+    #[test]
+    fn a_late_twin_registration_keeps_the_losing_vote_on_the_winner() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let stores = facade(db, 100, 100, 0);
+        let key = anchor_key(AnchorInput { root: 11, pov: 33, k: 0 });
+        let side = SpeculativeKey::new(Hash::from_u64_word(11), 0, Hash::from_u64_word(22));
+
+        // The winner's registration and publish, at the id the losing vote shares.
+        let shared = stores.register_version(key.clone()).unwrap();
+        stores
+            .publish_speculative(
+                0,
+                leaf_state(shared, 3),
+                &side,
+                &SpeculativeEntry { id: shared, sp: Hash::from_u64_word(44), events: vec![] },
+                shared,
+            )
+            .unwrap();
+
+        // The late twin: a registration for the same key that read it as a miss before the winner's commit and lands after it.
+        stores.register_version(key.clone()).unwrap();
+
+        // The losing vote's fallback reads: the entry's id and its qualification.
+        let id = stores.resolve_anchor(&key).unwrap().unwrap();
+        assert!(stores.qualifies(0, id, 0).unwrap(), "the winner's state answers the losing vote");
+        assert_eq!(id, shared, "the entry keeps the id the publish proved");
+    }
+
     /// The zone prune returns every speculative state under the root, head and superseded states alike, and deletes their records, metadata and markers with the side rows; a state of another zone stays out of the prune.
     #[test]
     fn speculative_states_leave_with_the_zone() {

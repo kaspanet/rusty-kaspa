@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
 use crate::prelude::{BatchDbWriter, Cache, CachePolicy, DB, DbKey, DbWriter, StoreError, StoreResult};
@@ -83,6 +84,7 @@ impl PruneStaged {
 /// as its original: one entries namespace, one cache and one id image. Two
 /// independently constructed maps over the same namespaces carry two id images
 /// and can hand out the same id, so share one instance through clones instead.
+/// Registration keeps the id the first registration of a key committed, so a caller that read the key as a miss can never move the entry by registering again.
 ///
 /// Keys that are equal must have equal bytes: the cache identifies a key by
 /// `Hash` and `Eq`, the database by its bytes.
@@ -171,6 +173,8 @@ where
     /// Image of the reserved ids: the next id to hand out, or `UNLOADED` until
     /// the first reservation reads the markers. Shared by every clone.
     counter: Arc<AtomicU64>,
+    /// Serializes registrations so one key keeps the id its first registration committed. Shared by every clone.
+    registering: Arc<Mutex<()>>,
 }
 
 impl<K> VersionMap<K>
@@ -179,7 +183,13 @@ where
 {
     /// Map over `db` under `namespaces`, caching at most `cache_capacity` entries.
     pub fn new(db: Arc<DB>, namespaces: VersionNamespaces, cache_capacity: usize) -> Self {
-        Self { db, namespaces, cache: Cache::new(CachePolicy::Count(cache_capacity)), counter: Arc::new(AtomicU64::new(UNLOADED)) }
+        Self {
+            db,
+            namespaces,
+            cache: Cache::new(CachePolicy::Count(cache_capacity)),
+            counter: Arc::new(AtomicU64::new(UNLOADED)),
+            registering: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Version registered for `key`; `None` when no version claims it. A
@@ -227,9 +237,14 @@ where
         self.mark_into(writer, id)
     }
 
-    /// Register `key` in a batch of the map's own: reserve an id, stage its
-    /// entry and marker, commit, fill the cache, and return the id.
+    /// Register `key` in a batch of the map's own and return the version id: an already-registered key answers its standing id without writing, otherwise reserves an id, stages its entry and marker, commits, fills the cache, and returns the id.
+    ///
+    /// The read and the write sit inside one critical section, so concurrent callers for one key cannot overwrite each other's entry: the first committed entry stands whatever order their earlier reads happened in.
     pub fn register(&self, key: &K) -> StoreResult<u64> {
+        let _registration = self.registering.lock();
+        if let Some(version) = self.get(key)? {
+            return Ok(version);
+        }
         let id = self.reserve()?;
         let mut batch = WriteBatch::default();
         self.register_into(&mut BatchDbWriter::new(&mut batch), key, id)?;
@@ -490,6 +505,19 @@ mod tests {
         assert_eq!(map.get(&key(1)).unwrap(), Some(id.get()), "a read serves the committed entry");
         assert!(map.is_cached(&key(1)), "the answering read refills the cache");
         assert!(db.get(marker(id.get())).unwrap().is_some(), "the marker committed with the batch");
+    }
+
+    /// A second registration for a key already registered answers the standing id: it reserves nothing, marks nothing, and leaves the entry unmoved, so a registration that raced another's commit cannot move the key to an id whose state is still unpublished.
+    #[test]
+    fn register_answers_the_first_registration_of_a_key() {
+        let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let map = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 4);
+        assert_eq!(register(&db, &map, &key(1)), 0);
+        assert_eq!(map.register(&key(1)).unwrap(), 0, "the second registration answers the standing id");
+        assert_eq!(map.get(&key(1)).unwrap(), Some(0), "the entry never moves");
+        assert!(db.get(marker(0)).unwrap().is_some(), "the first id stays marked");
+        assert_eq!(db.get(marker(1)).unwrap(), None, "the second registration marks nothing");
+        assert_eq!(register(&db, &map, &key(2)), 1, "ids keep increasing past the first");
     }
 
     /// Clones are one storage: interleaved registrations through an original
