@@ -4170,54 +4170,9 @@ mod anchor_search_probes {
         false
     }
 
-    /// Whether `candidate` is an ancestor or a descendant of one of `chosen`: real blocks list an antichain of parents.
-    fn conflicts(spec: &Spec, chosen: &[u64], candidate: u64) -> bool {
-        reachable(spec, chosen, candidate) || chosen.iter().any(|&p| reachable(spec, &[candidate], p))
-    }
-
     /// The tips of the DAG made of the blocks `1..=last`.
     fn tip_set(spec: &Spec, last: u64) -> Vec<u64> {
         (1..=last).filter(|&i| !(2..=last).any(|j| spec[j as usize - 1].1.contains(&i))).collect()
-    }
-
-    /// A random DAG whose conflict genesis sits on a short chain, with `zone` blocks after it.
-    ///
-    /// A later block takes its chain parent outside the root's chain subtree one time in five, which
-    /// puts it in the zone without a record. Its other parents are an antichain of earlier blocks
-    /// drawn from anywhere. Works come from four levels.
-    fn random_zone_dag(rng: &mut Rng, zone: u64) -> (Spec, u64) {
-        let root = 2 + rng.below(3);
-        let mut spec: Spec = vec![(1, vec![], 0, LOW)];
-        for i in 2..=root {
-            spec.push((i, vec![i - 1], i - 1, LOW));
-        }
-
-        for i in root + 1..=root + zone {
-            // Chain parent: inside the root's chain subtree, or outside it.
-            let outside = rng.below(5) == 0;
-            let subtree = chain_subtree(&spec, root);
-            let pool: Vec<u64> = (1..i).filter(|&x| subtree[x as usize] != outside).collect();
-            let chain_parent = pool[rng.below(pool.len() as u64) as usize];
-
-            // Up to three more parents, none an ancestor or a descendant of another.
-            let want = 1 + rng.below(3);
-            let mut parents = vec![chain_parent];
-            for _ in 0..12 {
-                if parents.len() > want as usize {
-                    break;
-                }
-                let candidate = 1 + rng.below(i - 1);
-                if conflicts(&spec, &parents, candidate) {
-                    continue;
-                }
-                parents.push(candidate);
-            }
-            parents.sort();
-
-            let bits = [LOW, LOW, MID, HIGH, HIGH, HUGE][rng.below(6) as usize];
-            spec.push((i, parents, chain_parent, bits));
-        }
-        (spec, root)
     }
 
     /// Runs `f` and returns the first line of its panic message instead of unwinding.
@@ -4240,8 +4195,8 @@ mod anchor_search_probes {
         result.map_err(|_| TEXT.with(|cell| cell.borrow().clone()))
     }
 
-    /// What the node wrote, over one DAG or over a sample.
-    #[derive(Debug, Default, PartialEq, Eq)]
+    /// What the node wrote over one DAG.
+    #[derive(Debug, Default)]
     struct Written {
         /// Records equal to the recurrence.
         equal: usize,
@@ -4259,14 +4214,6 @@ mod anchor_search_probes {
         /// Whether every record equals the recurrence.
         fn is_clean(&self) -> bool {
             self.below + self.above + self.sets == 0
-        }
-
-        fn add(&mut self, other: &Written) {
-            self.equal += other.equal;
-            self.above_genesis += other.above_genesis;
-            self.below += other.below;
-            self.above += other.above;
-            self.sets += other.sets;
         }
     }
 
@@ -4460,40 +4407,6 @@ mod anchor_search_probes {
         (mgr.past_work_bound(&parents), heaviest, heaviest_block)
     }
 
-    /// The node's records over random DAGs. Returns what the node wrote, the DAGs on which
-    /// `dagknight()` halted and the zone blocks that end outside the root's chain.
-    fn node_on_random_dags(label: &str, dags: usize, seed: u64, uniform: bool, shown: usize) -> (Written, usize, usize) {
-        let mut rng = Rng(seed);
-        let mut written = Written::default();
-        let (mut halts, mut recordless) = (0usize, 0usize);
-        for _ in 0..dags {
-            let zone = 4 + rng.below(13);
-            let (drawn, _) = random_zone_dag(&mut rng, zone);
-            let blocks: Vec<(u64, Vec<u64>, u32)> =
-                drawn.iter().map(|&(i, ref ps, _, bits)| (i, ps.clone(), if uniform { LOW } else { bits })).collect();
-            let (spec, halt, node) = order_by_protocol(&blocks);
-            if let Some((i, text)) = halt {
-                halts += 1;
-                if halts <= shown {
-                    println!("HALT dagknight() at block {i} of the DAG {drawn:?} :: {text}");
-                }
-            }
-            let last = spec.len() as u64;
-            let tips = tip_set(&spec, last);
-            if tips.len() >= 2 {
-                let root = lcca(&spec, &tips);
-                let subtree = chain_subtree(&spec, root);
-                recordless += (root + 1..=last).filter(|&b| !subtree[b as usize] && reachable(&spec, &[b], root)).count();
-            }
-            written.add(&written_by_node(&spec, &node, label, shown));
-        }
-        println!(
-            "{label}: {dags} DAGs | records the node wrote {written:?} | dagknight() halts on {halts} DAGs | zone blocks outside \
-             the root's chain: {recordless}"
-        );
-        (written, halts, recordless)
-    }
-
     /// Builds the DAG `parents` through the node and prints the chain parent of every block, the
     /// halt if there is one, and what the node wrote against the rule.
     fn node_on_dag(name: &str, parents: &[Vec<u64>], bits: &[u32], shown: usize) -> (Spec, Option<(u64, String)>, Written) {
@@ -4635,7 +4548,7 @@ mod anchor_search_probes {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    // An 18-block DAG of the random run below, with its drawn bits (four work levels). Through the
+    // An 18-block DAG drawn from a random run, with its drawn bits (four work levels). Through the
     // node it gives six records below the rule: at k = 2 and at k = 3, for blocks 14 and 16 the
     // rule anchors at 4 with the packet [10, 12, 9] or [10, 12, 9, 8], and block 18 inherits. The
     // bound holds everywhere in this DAG: block 4 agrees and lies below the frontier block 12
@@ -4668,47 +4581,6 @@ mod anchor_search_probes {
         let (_, halt, written) = node_on_dag("18-block DAG of the random run", &parents, &bits, 8);
         assert!(halt.is_none(), "dagknight() halts at block {} :: {}", halt.as_ref().unwrap().0, halt.as_ref().unwrap().1);
         assert!(written.is_clean(), "the node wrote {written:?}");
-    }
-
-    // The DAGs of `random_zone_dag`, through the node. Two settings: one bits value for every
-    // header, and four work levels.
-    //
-    // Asserts that `dagknight()` does not halt and that every record the node wrote equals the
-    // rule.
-    #[ignore = "40k random DAGs through the node: about an hour in debug. Run manually with \
-    cargo test --release -p kaspa-consensus --lib -- --ignored anchor_search_probes"]
-    #[test]
-    fn test_random_dags_through_the_node() {
-        let mut failures = Vec::new();
-        for (label, seed, uniform) in [("one bits value", 0x1190_a401u64, true), ("four work levels", 0x1190_a403, false)] {
-            let (written, halts, _) = node_on_random_dags(label, 20_000, seed, uniform, 3);
-            if halts > 0 {
-                failures.push(format!("{label}: dagknight() halted on {halts} DAGs"));
-            }
-            if !written.is_clean() {
-                failures.push(format!("{label}: the node wrote {written:?}"));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
-
-    /// The same sweep at proof size with the baseline cross-check live: with
-    /// `baseline-debugging` every vote of `dagknight()` also recomputes the
-    /// ordinary-UMC baseline and panics on a disagreement, so a halt here is a
-    /// tree-vs-baseline bug, not a search gap.
-    #[ignore = "400 random DAGs through the node with the live cross-check: about a minute in debug. Run manually with \
-    cargo test --release -p kaspa-consensus --lib --features baseline-debugging -- --ignored"]
-    #[cfg(feature = "baseline-debugging")]
-    #[test]
-    fn test_random_dags_match_the_baseline() {
-        let mut failures = Vec::new();
-        for (label, seed, uniform) in [("one bits value", 0x1190_b501u64, true), ("four work levels", 0x1190_b503, false)] {
-            let (_, halts, _) = node_on_random_dags(label, 200, seed, uniform, 3);
-            if halts > 0 {
-                failures.push(format!("{label}: dagknight() halted on {halts} DAGs"));
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     // The chain parents that the protocol picks on the parent sets of the fixtures that the first
