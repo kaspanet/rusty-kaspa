@@ -106,11 +106,11 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         ConflictZoneColoringKey::new(ctx.conflict_genesis, hasher.finalize(), ctx.k, false)
     }
 
-    /// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
+    ////// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
     /// A registration whose publish never committed rebuilds at the id the key already has.
     /// A publish that lost the id to a concurrent vote for the identical view answers from the state that won it.
-    /// Returns the qualification and the root minimum it rests on.
-    fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>) {
+    /// Returns the qualification, the root minimum it rests on, and the state the answer came from.
+    fn decide(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> (bool, Option<SignedWork>, u64) {
         let is_ancestor = |probe: AncestryProbe<'_, Hash>| self.reachability_service.is_dag_ancestor_of(*probe.leaf, *probe.block);
         let tree = &self.store;
         let k = ctx.k;
@@ -122,7 +122,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             // The zone built this exact view before: its published state answers.
             let accepted = tree.qualifies(k, id, self.deficit).expect("content state qualification read failed");
             let minimum = tree.minimum_score(k, id).expect("content state minimum read failed");
-            return (accepted, minimum);
+            return (accepted, minimum, id);
         }
         let committed_key = ConflictZoneColoringKey::new(ctx.conflict_genesis, sp, k, false);
         let committed = tree
@@ -141,7 +141,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             // The subgroup's previous run already carries this vote's arrivals while the view's content key is not registered: the state the entry points at answers, and nothing publishes.
             let accepted = tree.qualifies(k, resume.extends, self.deficit).expect("speculative qualification read failed");
             let minimum = tree.minimum_score(k, resume.extends).expect("speculative minimum read failed");
-            return (accepted, minimum);
+            return (accepted, minimum, resume.extends);
         }
         // A view new to the zone registers its key; the idempotent registration answers a registered-but-unpublished key with the id it already has, so the crash window burns no id.
         let publishes_at = tree.register_version(content_key.clone()).expect("content key registration failed");
@@ -149,7 +149,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let DeltaOutcome { accepted, minimum } = builder.apply_delta(resume.run.iter().copied(), self.deficit);
         let entry = SpeculativeEntry { id: publishes_at, sp, events: events.to_vec() };
         match tree.publish_speculative(k, builder.finish(), &subgroup_key, &entry, publishes_at) {
-            Ok(_) => (accepted, minimum),
+            Ok(_) => (accepted, minimum, publishes_at),
             // A concurrent vote for the identical view won this id's publish: the state it left there is this view's own answer, the identical colored arrival multiset lands on the same scores, so the losing vote answers from it and records its run against it.
             Err(StoreError::KeyAlreadyExists(_)) => {
                 let id = tree
@@ -159,7 +159,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
                 tree.record_speculative(&subgroup_key, &entry).expect("speculative row write failed");
                 let accepted = tree.qualifies(k, id, self.deficit).expect("content state qualification read failed");
                 let minimum = tree.minimum_score(k, id).expect("content state minimum read failed");
-                (accepted, minimum)
+                (accepted, minimum, id)
             }
             Err(error) => panic!("speculative publish failed: {error:?}"),
         }
@@ -202,7 +202,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for TreeUmcVoter<O, R> {
     fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
         let events = self.zone_events(ctx);
-        let (accepted, minimum) = self.decide(ctx, &events);
+        let (accepted, minimum, answered_state) = self.decide(ctx, &events);
         let root_minimum = minimum.unwrap_or_else(SignedWork::zero);
 
         debug!(
@@ -214,7 +214,13 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
             events.len()
         );
 
-        VoteResult { root_minimum, accepted, voting_blocks: events.len() as u64 }
+        VoteResult {
+            root_minimum,
+            accepted,
+            voting_blocks: events.len() as u64,
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+            answered_state: Some(answered_state),
+        }
     }
 }
 

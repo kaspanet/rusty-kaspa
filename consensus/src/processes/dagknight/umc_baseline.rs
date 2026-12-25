@@ -88,7 +88,13 @@ impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVote
         let root_minimum = scores.iter().map(|&(_, score)| score).min().expect("the conflict genesis is always a blue");
 
         let deficit = umc_deficit_work(ctx.k, ctx.conflict_genesis, &self.headers_store);
-        VoteResult { root_minimum, accepted: root_minimum >= -deficit, voting_blocks: (zone.blues.len() + zone.reds.len()) as u64 }
+        VoteResult {
+            root_minimum,
+            accepted: root_minimum >= -deficit,
+            voting_blocks: (zone.blues.len() + zone.reds.len()) as u64,
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+            answered_state: None,
+        }
     }
 }
 
@@ -148,6 +154,8 @@ mod tests {
         assert_eq!(result.root_minimum, Zero::zero(), "root minimum mismatch");
         assert!(result.accepted, "zone should be accepted");
         assert_eq!(result.voting_blocks, 16, "blues 11, 10, 9, 7, 6, 5, 4, 3, 2 + CG + reds 12..17 (gray red 8 excluded)");
+        #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+        assert_eq!(result.answered_state, None, "the baseline computes from scratch and names no answered state");
     }
 
     /// The baseline and the tree voter implement the same ordinary-UMC test: over the fixture zone both must agree on the decision, the root minimum, and every leaf score, the tree from its published states and the baseline from scratch.
