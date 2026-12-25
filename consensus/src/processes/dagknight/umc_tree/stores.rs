@@ -14,6 +14,7 @@
 //! cannot expose a partial state. Anchor entries live in a `VersionMap`
 //! shared with the coloring store; a read refills that map's own cache.
 
+use std::hash::Hash;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
@@ -22,12 +23,12 @@ use parking_lot::Mutex;
 use rocksdb::WriteBatch;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-use super::builder::{OpenTree, TreeBuilder};
 use super::cache::BoundedCache;
 use super::db::DbUmcTreeStore;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, ScoreWire, ValueWire, VersionMetadata};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+use crate::processes::dagknight::{AncestryProbe, OpenTree, TreeBuilder};
 
 /// Entry-count capacities of the facade's caches.
 #[derive(Clone, Copy, Debug)]
@@ -72,14 +73,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         }
     }
 
-    /// Start a working tree in partition `k` from scratch, or extending the
-    /// published state named by `open.extends`, publishing at
-    /// `open.publishes_at`; panics on an unknown anchor version. The builder
-    /// captures `k` and routes every query through it.
-    pub fn begin(&self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
-        TreeBuilder::begin(self, k, open)
-    }
-
     /// Enter a published state into both caches. Eviction is a pure drop
     /// because the database copy is durable.
     fn write_through(&self, k: KType, publish: &PublishedVersion<T, S>) {
@@ -88,6 +81,22 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
             caches.nodes.insert(NodeKey::new(self.db.node_prefix, publish.version, k, coord.h, coord.j), record.clone());
         }
         caches.versions.insert(VersionKey::new(self.db.version_prefix, publish.version, k), publish.metadata.clone());
+    }
+}
+
+impl<T: Clone + Eq + Hash + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
+    /// Start a working tree in partition `k` from scratch, or extending the
+    /// published state named by `open.extends`, publishing at
+    /// `open.publishes_at` and consulting `is_ancestor` for chain navigation;
+    /// panics on an unknown anchor version. The builder captures `k` and
+    /// routes every query through it.
+    pub fn begin<'a>(
+        &'a self,
+        k: KType,
+        open: OpenTree,
+        is_ancestor: impl Fn(AncestryProbe<'_, T>) -> bool + 'a,
+    ) -> TreeBuilder<'a, T, S, Self> {
+        TreeBuilder::begin(self, k, open, is_ancestor)
     }
 }
 
@@ -146,6 +155,7 @@ mod tests {
     use super::super::records::LeafScore;
     use super::super::records::NodeCoord;
     use super::super::test_support::{AnchorInput, anchor_key, register};
+    use crate::processes::dagknight::AppendableSegmentTreeApi;
 
     type Facade = UmcTreeStores<u64, i64>;
 
@@ -160,10 +170,12 @@ mod tests {
         Facade::new(db, map, Capacities { nodes, metadata })
     }
 
-    /// Open a builder at a freshly allocated unanchored id.
+    /// Open a builder at a freshly allocated unanchored id, with the empty
+    /// ancestry: no leaf is an ancestor of anything, so every appended leaf
+    /// starts a fresh chain. These tests exercise storage, not scoring.
     fn begin_fresh<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, extends: Option<u64>) -> TreeBuilder<'_, u64, i64, St> {
         let publishes_at = store.allocate().unwrap();
-        TreeBuilder::begin(store, k, OpenTree { extends, publishes_at })
+        TreeBuilder::begin(store, k, OpenTree { extends, publishes_at }, |_: AncestryProbe<'_, u64>| false)
     }
 
     /// Publish one version anchoring at `anchor` and appending the new leaves
@@ -517,8 +529,10 @@ mod tests {
             let oracle_publishes_at = oracle.register_version(key.clone()).unwrap();
             assert_eq!(publishes_at, oracle_publishes_at, "both stores registered the same id");
             let (version, oracle_version) = {
-                let mut b = stores.begin(2, OpenTree { extends: anchor, publishes_at });
-                let mut oracle_builder = oracle.begin(2, OpenTree { extends: anchor, publishes_at: oracle_publishes_at });
+                let mut b = stores.begin(2, OpenTree { extends: anchor, publishes_at }, |_: AncestryProbe<'_, u64>| false);
+                let mut oracle_builder =
+                    oracle
+                        .begin(2, OpenTree { extends: anchor, publishes_at: oracle_publishes_at }, |_: AncestryProbe<'_, u64>| false);
                 for _op in 0..(1 + rng.below(6)) {
                     let leaves = b.blue_count();
                     match rng.below(4) {
@@ -692,7 +706,7 @@ mod tests {
         assert!(old_id < mid_id && mid_id < new_id);
 
         let publish_leaf = |publishes_at: u64, leaf: u64| {
-            let mut b = stores.begin(0, OpenTree { extends: None, publishes_at });
+            let mut b = stores.begin(0, OpenTree { extends: None, publishes_at }, |_: AncestryProbe<'_, u64>| false);
             b.append_leaf(leaf);
             b.publish().unwrap()
         };

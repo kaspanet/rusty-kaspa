@@ -2,6 +2,7 @@
 //! the database level keys records.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kaspa_consensus_core::KType;
@@ -10,11 +11,11 @@ use kaspa_database::registry::DatabaseStorePrefixes;
 use parking_lot::Mutex;
 
 use super::api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-use super::builder::{OpenTree, TreeBuilder};
 use super::cache::BoundedCache;
 use super::keys::{NodeKey, VersionKey};
 use super::records::{NodeRecord, NodeRef, Score, VersionMetadata};
 use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+use crate::processes::dagknight::{AncestryProbe, OpenTree, TreeBuilder};
 
 /// Exact unbounded in-memory store, keyed as the database level keys records.
 ///
@@ -48,16 +49,24 @@ impl<T: Clone, S: Score> MemoryUmcTreeStore<T, S> {
         Self::default()
     }
 
-    /// Start a working tree in partition `k` from scratch, or extending the
-    /// published state named by `open.extends`, publishing at
-    /// `open.publishes_at`; panics on an unknown anchor version.
-    pub fn begin(&self, k: KType, open: OpenTree) -> TreeBuilder<'_, T, S, Self> {
-        TreeBuilder::begin(self, k, open)
-    }
-
     /// The next id off the store's own id space.
     fn next_id(&self) -> u64 {
         self.next_version_id.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl<T: Clone + Eq + Hash, S: Score> MemoryUmcTreeStore<T, S> {
+    /// Start a working tree in partition `k` from scratch, or extending the
+    /// published state named by `open.extends`, publishing at
+    /// `open.publishes_at` and consulting `is_ancestor` for chain navigation;
+    /// panics on an unknown anchor version.
+    pub fn begin<'a>(
+        &'a self,
+        k: KType,
+        open: OpenTree,
+        is_ancestor: impl Fn(AncestryProbe<'_, T>) -> bool + 'a,
+    ) -> TreeBuilder<'a, T, S, Self> {
+        TreeBuilder::begin(self, k, open, is_ancestor)
     }
 }
 
@@ -114,6 +123,7 @@ mod tests {
     use kaspa_database::prelude::StoreError;
 
     use super::super::test_support::{AnchorInput, anchor_key, register};
+    use crate::processes::dagknight::AppendableSegmentTreeApi;
 
     /// The memory store keeps the first registration of a key: registering it
     /// again returns the same id without burning a new one, the state publishes
@@ -131,7 +141,7 @@ mod tests {
         // The edge guard: a second state built at the same id is refused. It
         // extends nothing: an id is single-use, so no real flow extends and
         // publishes at one id.
-        let mut b = store.begin(0, OpenTree { extends: None, publishes_at: registered });
+        let mut b = store.begin(0, OpenTree { extends: None, publishes_at: registered }, |_: AncestryProbe<'_, u64>| false);
         b.append_leaf(7);
         let error = b.publish().unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));

@@ -19,7 +19,6 @@
 //! `S`; the Dagknight UMC instantiates `T = Hash` and `S = SignedWork`.
 
 mod api;
-mod builder;
 mod cache;
 mod db;
 mod keys;
@@ -29,7 +28,6 @@ mod records;
 mod stores;
 
 pub use api::{PublishedVersion, UmcTreeStore, UmcTreeStoreReader};
-pub use builder::{AncestryProbe, Arrival, DeltaOutcome, OpenTree, TreeBuilder};
 pub use db::DbUmcTreeStore;
 pub use keys::{NodeKey, VersionKey};
 #[cfg(test)]
@@ -37,6 +35,7 @@ pub use mem::MemoryUmcTreeStore;
 #[cfg(test)]
 pub use records::collect_scores;
 pub use records::{LeafScore, NodeCoord, NodeRecord, NodeRef, Score, ScoreWire, SignedWorkWire, ValueWire, VersionMetadata};
+pub(crate) use records::{bounds, child_of, min_opt};
 pub use stores::{Capacities, UmcTreeStores};
 
 /// Test helpers for anchored states: the zone and block an anchor key names, the
@@ -47,8 +46,9 @@ pub(crate) mod test_support {
     use kaspa_database::prelude::StoreResult;
     use kaspa_hashes::Hash;
 
-    use super::{OpenTree, TreeBuilder, UmcTreeStore};
+    use super::UmcTreeStore;
     use crate::model::stores::conflict_zone_coloring::ConflictZoneColoringKey;
+    use crate::processes::dagknight::{AncestryProbe, AppendableSegmentTreeApi, OpenTree, TreeBuilder};
 
     /// The zone and the block an anchor key names, as `u64` words.
     pub(crate) struct AnchorInput {
@@ -67,10 +67,11 @@ pub(crate) mod test_support {
 
     /// Publish, from scratch in partition `k`, the one-leaf state a builder
     /// writes for a tree's first leaf (of value `0`) under `anchor`: register
-    /// the key and publish at its id; returns that id.
+    /// the key and publish at its id; returns that id. The first leaf into an
+    /// empty tree consults no ancestry, so the oracle's answers never matter.
     pub(crate) fn register<St: UmcTreeStore<u64, i64>>(store: &St, k: KType, anchor: ConflictZoneColoringKey) -> StoreResult<u64> {
         let publishes_at = store.register_version(anchor)?;
-        let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at });
+        let mut builder = TreeBuilder::begin(store, k, OpenTree { extends: None, publishes_at }, |_: AncestryProbe<'_, u64>| false);
         builder.append_leaf(0);
         builder.publish()
     }
