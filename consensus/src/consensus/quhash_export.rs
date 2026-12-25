@@ -18,7 +18,7 @@ const UTXO_BATCH_SIZE: usize = 1000;
 impl Consensus {
     /// Guard one local read. Neither a pruning lock nor a DB iterator may survive into a send callback.
     fn read_quhash_export<T>(&self, expected_pp: Hash, read: impl FnOnce(&PruningMetaStores) -> StoreResult<T>) -> ConsensusResult<T> {
-        if self.config.block_version() != BLOCK_VERSION_PQ {
+        if self.config.block_version() < BLOCK_VERSION_PQ {
             return Err(ConsensusError::General("QuHash range requested on a MuHash network"));
         }
 

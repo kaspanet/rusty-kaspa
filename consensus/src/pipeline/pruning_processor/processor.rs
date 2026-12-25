@@ -34,7 +34,7 @@ use kaspa_consensus_core::{
     blockhash::ORIGIN,
     blockstatus::BlockStatus::StatusHeaderOnly,
     config::Config,
-    constants::{BLOCK_VERSION, BLOCK_VERSION_PQ},
+    constants::BLOCK_VERSION_PQ,
     network::NetworkType,
     pruning::{PruningPointProof, PruningPointTrustedData},
     trusted::ExternalGhostdagData,
@@ -272,7 +272,7 @@ impl PruningProcessor {
 
         if self.config.enable_sanity_checks {
             let net = self.config.net;
-            if self.config.block_version() == BLOCK_VERSION {
+            if self.config.block_version() < BLOCK_VERSION_PQ {
                 info!("Performing a sanity check that the new UTXO set has the expected UTXO commitment");
                 self.assert_utxo_commitment(new_pruning_point);
             } else if matches!(
@@ -493,7 +493,7 @@ impl PruningProcessor {
 
             // Keep the retention root's entire head frame, even if its cursor skips a prefix.
             // Catch-up may choose a retention root before the imported point with only a header.
-            let active_frame_write = if self.config.block_version() == BLOCK_VERSION_PQ
+            let active_frame_write = if self.config.block_version() >= BLOCK_VERSION_PQ
                 && let Some(cursor) = self.block_queue_store.block_cursor(retention_period_root).optional().unwrap()
             {
                 let first_seq = cursor.first_seq();
@@ -562,7 +562,7 @@ impl PruningProcessor {
 
                 // Prune data related to block bodies and UTXO state
                 // TODO(QuHash): Prune both stores for blocks in the migration period.
-                if self.config.block_version() == BLOCK_VERSION_PQ {
+                if self.config.block_version() >= BLOCK_VERSION_PQ {
                     self.block_queue_store.delete_batch(&mut batch, current).unwrap();
                 } else {
                     self.utxo_multisets_store.delete_batch(&mut batch, current).unwrap();

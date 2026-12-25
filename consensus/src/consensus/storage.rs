@@ -225,7 +225,7 @@ impl ConsensusStorage {
         let acceptance_data_store = Arc::new(DbAcceptanceDataStore::new(db.clone(), acceptance_data_builder.build()));
 
         // QuHash. Avoid preallocating unused caches on MuHash networks.
-        let quhash = params.block_version() == BLOCK_VERSION_PQ;
+        let quhash = params.block_version() >= BLOCK_VERSION_PQ;
         let queue_cache = |builder: &PolicyBuilder| if quhash { builder.build() } else { CachePolicy::Empty };
         let block_queue_store = Arc::new(BlockQueueStore::new(db.clone(), queue_cache(&block_data_builder)));
         let frame_data_store = Arc::new(FrameDataStore::new(db.clone(), queue_cache(&frame_data_builder)));

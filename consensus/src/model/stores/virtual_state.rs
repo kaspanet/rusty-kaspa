@@ -40,7 +40,7 @@ pub enum UtxoCommitment {
 
 impl UtxoCommitment {
     pub fn genesis(block_version: u16) -> Self {
-        if block_version == BLOCK_VERSION_PQ { Self::QuHash(Cursor::initial().commitment()) } else { Self::MuHash(MuHash::new()) }
+        if block_version >= BLOCK_VERSION_PQ { Self::QuHash(Cursor::initial().commitment()) } else { Self::MuHash(MuHash::new()) }
     }
 
     pub fn hash(&self) -> Hash {
@@ -337,7 +337,7 @@ impl VirtualStores {
     }
 
     pub fn new(db: Arc<DB>, lkg_virtual_state: LkgVirtualState, utxoset_cache_policy: CachePolicy, block_version: u16) -> Self {
-        let quhash = block_version == BLOCK_VERSION_PQ;
+        let quhash = block_version >= BLOCK_VERSION_PQ;
         let state = DbVirtualStateStore::open(db.clone(), lkg_virtual_state, quhash);
         if quhash {
             assert!(db.cf_handle(SpendSetStore::CF_NAME).is_some(), "missing QuHash spend set column family");

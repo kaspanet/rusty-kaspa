@@ -580,7 +580,7 @@ impl VirtualStateProcessor {
         pov_daa_score: u64,
     ) -> CommitmentUpdate {
         let selected_parent = ctx.selected_parent();
-        if block_version == BLOCK_VERSION_PQ {
+        if block_version >= BLOCK_VERSION_PQ {
             let cursor = self.block_queue_store.block_cursor(selected_parent).unwrap();
             let events = self.calculate_quhash_events(ctx, selected_parent_utxo_view, pov_daa_score);
             let active = self.active_frame_store.read();
@@ -1644,7 +1644,7 @@ impl VirtualStateProcessor {
 
     /// Finalizes the pruning point utxoset state and imports the pruning point utxoset *to* virtual utxoset
     pub fn import_pruning_point_utxo_set(&self, new_pruning_point: Hash, imported_utxo_multiset: MuHash) -> PruningImportResult<()> {
-        if self.block_version == BLOCK_VERSION_PQ {
+        if self.block_version >= BLOCK_VERSION_PQ {
             return Err(PruningImportError::InvalidQuHash("pruning-point import requires a verified queue"));
         }
         self.install_pruning_point_utxo_set(new_pruning_point, Some(imported_utxo_multiset))
@@ -1653,7 +1653,7 @@ impl VirtualStateProcessor {
     /// The verified queue and its sink indexes must already be in place. The caller
     /// retains import ownership and publishes stability after virtual is durable.
     pub(crate) fn import_quhash_pruning_point(&self, new_pruning_point: Hash) -> PruningImportResult<()> {
-        debug_assert_eq!(self.block_version, BLOCK_VERSION_PQ);
+        debug_assert!(self.block_version >= BLOCK_VERSION_PQ);
         self.install_pruning_point_utxo_set(new_pruning_point, None)
     }
 

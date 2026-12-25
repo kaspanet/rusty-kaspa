@@ -180,7 +180,7 @@ struct Import {
 }
 
 pub(super) fn open(consensus: &Consensus, point: Hash) -> PruningImportResult<Box<dyn QuHashImport>> {
-    if consensus.config.block_version() != BLOCK_VERSION_PQ {
+    if consensus.config.block_version() < BLOCK_VERSION_PQ {
         return Err(InvalidQuHash("QuHash import on a MuHash network"));
     }
     let lease = consensus.quhash_import_lock.clone().try_lock_owned().map_err(|_| InvalidQuHash("another import is active"))?;

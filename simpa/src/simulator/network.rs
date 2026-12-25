@@ -101,7 +101,7 @@ impl KaspaNetworkSimulator {
             if let Some(rocksdb_mem_budget) = rocksdb_mem_budget {
                 builder = builder.with_mem_budget(rocksdb_mem_budget);
             }
-            if self.config.block_version() == BLOCK_VERSION_PQ {
+            if self.config.block_version() >= BLOCK_VERSION_PQ {
                 builder = configure_consensus_db(builder, true);
             }
             let (lifetime, db) = match (i == 0, &self.output_dir, rocksdb_stats, rocksdb_stats_period_sec) {

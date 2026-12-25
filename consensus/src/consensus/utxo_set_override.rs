@@ -25,7 +25,7 @@ mod utxo_set_override_inner {
     }
 
     pub fn set_genesis_utxo_commitment_from_config(config: &mut Config) {
-        config.params.genesis.utxo_commitment = if config.block_version() == BLOCK_VERSION_PQ {
+        config.params.genesis.utxo_commitment = if config.block_version() >= BLOCK_VERSION_PQ {
             genesis_queue(&config.initial_utxo_set).cursor.commitment()
         } else {
             let mut genesis_multiset = MuHash::new();
@@ -43,7 +43,7 @@ mod utxo_set_override_inner {
             return;
         }
         let utxo_slice = &initial_utxo_set.iter().map(|(op, entry)| (*op, entry.clone())).collect_vec()[..];
-        if consensus.config.block_version() == BLOCK_VERSION_PQ {
+        if consensus.config.block_version() >= BLOCK_VERSION_PQ {
             super::seed_quhash_genesis(&consensus, utxo_slice, genesis_queue(initial_utxo_set));
         } else {
             let mut genesis_multiset = MuHash::new();
