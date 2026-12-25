@@ -1015,6 +1015,12 @@ mod tests {
             move |AncestryProbe { leaf, block }| self.is_ancestor(*leaf, *block)
         }
 
+        /// Ancestry closure answering reflexively, the way the production
+        /// reachability service does: every block counts as its own ancestor.
+        fn reflexive_probe(&self) -> impl Fn(AncestryProbe<'_, u64>) -> bool + '_ {
+            move |AncestryProbe { leaf, block }| *leaf == *block || self.is_ancestor(*leaf, *block)
+        }
+
         /// Ancestry closure that records each `(leaf, block)` pair it is asked into `queries`,
         /// then answers through the oracle.
         fn recording_probe<'a>(&'a self, queries: &'a RefCell<Vec<(u64, u64)>>) -> impl Fn(AncestryProbe<'_, u64>) -> bool + 'a {
@@ -1024,12 +1030,14 @@ mod tests {
             }
         }
 
-        /// Blue leaves in arrival order, each scored by the signed work of its
-        /// strict descendants.
+        /// Blue leaves in first-arrival order, one per distinct value, each
+        /// scored by the signed work of its strict descendants: one
+        /// contribution per event occurrence, none from the leaf's own value.
         fn scores(&self, events: &[Arrival<u64, i64>]) -> Vec<LeafScore<u64, i64>> {
+            let mut seen = BTreeSet::new();
             events
                 .iter()
-                .filter(|e| e.blue)
+                .filter(|e| e.blue && seen.insert(e.block))
                 .map(|e| LeafScore {
                     value: e.block,
                     score: events
@@ -1123,9 +1131,10 @@ mod tests {
     }
 
     /// Randomized batches and forks across fixed seeds and k values, with every
-    /// block carrying its own nonzero work: every intermediate working tree and
-    /// every published history matches direct descendant-work sums in scores,
-    /// minimum, and qualification.
+    /// block carrying its own nonzero work and arrivals drawn freely: blue sets
+    /// of any shape, duplicate winners and double classifications included.
+    /// Every intermediate working tree and every published history matches
+    /// direct descendant-work sums in scores, minimum, and qualification.
     #[test]
     fn randomized_batches_and_forks_match_direct_scores() {
         for &k in &[0u16, 1, 3, 8] {
@@ -1144,9 +1153,12 @@ mod tests {
                     let mut b = begin_fresh(&store, k, anchor);
                     check_builder(&b, &oracle, &events);
                     for _ in 0..rng.gen_range(0..=7) {
-                        let block = oracle.next_id();
                         let visible: Vec<u64> = events.iter().map(|e| e.block).collect();
-                        let parents: Vec<u64> = if visible.is_empty() {
+                        // Re-firing an existing block draws a duplicate winner
+                        // or a double classification; its ancestry is fixed.
+                        let refire = !visible.is_empty() && rng.gen_bool(0.25);
+                        let block = if refire { visible[rng.gen_range(0..visible.len())] } else { oracle.next_id() };
+                        let parents: Vec<u64> = if refire || visible.is_empty() {
                             Vec::new()
                         } else if rng.gen_bool(0.35) {
                             visible[visible.len().saturating_sub(6)..].to_vec()
@@ -1155,9 +1167,11 @@ mod tests {
                             let count = rng.gen_range(1..=pool.len().min(3));
                             pool.choose_multiple(&mut rng, count).copied().collect()
                         };
-                        oracle.add(&parents);
+                        if !refire {
+                            oracle.add(&parents);
+                        }
                         let work = rng.gen_range(1..=9i64);
-                        let blue = rng.gen_bool(0.7) && oracle.may_add_blue(&events, block, k);
+                        let blue = rng.gen_bool(0.7);
                         let deficit = rng.gen_range(0..=10i64);
                         process_weighted(&mut b, &oracle, &mut events, event(block, blue, work), deficit, &oracle.probe());
                     }
@@ -1212,6 +1226,58 @@ mod tests {
         assert_eq!(b.scores(), leaf_scores(&[(6, 0)]));
         let version = b.publish().unwrap();
         check_published(&store, 0, version, &oracle, &events);
+    }
+
+    /// A duplicate blue winner keeps one leaf: its second arrival pays its
+    /// strict ancestors once more, and its own leaf gains nothing either time.
+    #[test]
+    fn duplicate_blue_winner_keeps_one_leaf() {
+        let oracle = DagOracle::default();
+        oracle.add(&[]);
+        oracle.add(&[0]);
+        let probe = oracle.reflexive_probe();
+        let store = Store::new();
+        let mut events = Vec::new();
+        let mut b = begin_fresh(&store, 0, None);
+        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0, &probe);
+        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0, &probe);
+        // Block 1 wins a second packet: its work reaches its ancestor per
+        // occurrence, while the winner never leafs twice and never pays itself.
+        process_weighted(&mut b, &oracle, &mut events, event(1, true, 7), 0, &probe);
+        assert_eq!(b.scores(), leaf_scores(&[(0, 15), (1, 0)]));
+    }
+
+    /// A block blue in one coloring and red in a later one keeps its single
+    /// leaf: its own red never hits it, and its ancestors lose the work once.
+    #[test]
+    fn recolored_block_never_hits_its_own_leaf() {
+        let oracle = DagOracle::default();
+        oracle.add(&[]);
+        oracle.add(&[0]);
+        let probe = oracle.reflexive_probe();
+        let store = Store::new();
+        let mut events = Vec::new();
+        let mut b = begin_fresh(&store, 0, None);
+        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0, &probe);
+        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0, &probe);
+        process_weighted(&mut b, &oracle, &mut events, event(1, false, 4), 0, &probe);
+        assert_eq!(b.scores(), leaf_scores(&[(0, 4), (1, 0)]));
+    }
+
+    /// Two DAG-incomparable winners: the later winner's work never reaches the
+    /// earlier winner's leaf, and the empty k-partition answers exactly.
+    #[test]
+    fn incomparable_winners_never_pay_each_other() {
+        let oracle = DagOracle::default();
+        oracle.add(&[]);
+        oracle.add(&[]);
+        let probe = oracle.reflexive_probe();
+        let store = Store::new();
+        let mut events = Vec::new();
+        let mut b = begin_fresh(&store, 0, None);
+        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0, &probe);
+        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0, &probe);
+        assert_eq!(b.scores(), leaf_scores(&[(0, 0), (1, 0)]));
     }
 
     /// A blue arrival finds its nonancestor holes by scanning only the bounded
