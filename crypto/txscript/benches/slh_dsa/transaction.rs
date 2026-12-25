@@ -7,7 +7,7 @@ use kaspa_consensus_core::{
     config::params::MAINNET_PARAMS,
     constants::SOMPI_PER_KASPA,
     hashing::sighash::SigHashReusedValuesUnsync,
-    mass::{ComputeBudget, GRAMS_PER_COMPUTE_BUDGET_UNIT, MassCalculator, SCRIPT_UNITS_PER_GRAM, ScriptUnits},
+    mass::{ComputeBudget, MassCalculator, SCRIPT_UNITS_PER_GRAM, ScriptUnits},
     tx::{
         PopulatedTransaction, ScriptPublicKey, ScriptPublicKeyVersion, Transaction, TransactionId, TransactionInput,
         TransactionOutpoint, TransactionOutput, UtxoEntry, VerifiableTransaction,
@@ -197,21 +197,17 @@ fn bench_parameter_set<P: ParameterSet>(
     let cache = Cache::new(0);
     let benchmark = format!("max_compute_mass_{tag:?}").to_ascii_lowercase();
     let tag = tag as i64;
-    // One transaction can use the entire block's compute mass. Coinbase adds no mass.
+    // Pack as many checks as possible into one transaction under the block mass limits.
     for (name, workload) in [
         ("single_input", single_input(tag, operands, &calculator)),
         ("shared_payload", many_inputs(tag, operands, SharedData::Payload, &calculator)),
         ("shared_spent_output", many_inputs(tag, operands, SharedData::SpentOutput, &calculator)),
     ] {
         let Workload { mut tx, entries, checks, expected_units } = workload;
-        // Commit any remaining whole budget units after maximizing the number of checks.
-        let remaining = limits.compute - calculator.calc_non_contextual_masses(&tx).compute_mass;
-        let last = tx.inputs.last_mut().unwrap();
-        let extra = u16::try_from(remaining / GRAMS_PER_COMPUTE_BUDGET_UNIT).unwrap();
-        last.compute_commit = ComputeBudget(last.compute_commit.compute_budget().unwrap() + extra).into();
         tx.finalize();
         let masses = calculator.calc_non_contextual_masses(&tx);
-        assert!(masses.compute_mass <= limits.compute && limits.compute - masses.compute_mass < GRAMS_PER_COMPUTE_BUDGET_UNIT);
+        assert!(masses.compute_mass <= limits.compute);
+        let remaining_compute_mass = limits.compute - masses.compute_mass;
         assert!(masses.transient_mass <= limits.transient);
         let populated = PopulatedTransaction::new(&tx, entries);
         let storage = calculator.calc_contextual_masses(&populated).unwrap().storage_mass;
@@ -220,7 +216,7 @@ fn bench_parameter_set<P: ParameterSet>(
         let used = execute(&populated, &cache);
         assert_eq!(used, expected_units);
         eprintln!(
-            "{} | {name} | {checks} checks | inputs={} | compute mass={} | script units={}",
+            "{} | {name} | {checks} checks | inputs={} | compute mass={} | remaining compute mass={remaining_compute_mass} | script units={}",
             P::NAME,
             tx.inputs.len(),
             masses.compute_mass,
@@ -245,7 +241,7 @@ pub(super) fn bench_max_compute_mass(c: &mut Criterion) {
 
     // For each tag, sign [byte; 32] for all 256 bytes with the seeds above. The last
     // argument is the lowest byte maximizing the total WOTS+ chain steps during
-    // verification. These were counted offline so each benchmark signs only once.
+    // verification. Regenerate these fixtures with `python3 crypto/txscript/benches/slh_dsa/generate_fixtures.py`.
     bench_tag!(Sha2_128s, 16, 0x00); // 2,160 steps
     bench_tag!(Shake128s, 16, 0x39); // 2,070 steps
     bench_tag!(Sha2_128f, 16, 0x91); // 6,210 steps
