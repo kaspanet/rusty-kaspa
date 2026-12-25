@@ -338,7 +338,7 @@ pub mod test_fixtures {
         }
 
         /// The subgroup's next chain ancestor above the conflict genesis: the
-        /// side's identity in the speculative key.
+        /// subgroup's identity in the speculative key.
         pub fn nca(&self) -> Hash {
             self.reachability.get_next_chain_ancestor(self.subgroup[0], self.conflict_genesis)
         }
@@ -628,8 +628,8 @@ mod tree_voter_tests {
 
         let content_key = voter.content_key(&fixture.context(), &fixture.virtual_arrivals());
         let id = rig.tree_store.resolve_anchor(&content_key).unwrap().expect("the vote registered the view's content key");
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the vote published the side's entry");
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the vote published the subgroup's entry");
         assert_eq!(id, entry.id, "the content key names the one state the view published");
         assert!(rig.tree_store.metadata(fixture.k, id).unwrap().is_some(), "the content key's state is published");
     }
@@ -665,12 +665,12 @@ mod tree_voter_tests {
         assert_eq!(result, clean_result, "the rebuild answers like a clean build");
         assert_eq!(rig.tree_store.resolve_anchor(&content_key).unwrap(), Some(registered), "the vote rebuilt at the registered id");
         assert!(rig.tree_store.metadata(fixture.k, registered).unwrap().is_some(), "the rebuild published at the registered id");
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the rebuild published the side's entry");
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the rebuild published the subgroup's entry");
         assert_eq!(entry.id, registered, "the entry names the registered id");
     }
 
-    /// Two processors of one consensus can vote the identical view concurrently: both resolve the view's content key as a miss, both register it, and the first publish at the registered id wins. The losing vote must answer from the winner's published state, the same view's answer by the content key's own semantics, and leave the side's row naming it.
+    /// Two processors of one consensus can vote the identical view concurrently: both resolve the view's content key as a miss, both register it, and the first publish at the registered id wins. The losing vote must answer from the winner's published state, the same view's answer by the content key's own semantics, and leave the subgroup's row naming it.
     #[test]
     fn tree_vote_answers_from_a_concurrently_published_twin_of_its_view() {
         let fixture = Fixture::new();
@@ -719,16 +719,16 @@ mod tree_voter_tests {
             Some(twin_id),
             "the vote's registration bound the view's content key to the winner's id"
         );
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the vote left the side's row");
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the vote left the subgroup's row");
         assert_eq!(entry.id, twin_id, "the row names the state that answered");
         assert_eq!(entry.sp, fixture.virtual_cd.selected_anchor, "the row names the run's selected parent");
         assert_eq!(entry.events.len() as u64, result.voting_blocks, "the row carries the vote's whole run");
     }
 
-    /// A vote whose run the side's entry already carries while the view's content key resolves to nothing answers from the entry's state and publishes nothing: the side's head stands, the key stays unregistered, and the answer equals the earlier vote's answer.
+    /// A vote whose run the subgroup's entry already carries while the view's content key resolves to nothing answers from the entry's state and publishes nothing: the subgroup's head stands, the key stays unregistered, and the answer equals the earlier vote's answer.
     #[test]
-    fn tree_vote_answers_from_the_sides_entry_when_the_content_key_resolves_to_nothing() {
+    fn tree_vote_answers_from_the_subgroup_entry_when_the_content_key_resolves_to_nothing() {
         let fixture = Fixture::new();
         let (_lt, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let versions = VersionMap::new(db.clone(), VersionNamespaces::CONFLICT_ZONES, 16);
@@ -749,13 +749,13 @@ mod tree_voter_tests {
         }
 
         let first = voter.vote(&fixture.context());
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let head = tree.speculative_entry(&side).unwrap().expect("the vote published the side's run").id;
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let head = tree.speculative_entry(&subgroup_key).unwrap().expect("the vote published the subgroup's run").id;
         let content_key = voter.content_key(&fixture.context(), &fixture.virtual_arrivals());
         assert_eq!(tree.resolve_anchor(&content_key).unwrap(), Some(head), "the vote registered the view's content key");
         assert_eq!(count_prefixed(&db, &index), 1, "one speculative state stands");
 
-        // The registration leaves while the side's run stands.
+        // The registration leaves while the subgroup's run stands.
         let mut batch = WriteBatch::default();
         BatchDbWriter::new(&mut batch).delete(DbKey::new(&[VersionNamespaces::CONFLICT_ZONES.entries], content_key.as_ref())).unwrap();
         db.write(batch).unwrap();
@@ -765,7 +765,7 @@ mod tree_voter_tests {
         let second = voter.vote(&fixture.context());
 
         assert_eq!(second, first, "the entry's state answers like the vote that built the run");
-        assert_eq!(tree.speculative_entry(&side).unwrap().expect("the row stands").id, head, "nothing published");
+        assert_eq!(tree.speculative_entry(&subgroup_key).unwrap().expect("the row stands").id, head, "nothing published");
         assert_eq!(count_prefixed(&db, &index), 1, "no second existence key");
         assert_eq!(tree.resolve_anchor(&content_key).unwrap(), None, "the vote registered no key");
     }
@@ -808,7 +808,7 @@ mod tree_voter_tests {
         assert_eq!(second.root_minimum, rebuilt.root_minimum, "the extension equals the from-scratch rebuild");
         assert_eq!(second.accepted, rebuilt.accepted, "the extension decides like the rebuild");
         assert_eq!(second.voting_blocks, first.voting_blocks + 1, "the grown run votes one more arrival");
-        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the subgroup published its run");
         assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
         assert_eq!(
             anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
@@ -818,7 +818,7 @@ mod tree_voter_tests {
     }
 
     /// A new arrival that is an ancestor of one already applied is not an
-    /// extension. A block that was gray for the previous vote (own side, so
+    /// extension. A block that was gray for the previous vote (own subgroup, so
     /// never an event) turns blue while a foreign red descending from it stays
     /// in the mergeset: applying that blue after the red would lose the red's
     /// vote on it. The vote rebuilds on the committed state, equals a vote that
@@ -835,7 +835,7 @@ mod tree_voter_tests {
         fixture.add_block(red_above_it, &[gray_turned_blue, red17], red17);
         let mut reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().collect();
         reds.extend([gray_turned_blue, red_above_it]);
-        // Vote 1: the chain child of the tip is gray for this side; the red above it is foreign.
+        // Vote 1: the chain child of the tip is gray for this subgroup; the red above it is foreign.
         let first_cd = Arc::new(make_cd(tip, vec![tip], reds.clone(), 0));
         // Vote 2, same selected parent: the former gray is blue now, the red above it still foreign.
         let reds_now: Vec<Hash> = reds.iter().copied().filter(|red| *red != gray_turned_blue).collect();
@@ -860,8 +860,8 @@ mod tree_voter_tests {
         voter.vote(&first_ctx);
         let second = voter.vote(&second_ctx);
 
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the side published its run");
+        let subgroup_key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&subgroup_key).unwrap().expect("the subgroup published its run");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, entry.id),
             Some(rig.state_ids[&tip]),
@@ -906,7 +906,7 @@ mod tree_voter_tests {
         voter.vote(&blue_first_ctx);
         let second = voter.vote(&original);
         let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the subgroup published its run");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, entry.id),
             Some(rig.state_ids[&fixture.virtual_cd.selected_anchor]),
@@ -918,7 +918,7 @@ mod tree_voter_tests {
         assert_eq!(second, fresh.vote(&original), "the rebuilt vote equals a vote that never saw the other run");
     }
 
-    /// Every speculative state a zone ever published leaves with the zone, replaced runs included. Two runs for one side (the selected parent moves away, so the first run is replaced) and a repeat of the first view answered from its content key; the zone prune through the DagKnight stores leaves no record, metadata, marker, side row or existence key of any of them, and the views' content keys leave with the committed registrations.
+    /// Every speculative state a zone ever published leaves with the zone, replaced runs included. Two runs for one subgroup (the selected parent moves away, so the first run is replaced) and a repeat of the first view answered from its content key; the zone prune through the DagKnight stores leaves no record, metadata, marker, subgroup row or existence key of any of them, and the views' content keys leave with the committed registrations.
     #[test]
     fn replaced_runs_leave_with_the_zone() {
         let fixture = Fixture::new();
@@ -945,7 +945,7 @@ mod tree_voter_tests {
             tree.clone(),
             umc_deficit_work(k, root, &fixture.headers),
         );
-        let side = SpeculativeKey::new(root, k, fixture.nca());
+        let subgroup_key = SpeculativeKey::new(root, k, fixture.nca());
         let moved: Hash = 10_u64.into();
         let other_virtual = Arc::new(make_cd(moved, vec![moved], fixture.virtual_cd.reds.iter().copied().collect(), 0));
         let other_ctx = UmcVotingContext {
@@ -957,14 +957,18 @@ mod tree_voter_tests {
         };
 
         let run_1 = voter.vote(&fixture.context());
-        let head_1 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        let head_1 = tree.speculative_entry(&subgroup_key).unwrap().unwrap().id;
         voter.vote(&other_ctx);
-        let head_2 = tree.speculative_entry(&side).unwrap().unwrap().id;
+        let head_2 = tree.speculative_entry(&subgroup_key).unwrap().unwrap().id;
         assert!(head_1 < head_2, "the moved selected parent takes a fresh id");
         // Back on the first selected parent: the view's content key already resolved, so the vote answers from its published state and publishes nothing new.
         let run_3 = voter.vote(&fixture.context());
         assert_eq!(run_3, run_1, "the third vote lands where the first did");
-        assert_eq!(tree.speculative_entry(&side).unwrap().unwrap().id, head_2, "the hit leaves the side's latest run standing");
+        assert_eq!(
+            tree.speculative_entry(&subgroup_key).unwrap().unwrap().id,
+            head_2,
+            "the hit leaves the subgroup's latest run standing"
+        );
 
         let namespaces = [
             DatabaseStorePrefixes::DagKnightUmcNodes,
@@ -997,7 +1001,7 @@ mod tree_voter_tests {
         for id in [head_1, head_2] {
             assert!(tree.metadata(k, id).unwrap().is_none(), "speculative state {id} is gone");
         }
-        assert!(tree.speculative_entry(&side).unwrap().is_none(), "the side row left with the zone");
+        assert!(tree.speculative_entry(&subgroup_key).unwrap().is_none(), "the subgroup row left with the zone");
     }
 
     /// The gray appended to the virtual mergeset grows the event run while the
@@ -1041,14 +1045,14 @@ mod tree_voter_tests {
         assert_eq!(second.accepted, rebuilt.accepted, "the extension decides like the rebuild");
         assert_eq!(second.voting_blocks, first.voting_blocks + 1, "the grown run votes one more arrival");
 
-        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = incremental_rig.tree_store.speculative_entry(&key).unwrap().expect("the subgroup published its run");
         assert_eq!(entry.events.len() as u64, second.voting_blocks, "the entry carries the grown run");
         assert_eq!(
             anchor_version(&incremental_rig.tree_store, fixture.k, entry.id),
             Some(first_head),
             "the suffix state extends the first run's head, not a rebuild"
         );
-        let fresh_entry = fresh_rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let fresh_entry = fresh_rig.tree_store.speculative_entry(&key).unwrap().expect("the subgroup published its run");
         assert_eq!(fresh_entry.events, entry.events, "both rigs describe the same run");
         assert_ne!(fresh_entry.id, entry.id, "the rigs published distinct states");
     }
@@ -1138,7 +1142,7 @@ mod tree_voter_tests {
         voter.vote(&other_ctx);
 
         let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the subgroup published its run");
         assert_eq!(entry.sp, sp, "the entry names the new run's selected parent");
         assert_eq!(entry.events.len(), fixture.virtual_cd.reds.len(), "the other-parent run replaced the entry, it did not extend it");
     }
@@ -1269,7 +1273,7 @@ mod tree_voter_tests {
         assert_eq!(fresh_entry.events, rig.tree_store.speculative_entry(&key).unwrap().expect("the streak entry stands").events);
         assert!(rig.tree_store.metadata(fixture.k, head).unwrap().is_some(), "the streak's states stay published");
 
-        // The parent finally moves: a heavier same-side block becomes the
+        // The parent finally moves: a heavier same-subgroup block becomes the
         // selected parent, the entry misses, and the vote rebuilds from that
         // parent's committed state rather than the streak's head.
         let sp: Hash = 10_u64.into();
@@ -1282,7 +1286,7 @@ mod tree_voter_tests {
             coloring_reader: &fixture.reader,
         };
         voter.vote(&moved_ctx);
-        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the side published its run");
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the subgroup published its run");
         assert_eq!(entry.sp, sp, "the entry names the new selected parent");
         assert_eq!(
             anchor_version(&rig.tree_store, fixture.k, entry.id),
