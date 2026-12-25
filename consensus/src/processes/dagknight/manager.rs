@@ -3144,7 +3144,7 @@ mod anchor_search_probes {
     };
     use crate::processes::dagknight::DagknightCounters;
     use crate::processes::dagknight::protocol::DagknightExecutor;
-    use crate::processes::dagknight::umc_tree::test_support::{test_facade, test_facade_with_coloring};
+    use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::model::stores::conflict_zone_coloring::{
         ConflictZoneColoringStore, ConflictZoneColoringStoreReader, DbConflictZoneColoringStore,
     };
