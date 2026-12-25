@@ -5,10 +5,7 @@ use std::sync::atomic::Ordering;
 use kaspa_consensus_core::KType;
 use kaspa_hashes::Hash;
 
-mod appendable_segment_tree_api;
-mod appendable_segment_tree_impl;
-pub use appendable_segment_tree_api::{AppendableSegmentTreeApi, Bucket, bucket_for_score};
-pub use appendable_segment_tree_impl::AppendableSegmentTree;
+pub use umc_cascade::{AppendableSegmentTree, Bucket, bucket_for_score};
 pub mod chain_coloring_iterator;
 pub mod manager;
 pub mod protocol;
