@@ -119,12 +119,7 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStoreReader<T, S> for Db
 
 impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStore<T, S> for DbUmcTreeStore<T, S> {
     fn register_version(&self, key: ConflictZoneColoringKey) -> StoreResult<u64> {
-        // Idempotent at the store level: a key that is already registered
-        // answers from the map instead of reserving again.
-        Ok(match self.anchors.get(&key)? {
-            Some(version) => version,
-            None => self.anchors.register(&key)?,
-        })
+        self.anchors.register(&key)
     }
 
     #[cfg(test)]
