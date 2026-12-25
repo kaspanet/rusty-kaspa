@@ -1,4 +1,4 @@
-use crate::common::ProtocolError;
+use crate::common::{P2P_MAX_MESSAGE_SIZE, ProtocolError};
 use crate::core::hub::HubEvent;
 use crate::pb::{
     KaspadMessage, p2p_client::P2pClient as ProtoP2pClient, p2p_server::P2p as ProtoP2p, p2p_server::P2pServer as ProtoP2pServer,
@@ -42,9 +42,6 @@ pub enum ConnectionError {
     #[error("{0}")]
     ProtocolError(#[from] ProtocolError),
 }
-
-/// Maximum P2P decoded gRPC message size to send and receive
-const P2P_MAX_MESSAGE_SIZE: usize = 40 * 1024 * 1024; // 40 MiB
 
 fn p2p_server<T: ProtoP2p>(service: T) -> ProtoP2pServer<T> {
     ProtoP2pServer::new(service)

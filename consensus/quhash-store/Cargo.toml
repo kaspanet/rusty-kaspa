@@ -1,0 +1,35 @@
+[package]
+name = "kaspa-quhash-store"
+description = "QuHash frame and cursor storage for Kaspa consensus"
+rust-version.workspace = true
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+include.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+test-utils = ["dep:parking_lot"]
+
+[dependencies]
+kaspa-database.workspace = true
+kaspa-hashes.workspace = true
+kaspa-quhash = { workspace = true, features = ["serde"] }
+kaspa-utils.workspace = true
+parking_lot = { workspace = true, optional = true }
+rocksdb.workspace = true
+serde.workspace = true
+zerocopy.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+
+[[bench]]
+name = "spend_set"
+harness = false
+
+[lints]
+workspace = true

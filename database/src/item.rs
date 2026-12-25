@@ -16,8 +16,7 @@ use hashbrown::HashSet;
 /// # Versioned items
 ///
 /// `CachedDbItem` supports an opt-in "version-suffix" mode used by items
-/// whose on-disk value layout changed across a hardfork (currently
-/// `DbVirtualStateStore` across Toccata). A version-aware item is
+/// whose on-disk value layout changed across a hardfork. A version-aware item is
 /// constructed with [`CachedDbItem::new_with_version_suffix`].
 ///
 /// The store keeps two precomputed physical keys:

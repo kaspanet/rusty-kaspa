@@ -111,6 +111,19 @@ pub struct SeqCommitLaneProof {
     pub inactivity_shortcut: Hash,
 }
 
+/// Selects the part of each frame to include in a pruning-point queue export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuHashExportMode {
+    Combined,
+    Links,
+    Events,
+}
+
+pub const QUHASH_EXPORT_CHUNK_SIZE: usize = 1 << 20;
+pub const QUHASH_EXPORT_METADATA_SIZE: usize = kaspa_quhash::wire::METADATA_SIZE;
+
+pub type QuHashUtxoRangeConsumer<'a> = dyn FnMut(Vec<(TransactionOutpoint, UtxoEntry)>) -> ConsensusResult<()> + 'a;
+
 /// Abstracts the consensus external API
 #[allow(unused_variables)]
 pub trait ConsensusApi: Send + Sync {
@@ -320,6 +333,10 @@ pub trait ConsensusApi: Send + Sync {
         unimplemented!()
     }
 
+    fn open_quhash_import(&self, pruning_point: Hash) -> PruningImportResult<Box<dyn QuHashImport>> {
+        unimplemented!()
+    }
+
     fn append_imported_pruning_point_utxos(&self, utxoset_chunk: &[(TransactionOutpoint, UtxoEntry)], current_multiset: &mut MuHash) {
         unimplemented!()
     }
@@ -373,6 +390,32 @@ pub trait ConsensusApi: Send + Sync {
         &self,
         _expected_pruning_point: Hash,
     ) -> ConsensusResult<Box<dyn Iterator<Item = ConsensusResult<ImportLane>> + Send + 'static>> {
+        unimplemented!()
+    }
+
+    /// Serve a half-open range in newest-first order. Zero `end_frame` selects the whole remaining queue.
+    /// Callbacks run outside the pruning lock. A change of pruning point interrupts subsequent reads.
+    fn stream_pruning_point_quhash(
+        &self,
+        expected_pruning_point: Hash,
+        start_frame: u64,
+        end_frame: u64,
+        mode: QuHashExportMode,
+        send_metadata: &mut dyn FnMut([u8; QUHASH_EXPORT_METADATA_SIZE]) -> ConsensusResult<()>,
+        send_chunk: &mut dyn FnMut(Vec<u8>) -> ConsensusResult<()>,
+    ) -> ConsensusResult<()> {
+        unimplemented!()
+    }
+
+    /// Serve UTXOs in native key order for the half-open range of 32-byte outpoint prefixes.
+    /// An absent end includes the rest of the set. Release the iterator and pruning lock before each callback.
+    fn stream_pruning_point_utxo_range(
+        &self,
+        expected_pruning_point: Hash,
+        start_outpoint_prefix: Hash,
+        end_outpoint_prefix: Option<Hash>,
+        consume: &mut QuHashUtxoRangeConsumer<'_>,
+    ) -> ConsensusResult<()> {
         unimplemented!()
     }
 
@@ -573,3 +616,22 @@ pub trait ConsensusApi: Send + Sync {
 
 #[cfg(feature = "std")]
 pub type DynConsensus = Arc<dyn ConsensusApi>;
+
+/// One pruning-point import. Dropping the handle discards only incomplete work.
+/// Resume by opening another handle for the same validated point.
+pub trait QuHashImport: Send {
+    /// Number of complete frames already persisted, or None once the queue is complete.
+    fn queue_start(&self) -> Option<u64>;
+    /// Check the cursor opening and return the remaining combined stream size in bytes.
+    fn begin_queue(&mut self, metadata: &[u8]) -> PruningImportResult<u64>;
+    fn append_queue(&mut self, chunk: &[u8]) -> PruningImportResult<()>;
+
+    /// Start the UTXO scan, resuming at the first incomplete bucket. The upper bound is exclusive.
+    fn begin_utxo_range(&mut self) -> Option<core::ops::Range<u32>>;
+    fn append_utxos(&mut self, records: &[(TransactionOutpoint, UtxoEntry)]) -> PruningImportResult<()>;
+    fn end_utxo_range(&mut self) -> PruningImportResult<()>;
+
+    /// Install virtual and reset dependent indexes before publishing stability.
+    /// The callback sees the installed state and can run again after a restart.
+    fn finish(self: Box<Self>, reset_indexes: &dyn Fn()) -> PruningImportResult<()>;
+}

@@ -198,6 +198,26 @@ where
         }
     }
 
+    /// Remove entries whose keys match the predicate. Scans the entire cache under
+    /// the write lock in O(n) time for n cached entries, even if no keys match.
+    pub fn delete_if(&self, mut predicate: impl FnMut(&TKey) -> bool) {
+        if self.policy.max_size == 0 {
+            return;
+        }
+        let mut inner = self.inner.write();
+        // swap_remove_index fills the gap with the last entry. Scanning backwards
+        // means that entry has already been checked, so we visit each key exactly once.
+        for i in (0..inner.map.len()).rev() {
+            let (key, _) = inner.map.get_index(i).unwrap();
+            if predicate(key) {
+                let (_, data) = inner.map.swap_remove_index(i).unwrap();
+                if self.policy.tracked {
+                    inner.tracked_size -= data.estimate_size(self.policy.mem_mode);
+                }
+            }
+        }
+    }
+
     pub fn remove_all(&self) {
         if self.policy.max_size == 0 {
             return;
@@ -207,5 +227,29 @@ where
         if self.policy.tracked {
             inner.tracked_size = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_if_visits_each_key_once_and_tracks_retained_size() {
+        let cache = Cache::<usize, Vec<u8>>::new(CachePolicy::Tracked { max_size: 15, min_items: 0, mem_mode: MemMode::Units });
+        for key in 1..=5 {
+            cache.insert(key, vec![0; key]);
+        }
+
+        let mut visited = Vec::new();
+        cache.delete_if(|&key| {
+            visited.push(key);
+            key % 2 == 1
+        });
+        visited.sort_unstable();
+        assert_eq!(visited, [1, 2, 3, 4, 5]);
+        assert_eq!(cache.inner.read().tracked_size, 2 + 4);
+        assert_eq!(cache.inner.read().map.len(), 2);
+        assert!(cache.contains_key(&2) && cache.contains_key(&4));
     }
 }

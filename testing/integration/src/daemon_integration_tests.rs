@@ -7,8 +7,10 @@ use crate::common::{
 };
 use kaspa_addresses::Address;
 use kaspa_alloc::init_allocator_with_default_settings;
-use kaspa_consensus::params::{Params, SIMNET_GENESIS, SIMNET_PARAMS};
+use kaspa_consensus::params::{Params, SIMNET_GENESIS, SIMNET_PARAMS, TESTNET14_PARAMS};
 use kaspa_consensus_core::{
+    block::Block,
+    blockstatus::BlockStatus,
     config::params::OverrideParams,
     constants::{TX_VERSION, TX_VERSION_TOCCATA},
     header::Header,
@@ -1189,6 +1191,158 @@ async fn daemon_ibd_smt_state_sync_test() {
     rpc_client2.disconnect().await.unwrap();
     kaspad1.shutdown();
     kaspad2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_quhash_pruning_proof_sync() {
+    daemon_quhash_pruning_sync(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn daemon_quhash_pruning_catchup() {
+    daemon_quhash_pruning_sync(true).await;
+}
+
+async fn daemon_quhash_pruning_sync(catch_up: bool) {
+    init_allocator_with_default_settings();
+    kaspa_core::log::try_init_logger("INFO");
+
+    let mut overrides: OverrideParams =
+        serde_json::from_str(include_str!("../testdata/params/seqcommit_sync_test_params.json")).unwrap();
+    overrides.skip_proof_of_work = Some(true);
+    let params_file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(params_file.as_file(), &overrides).unwrap();
+    let params = TESTNET14_PARAMS.override_params(overrides);
+
+    let args = Args {
+        testnet: true,
+        testnet_suffix: 14,
+        utxoindex: true,
+        unsafe_rpc: true,
+        enable_unsynced_mining: true,
+        disable_dns_seeding: true,
+        disable_upnp: true,
+        override_params_file: Some(params_file.path().to_str().unwrap().to_owned()),
+        ..Default::default()
+    };
+    let mut source = Daemon::new_random_with_args(args.clone(), 10);
+    let source_rpc = source.start().await;
+    let source_manager = Arc::downcast::<ConsensusManager>(source.core.find(ConsensusManager::IDENT).unwrap().into_any_arc()).unwrap();
+
+    let payout = Address::new(source.network.into(), kaspa_addresses::Version::PubKey, &[0; 32]);
+    let mut headers = Vec::new();
+    let block_count = params.pruning_depth() + 2 * params.finality_depth() + 5;
+    for _ in 0..block_count {
+        let template = source_rpc.get_block_template(payout.clone(), vec![]).await.unwrap();
+        headers.push(Header::try_from(&template.block.header).unwrap());
+        source_rpc.submit_block(template.block, false).await.unwrap();
+    }
+
+    // Wait for the second pruning point and for pruning to remove the first point's body.
+    let first_point = headers[params.finality_depth() as usize - 1].hash;
+    let expected_point = headers[2 * params.finality_depth() as usize - 1].hash;
+    wait_for(
+        50,
+        200,
+        || async {
+            let session = source_manager.consensus().unguarded_session();
+            session.async_pruning_point().await == expected_point
+                && !session.async_get_block_status(first_point).await.is_some_and(|status| status.has_block_body())
+        },
+        "TN14 source did not finish pruning",
+    )
+    .await;
+    let target = source_rpc.get_block_dag_info().await.unwrap();
+
+    let mut receiver = Daemon::new_random_with_args(args, 10);
+    let receiver_rpc = receiver.start().await;
+    let receiver_manager =
+        Arc::downcast::<ConsensusManager>(receiver.core.find(ConsensusManager::IDENT).unwrap().into_any_arc()).unwrap();
+    let previous_creation = receiver_manager.consensus().unguarded_session().async_creation_timestamp().await;
+    if catch_up {
+        let session = receiver_manager.consensus().session().await;
+        for header in headers {
+            let hash = header.hash;
+            assert_eq!(
+                session.validate_and_insert_block(Block::from_header(header)).block_task.await.unwrap(),
+                BlockStatus::StatusHeaderOnly,
+            );
+            if hash == target.pruning_point_hash {
+                break;
+            }
+        }
+        assert_eq!(session.async_get_block_status(target.pruning_point_hash).await, Some(BlockStatus::StatusHeaderOnly));
+    }
+
+    receiver_rpc.add_peer(format!("127.0.0.1:{}", source.p2p_port).try_into().unwrap(), true).await.unwrap();
+    wait_for(
+        100,
+        300,
+        || async {
+            let session = receiver_manager.consensus().unguarded_session();
+            session.async_get_sink().await == target.sink
+                && session.async_pruning_point().await == target.pruning_point_hash
+                && session.async_is_pruning_utxoset_stable().await
+        },
+        "TN14 receiver did not finish pruning-point IBD",
+    )
+    .await;
+
+    let source_session = source_manager.consensus().unguarded_session();
+    let receiver_session = receiver_manager.consensus().unguarded_session();
+    assert_eq!(receiver_session.async_creation_timestamp().await == previous_creation, catch_up);
+    assert!(receiver_session.async_is_pruning_smt_stable().await);
+    assert!(receiver_session.async_is_pruning_point_anticone_fully_synced().await);
+    let point = target.pruning_point_hash;
+    let expected_pruning_utxos = source_session.async_get_pruning_point_utxos(point, None, 1_000, false).await.unwrap();
+    assert!(!expected_pruning_utxos.is_empty());
+    assert_eq!(receiver_session.async_get_pruning_point_utxos(point, None, 1_000, false).await.unwrap(), expected_pruning_utxos);
+    assert_eq!(
+        receiver_session.async_get_virtual_utxos(None, 1_000, false).await,
+        source_session.async_get_virtual_utxos(None, 1_000, false).await,
+    );
+
+    // The index initially saw the placeholder with the same parents as the
+    // installed virtual. Its reset must include the imported coinbase outputs.
+    let balance = source_rpc.get_balance_by_address(payout.clone()).await.unwrap();
+    assert!(balance > 0);
+    wait_for(
+        50,
+        100,
+        || async { receiver_rpc.get_balance_by_address(payout.clone()).await.unwrap() == balance },
+        "TN14 receiver's UTXO index disagrees with the source after import",
+    )
+    .await;
+
+    let source_template = source_rpc.get_block_template(payout.clone(), vec![1]).await.unwrap();
+    let receiver_template = receiver_rpc.get_block_template(payout.clone(), vec![2]).await.unwrap();
+    assert_eq!(receiver_template.block.header.utxo_commitment, source_template.block.header.utxo_commitment);
+    assert_eq!(receiver_template.block.header.accepted_id_merkle_root, source_template.block.header.accepted_id_merkle_root);
+
+    // Submit siblings in ascending hash order so the second becomes the sink and detaches the first.
+    let mut siblings =
+        [source_template.block, receiver_template.block].map(|block| (Header::try_from(&block.header).unwrap().hash, block));
+    siblings.sort_by_key(|(hash, _)| *hash);
+    for (next_sink, block) in siblings {
+        source_rpc.submit_block(block, false).await.unwrap();
+        wait_for(
+            50,
+            200,
+            || async { receiver_session.async_get_sink().await == next_sink },
+            "TN14 receiver did not follow the post-IBD sink",
+        )
+        .await;
+    }
+    let source_template = source_rpc.get_block_template(payout.clone(), vec![]).await.unwrap();
+    let receiver_template = receiver_rpc.get_block_template(payout, vec![]).await.unwrap();
+    assert_eq!(receiver_template.block.header.utxo_commitment, source_template.block.header.utxo_commitment);
+    assert_eq!(receiver_template.block.header.accepted_id_merkle_root, source_template.block.header.accepted_id_merkle_root);
+
+    drop((source_session, receiver_session));
+    source_rpc.disconnect().await.unwrap();
+    receiver_rpc.disconnect().await.unwrap();
+    source.shutdown();
+    receiver.shutdown();
 }
 
 // The following test runtime parameters are required for a graceful shutdown of the gRPC server

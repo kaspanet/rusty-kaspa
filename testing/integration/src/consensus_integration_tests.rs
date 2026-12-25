@@ -65,7 +65,7 @@ use flate2::read::GzDecoder;
 use futures_util::future::try_join_all;
 use itertools::Itertools;
 use kaspa_consensus_core::hashing::sighash::calc_schnorr_signature_hash;
-use kaspa_consensus_core::muhash::MuHashExtensions;
+use kaspa_consensus_core::utxo::UtxoAccumulator;
 use kaspa_consensus_core::{
     constants::TX_VERSION_TOCCATA,
     hashing::sighash::SigHashReusedValuesUnsync,

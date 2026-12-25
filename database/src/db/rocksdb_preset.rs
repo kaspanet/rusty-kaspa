@@ -3,7 +3,7 @@
 //! This module provides pre-configured RocksDB option sets optimized for different
 //! deployment scenarios.
 
-use rocksdb::Options;
+use rocksdb::{BlockBasedIndexType, BlockBasedOptions, Cache, Options};
 use std::str::FromStr;
 
 const LOWIO_CACHE_SIZE: usize = 1024 * 1024 * 1024;
@@ -73,11 +73,48 @@ impl RocksDbPreset {
     /// * `parallelism` - Number of background threads
     /// * `mem_budget` - Memtable budget, four write buffers (Default and LowIo, HDD uses fixed 256MB)
     pub fn apply_to_options(&self, opts: &mut Options, parallelism: usize, mem_budget: usize, cache_budget: Option<usize>) {
+        self.apply_base_options(opts, parallelism, mem_budget);
+        if *self != Self::Default {
+            opts.set_block_based_table_factory(&self.block_options(&self.block_cache(cache_budget)));
+        }
+    }
+
+    pub(super) fn apply_base_options(&self, opts: &mut Options, parallelism: usize, mem_budget: usize) {
         match self {
             Self::Default => self.apply_default(opts, parallelism, mem_budget),
-            Self::Hdd => self.apply_hdd(opts, parallelism, cache_budget),
-            Self::LowIo => self.apply_lowio(opts, parallelism, mem_budget, cache_budget),
+            Self::Hdd => self.apply_hdd(opts, parallelism),
+            Self::LowIo => self.apply_lowio(opts, parallelism, mem_budget),
         }
+    }
+
+    /// Use one cache for all table factories in a database.
+    pub(super) fn block_cache(&self, cache_budget: Option<usize>) -> Cache {
+        let size = match self {
+            Self::Default => 32 * 1024 * 1024, // RocksDB's implicit cache size
+            Self::Hdd => 256 * 1024 * 1024,
+            Self::LowIo => LOWIO_CACHE_SIZE,
+        };
+        Cache::new_lru_cache(cache_budget.unwrap_or(size))
+    }
+
+    pub(super) fn block_options(&self, cache: &Cache) -> BlockBasedOptions {
+        let mut block_opts = BlockBasedOptions::default();
+        block_opts.set_block_cache(cache);
+        let (bits_per_key, block_size) = match self {
+            // Default sets only the block cache and skips all table overrides below.
+            Self::Default => return block_opts,
+            Self::Hdd => (18.0, 256 * 1024), // Larger blocks for sequential HDD reads
+            Self::LowIo => (16.0, 16 * 1024),
+        };
+
+        // Partitioned Bloom filters and two-level indexes share the block cache.
+        block_opts.set_bloom_filter(bits_per_key, false);
+        block_opts.set_partition_filters(true);
+        block_opts.set_format_version(5);
+        block_opts.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+        block_opts.set_cache_index_and_filter_blocks(true);
+        block_opts.set_block_size(block_size);
+        block_opts
     }
 
     /// Apply default preset configuration
@@ -91,7 +128,7 @@ impl RocksDbPreset {
     }
 
     /// Apply HDD preset configuration (HDD-optimized settings)
-    fn apply_hdd(&self, opts: &mut Options, parallelism: usize, cache_budget: Option<usize>) {
+    fn apply_hdd(&self, opts: &mut Options, parallelism: usize) {
         if parallelism > 1 {
             opts.increase_parallelism(parallelism as i32);
         }
@@ -146,31 +183,6 @@ impl RocksDbPreset {
         // Train ZSTD dictionaries on 8 MB of sample data (~125x dictionary size)
         opts.set_zstd_max_train_bytes(8 * 1024 * 1024);
 
-        // Block-based table options for better caching
-        use rocksdb::{BlockBasedOptions, Cache};
-        let mut block_opts = BlockBasedOptions::default();
-
-        // Partitioned Bloom filters (18 bits per key for better false-positive rate)
-        block_opts.set_bloom_filter(18.0, false); // 18 bits per key
-        block_opts.set_partition_filters(true); // Partition for large databases
-        block_opts.set_format_version(5); // Latest format with optimizations
-        block_opts.set_index_type(rocksdb::BlockBasedIndexType::TwoLevelIndexSearch);
-
-        // Cache index and filter blocks in block cache for faster queries
-        block_opts.set_cache_index_and_filter_blocks(true);
-
-        // Block cache: Default 256MB (safe for low-RAM systems)
-        // Can be scaled via ram-scale or overridden via --rocksdb-cache-size
-        let default_cache_size = 256 * 1024 * 1024; // 256MB
-        let cache_size = cache_budget.unwrap_or(default_cache_size);
-        let cache = Cache::new_lru_cache(cache_size);
-        block_opts.set_block_cache(&cache);
-
-        // Set block size (256KB - better for sequential HDD reads)
-        block_opts.set_block_size(256 * 1024);
-
-        opts.set_block_based_table_factory(&block_opts);
-
         // Rate limiting: prevent I/O spikes on HDD
         // 12 MB/s rate limit for background writes
         opts.set_ratelimiter(12 * 1024 * 1024, 100_000, 10);
@@ -187,8 +199,8 @@ impl RocksDbPreset {
     }
 
     /// Apply low-IO preset configuration
-    fn apply_lowio(&self, opts: &mut Options, parallelism: usize, mem_budget: usize, cache_budget: Option<usize>) {
-        use rocksdb::{BlockBasedIndexType, BlockBasedOptions, Cache, DBCompressionType};
+    fn apply_lowio(&self, opts: &mut Options, parallelism: usize, mem_budget: usize) {
+        use rocksdb::DBCompressionType;
 
         if parallelism > 1 {
             opts.increase_parallelism(parallelism as i32);
@@ -206,16 +218,6 @@ impl RocksDbPreset {
 
         opts.set_compression_type(DBCompressionType::Zstd);
         opts.set_compression_options(-14, 1, 0, 0);
-
-        let mut block_opts = BlockBasedOptions::default();
-        block_opts.set_bloom_filter(16.0, false);
-        block_opts.set_partition_filters(true);
-        block_opts.set_format_version(5);
-        block_opts.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
-        block_opts.set_cache_index_and_filter_blocks(true);
-        block_opts.set_block_cache(&Cache::new_lru_cache(cache_budget.unwrap_or(LOWIO_CACHE_SIZE)));
-        block_opts.set_block_size(16 * 1024);
-        opts.set_block_based_table_factory(&block_opts);
 
         // Large values hardly compress
         opts.set_enable_blob_files(true);

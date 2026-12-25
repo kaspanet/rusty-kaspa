@@ -3,9 +3,9 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use itertools::Itertools;
 use kaspa_consensus_core::{
-    muhash::MuHashExtensions,
     subnets::SUBNETWORK_ID_NATIVE,
     tx::{ScriptPublicKey, SignableTransaction, Transaction, TransactionInput, TransactionOutpoint, TransactionOutput, UtxoEntry},
+    utxo::UtxoAccumulator,
 };
 use kaspa_hashes::TransactionID;
 use kaspa_muhash::MuHash;

@@ -7,6 +7,9 @@ use thiserror::Error;
 
 #[derive(Error, Debug, Clone)]
 pub enum PruningImportError {
+    #[error("invalid QuHash snapshot: {0}")]
+    InvalidQuHash(&'static str),
+
     #[error("pruning proof doesn't have {0} levels")]
     ProofNotEnoughLevels(usize),
 

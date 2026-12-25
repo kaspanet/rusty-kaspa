@@ -8,9 +8,9 @@ use kaspa_consensus_core::{
 use kaspa_database::prelude::DB;
 use kaspa_database::prelude::StoreResultExt;
 use kaspa_database::prelude::{BatchDbWriter, CachedDbAccess, DirectDbWriter};
-use kaspa_database::prelude::{CachePolicy, StoreError};
+use kaspa_database::prelude::{CachePolicy, DbDecode, StoreError, StoreResult};
 use kaspa_hashes::Hash;
-use rocksdb::WriteBatch;
+use rocksdb::{Direction, IteratorMode, PrefixRange, ReadOptions, WriteBatch};
 use std::{error::Error, fmt::Display, sync::Arc};
 
 type UtxoCollectionIterator<'a> = Box<dyn Iterator<Item = Result<(TransactionOutpoint, UtxoEntry), Box<dyn Error>>> + 'a>;
@@ -31,7 +31,7 @@ pub trait UtxoSetStore: UtxoSetStoreReader {
 pub const UTXO_KEY_SIZE: usize = kaspa_hashes::HASH_SIZE + size_of::<TransactionIndexType>();
 
 #[derive(Eq, Hash, PartialEq, Debug, Copy, Clone)]
-struct UtxoKey([u8; UTXO_KEY_SIZE]);
+pub(crate) struct UtxoKey([u8; UTXO_KEY_SIZE]);
 
 impl AsRef<[u8]> for UtxoKey {
     fn as_ref(&self) -> &[u8] {
@@ -124,7 +124,52 @@ impl DbUtxoSetStore {
         })
     }
 
+    /// Scan by outpoint prefix, resuming strictly after the last full key of the previous batch.
+    pub(crate) fn outpoint_range(
+        &self,
+        start_outpoint_prefix: Hash,
+        end_outpoint_prefix: Option<Hash>,
+        after: Option<TransactionOutpoint>,
+    ) -> impl Iterator<Item = StoreResult<(TransactionOutpoint, UtxoEntry)>> + '_ {
+        let mut start = self.prefix.clone();
+        if let Some(outpoint) = after {
+            start.extend_from_slice(UtxoKey::from(outpoint).as_ref());
+            // Seeking past the exact key must still include longer keys with the same prefix.
+            start.push(0);
+        } else {
+            start.extend_from_slice(&start_outpoint_prefix.as_bytes());
+        }
+        let mut opts = ReadOptions::default();
+        if let Some(end_prefix) = end_outpoint_prefix {
+            let mut end = self.prefix.clone();
+            end.extend_from_slice(&end_prefix.as_bytes());
+            opts.set_iterate_upper_bound(end);
+        } else {
+            opts.set_iterate_range(PrefixRange(self.prefix.as_slice()));
+        }
+        opts.fill_cache(false);
+        let prefix_len = self.prefix.len();
+        self.db.iterator_opt(IteratorMode::From(&start, Direction::Forward), opts).map(move |res| {
+            let (key, entry) = res?;
+            let outpoint = UtxoKey::try_from(&key[prefix_len..]).map_err(|e| StoreError::DataInconsistency(e.into()))?.into();
+            Ok((outpoint, UtxoEntry::decode(&entry)?))
+        })
+    }
+
     /// Clear the store completely in DB and cache
+    pub(crate) fn clear_batch(&mut self, batch: &mut WriteBatch) -> StoreResult<()> {
+        self.access.delete_all(BatchDbWriter::new(batch))
+    }
+
+    /// Commit verified records and their import checkpoint in the same batch.
+    pub(crate) fn write_many_batch<'a>(
+        &mut self,
+        batch: &mut WriteBatch,
+        records: impl Iterator<Item = &'a (TransactionOutpoint, UtxoEntry)> + Clone,
+    ) -> StoreResult<()> {
+        self.access.write_many(&mut BatchDbWriter::new(batch), &mut records.map(|(o, e)| ((*o).into(), Arc::new(e.clone()))))
+    }
+
     pub fn clear(&mut self) -> Result<(), StoreError> {
         self.access.delete_all(DirectDbWriter::new(&self.db))
     }

@@ -16,8 +16,8 @@ use kaspa_smt::proof::OwnedSmtProof;
 use kaspa_smt_store::processor::SmtReadBounds;
 use parking_lot::RwLock;
 
-use super::Consensus;
 use super::services::{DbDagTraversalManager, DbGhostdagManager, DbWindowManager};
+use super::{Consensus, factory::configure_consensus_db};
 use crate::pipeline::virtual_processor::test_block_builder::TestBlockBuilder;
 use crate::processes::window::WindowManager;
 use crate::{
@@ -80,9 +80,14 @@ impl TestConsensus {
         Self { params: config.params.clone(), consensus, block_builder, _db_lifetime: Default::default() }
     }
 
+    pub(crate) fn create_temp_db() -> (DbLifetime, Arc<DB>) {
+        let builder = ConnBuilder::default().with_files_limit(10);
+        create_temp_db!(configure_consensus_db(builder, true))
+    }
+
     /// Creates a test consensus instance based on `config` with a temp DB and the provided `notification_sender`
     pub fn with_notifier(config: &Config, notification_sender: Sender<Notification>, context: SubscriptionContext) -> Self {
-        let (db_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let (db_lifetime, db) = Self::create_temp_db();
         let notification_root = Arc::new(ConsensusNotificationRoot::with_context(notification_sender, context));
         let counters = Default::default();
         let tx_script_cache_counters = Default::default();
@@ -103,7 +108,7 @@ impl TestConsensus {
 
     /// Creates a test consensus instance based on `config` with a temp DB and no notifier
     pub fn new(config: &Config) -> Self {
-        let (db_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
+        let (db_lifetime, db) = Self::create_temp_db();
         let (dummy_notification_sender, _) = async_channel::unbounded();
         let notification_root = Arc::new(ConsensusNotificationRoot::new(dummy_notification_sender));
         let counters = Default::default();

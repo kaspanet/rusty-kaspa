@@ -34,7 +34,7 @@ use crate::{
             reachability::StagingReachabilityStore,
             relations::StagingRelationsStore,
             selected_chain::SelectedChainStore,
-            virtual_state::{VirtualState, VirtualStateStore},
+            virtual_state::VirtualStateStore,
         },
     },
     processes::{
@@ -212,12 +212,11 @@ impl PruningProofManager {
         // Update virtual state based on proof derived pruning point.
         // updating of the utxoset is done separately as it requires downloading the new utxoset in its entirety.
         let virtual_parents = vec![pruning_point];
-        let virtual_state = Arc::new(VirtualState {
-            parents: virtual_parents.clone(),
-            ghostdag_data: self.ghostdag_manager.ghostdag(&virtual_parents),
-            ..VirtualState::default()
-        });
-        self.virtual_stores.write().state.set(virtual_state).unwrap();
+        let mut virtual_write = self.virtual_stores.write();
+        let virtual_state =
+            virtual_write.state.pruning_point_placeholder(pruning_point, self.ghostdag_manager.ghostdag(&virtual_parents));
+        virtual_write.state.set(virtual_state).unwrap();
+        drop(virtual_write);
 
         let mut batch = WriteBatch::default();
         self.body_tips_store.write().init_batch(&mut batch, &virtual_parents).unwrap();

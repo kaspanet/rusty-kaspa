@@ -14,6 +14,7 @@ use crate::{
         pruning::DbPruningStore,
         pruning_meta::PruningMetaStores,
         pruning_samples::DbPruningSamplesStore,
+        quhash::{ActiveFrameStore, BlockQueueStore, FrameDataStore},
         reachability::{DbReachabilityStore, ReachabilityData},
         relations::DbRelationsStore,
         selected_chain::DbSelectedChainStore,
@@ -28,9 +29,10 @@ use crate::{
 };
 
 use super::cache_policy_builder::CachePolicyBuilder as PolicyBuilder;
-use kaspa_consensus_core::{BlockHashSet, blockstatus::BlockStatus};
-use kaspa_database::registry::DatabaseStorePrefixes;
+use kaspa_consensus_core::{BlockHashSet, blockstatus::BlockStatus, constants::BLOCK_VERSION_PQ};
+use kaspa_database::{prelude::CachePolicy, registry::DatabaseStorePrefixes};
 use kaspa_hashes::Hash;
+use kaspa_quhash::Event;
 use kaspa_smt_store::processor::SmtStores;
 use parking_lot::RwLock;
 use std::{ops::DerefMut, sync::Arc};
@@ -50,6 +52,7 @@ pub struct ConsensusStorage {
     pub pruning_meta_stores: Arc<RwLock<PruningMetaStores>>,
     pub virtual_stores: Arc<RwLock<VirtualStores>>,
     pub selected_chain_store: Arc<RwLock<DbSelectedChainStore>>,
+    pub active_frame_store: Arc<RwLock<ActiveFrameStore>>,
 
     // Append-only stores
     pub ghostdag_store: Arc<DbGhostdagStore>,
@@ -59,6 +62,8 @@ pub struct ConsensusStorage {
     pub daa_excluded_store: Arc<DbDaaStore>,
     pub depth_store: Arc<DbDepthStore>,
     pub pruning_samples_store: Arc<DbPruningSamplesStore>,
+    pub block_queue_store: Arc<BlockQueueStore>,
+    pub frame_data_store: Arc<FrameDataStore>,
 
     // Utxo-related stores
     pub utxo_diffs_store: Arc<DbUtxoDiffsStore>,
@@ -107,6 +112,7 @@ impl ConsensusStorage {
         let utxo_diffs_budget = scaled(40_000_000);
         let block_window_budget = scaled(200_000_000); // x 2 for difficulty and median time
         let acceptance_data_budget = scaled(40_000_000);
+        let frame_data_budget = scaled(40_000_000);
 
         // Unit sizes in bytes
         let daa_excluded_bytes = size_of::<Hash>() + size_of::<BlockHashSet>(); // Expected empty sets
@@ -170,6 +176,7 @@ impl ConsensusStorage {
         let utxo_set_builder = PolicyBuilder::new().max_items(perf_params.utxo_set_cache_size).untracked();
         let transactions_builder = PolicyBuilder::new().bytes_budget(transactions_budget).tracked_bytes();
         let acceptance_data_builder = PolicyBuilder::new().bytes_budget(acceptance_data_budget).tracked_bytes();
+        let frame_data_builder = PolicyBuilder::new().bytes_budget(frame_data_budget).unit_bytes(size_of::<Event>()).tracked_units();
         let past_pruning_points_builder = PolicyBuilder::new().max_items(1024).untracked();
 
         // TODO: consider tracking UtxoDiff byte sizes more accurately including the exact size of ScriptPublicKey
@@ -217,6 +224,13 @@ impl ConsensusStorage {
         let utxo_multisets_store = Arc::new(DbUtxoMultisetsStore::new(db.clone(), block_data_builder.build()));
         let acceptance_data_store = Arc::new(DbAcceptanceDataStore::new(db.clone(), acceptance_data_builder.build()));
 
+        // QuHash. Avoid preallocating unused caches on MuHash networks.
+        let quhash = params.block_version() >= BLOCK_VERSION_PQ;
+        let queue_cache = |builder: &PolicyBuilder| if quhash { builder.build() } else { CachePolicy::Empty };
+        let block_queue_store = Arc::new(BlockQueueStore::new(db.clone(), queue_cache(&block_data_builder)));
+        let frame_data_store = Arc::new(FrameDataStore::new(db.clone(), queue_cache(&frame_data_builder)));
+        let active_frame_store = Arc::new(RwLock::new(ActiveFrameStore::new(db.clone(), queue_cache(&header_data_builder))));
+
         // Tips
         let headers_selected_tip_store = Arc::new(RwLock::new(DbHeadersSelectedTipStore::new(db.clone())));
         let body_tips_store = Arc::new(RwLock::new(DbTipsStore::new(db.clone())));
@@ -227,8 +241,12 @@ impl ConsensusStorage {
 
         // Virtual stores
         let lkg_virtual_state = LkgVirtualState::default();
-        let virtual_stores =
-            Arc::new(RwLock::new(VirtualStores::new(db.clone(), lkg_virtual_state.clone(), utxo_set_builder.build())));
+        let virtual_stores = Arc::new(RwLock::new(VirtualStores::new(
+            db.clone(),
+            lkg_virtual_state.clone(),
+            utxo_set_builder.build(),
+            params.block_version(),
+        )));
 
         // SMT stores (KIP-21).
         //
@@ -262,6 +280,9 @@ impl ConsensusStorage {
             pruning_meta_stores,
             virtual_stores,
             selected_chain_store,
+            active_frame_store,
+            block_queue_store,
+            frame_data_store,
             acceptance_data_store,
             past_pruning_points_store,
             daa_excluded_store,
@@ -275,5 +296,33 @@ impl ConsensusStorage {
             smt_metadata_store,
             lkg_virtual_state,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quhash_frame_count(&self) -> usize {
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.set_iterate_range(rocksdb::PrefixRange(DatabaseStorePrefixes::QuHashFrameData.as_ref()));
+        self._db.iterator_opt(rocksdb::IteratorMode::Start, opts).map(Result::unwrap).count()
+    }
+
+    /// Replace the empty genesis cursor when a test or devnet starts with a funded UTXO set.
+    #[cfg(any(test, feature = "devnet-prealloc"))]
+    pub(crate) fn init_quhash_genesis(&self, genesis: Hash, cursor: kaspa_quhash::Cursor, frame: Option<kaspa_quhash::Frame>) {
+        use kaspa_quhash_store::{ActiveFrameStore, BlockQueueStore, FrameDataStore};
+
+        // The insert checks the DB for duplicates and cannot see a deletion in its own batch.
+        let mut delete = rocksdb::WriteBatch::default();
+        self.block_queue_store.delete_batch(&mut delete, genesis).unwrap();
+        self._db.write(delete).unwrap();
+
+        let mut batch = rocksdb::WriteBatch::default();
+        let mut active = self.active_frame_store.write();
+        assert_eq!(cursor.next_seq, u64::from(frame.is_some()));
+        if let Some(frame) = frame {
+            self.frame_data_store.insert_batch(&mut batch, 0, cursor.tail_hash, frame).unwrap();
+            active.apply_changes(&mut batch, 0..0, &[cursor.tail_hash]).unwrap();
+        }
+        self.block_queue_store.insert_batch(&mut batch, genesis, cursor).unwrap();
+        self._db.write(batch).unwrap();
     }
 }

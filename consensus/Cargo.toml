@@ -31,6 +31,8 @@ kaspa-merkle.workspace = true
 kaspa-muhash = { workspace = true, features = ["std"] }
 kaspa-notify.workspace = true
 kaspa-pow.workspace = true
+kaspa-quhash = { workspace = true, features = ["parallel", "serde"] }
+kaspa-quhash-store.workspace = true
 kaspa-seq-commit.workspace = true
 kaspa-smt.workspace = true
 kaspa-smt-store.workspace = true

@@ -4,6 +4,9 @@ use kaspa_mining_errors::manager::MiningManagerError;
 use std::time::Duration;
 use thiserror::Error;
 
+/// Maximum decoded P2P protobuf message size, including its envelope.
+pub const P2P_MAX_MESSAGE_SIZE: usize = 40 * 1024 * 1024; // 40 MiB
+
 /// Default P2P communication timeout
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120); // 2 minutes
 

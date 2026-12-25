@@ -29,43 +29,52 @@ pub(crate) mod request_pruning_point_utxo_set;
 pub(crate) mod txrelay;
 use request_pruning_point_smt_state::RequestPruningPointSmtStateFlow;
 
-use crate::{flow_context::FlowContext, flow_trait::Flow, ibd::IbdFlow};
+use crate::{
+    flow_context::FlowContext, flow_trait::Flow, ibd::IbdFlow, v12::request_pruning_point_quhash::RequestPruningPointQuHashFlow,
+};
 use kaspa_p2p_lib::{KaspadMessagePayloadType, Router, SharedIncomingRoute};
 use kaspa_utils::channel;
 use std::sync::Arc;
 
 pub fn register(ctx: FlowContext, router: Arc<Router>) -> Vec<Box<dyn Flow>> {
-    register_flows(ctx, router, false)
+    register_flows(ctx, router, 10)
 }
 
-pub(crate) fn register_flows(ctx: FlowContext, router: Arc<Router>, use_ibd_chunks: bool) -> Vec<Box<dyn Flow>> {
+pub(crate) fn register_flows(ctx: FlowContext, router: Arc<Router>, protocol_version: u32) -> Vec<Box<dyn Flow>> {
+    let use_ibd_chunks = protocol_version >= 11;
+    let supports_quhash = protocol_version >= 12;
     let (ibd_sender, relay_receiver) = channel::job();
+    let mut ibd_payloads = vec![
+        KaspadMessagePayloadType::BlockHeaders,
+        KaspadMessagePayloadType::DoneHeaders,
+        KaspadMessagePayloadType::BlockWithTrustedDataV4,
+        KaspadMessagePayloadType::DoneBlocksWithTrustedData,
+        KaspadMessagePayloadType::IbdChainBlockLocator,
+        KaspadMessagePayloadType::BlockBody,
+        KaspadMessagePayloadType::TrustedData,
+        KaspadMessagePayloadType::TrustedDataChunk,
+        KaspadMessagePayloadType::TrustedDataChunksEnd,
+        KaspadMessagePayloadType::PruningPoints,
+        KaspadMessagePayloadType::PruningPointProof,
+        KaspadMessagePayloadType::PruningPointProofChunk,
+        KaspadMessagePayloadType::PruningPointProofChunksEnd,
+        KaspadMessagePayloadType::UnexpectedPruningPoint,
+        KaspadMessagePayloadType::PruningPointUtxoSetChunk,
+        KaspadMessagePayloadType::DonePruningPointUtxoSetChunks,
+        KaspadMessagePayloadType::SmtMetadata,
+        KaspadMessagePayloadType::SmtLaneChunk,
+    ];
+    if supports_quhash {
+        ibd_payloads.extend([KaspadMessagePayloadType::QuHashMetadata, KaspadMessagePayloadType::QuHashChunk]);
+    }
     let mut flows: Vec<Box<dyn Flow>> = vec![
         Box::new(IbdFlow::new(
             ctx.clone(),
             router.clone(),
-            router.subscribe(vec![
-                KaspadMessagePayloadType::BlockHeaders,
-                KaspadMessagePayloadType::DoneHeaders,
-                KaspadMessagePayloadType::BlockWithTrustedDataV4,
-                KaspadMessagePayloadType::DoneBlocksWithTrustedData,
-                KaspadMessagePayloadType::IbdChainBlockLocator,
-                KaspadMessagePayloadType::BlockBody,
-                KaspadMessagePayloadType::TrustedData,
-                KaspadMessagePayloadType::TrustedDataChunk,
-                KaspadMessagePayloadType::TrustedDataChunksEnd,
-                KaspadMessagePayloadType::PruningPoints,
-                KaspadMessagePayloadType::PruningPointProof,
-                KaspadMessagePayloadType::PruningPointProofChunk,
-                KaspadMessagePayloadType::PruningPointProofChunksEnd,
-                KaspadMessagePayloadType::UnexpectedPruningPoint,
-                KaspadMessagePayloadType::PruningPointUtxoSetChunk,
-                KaspadMessagePayloadType::DonePruningPointUtxoSetChunks,
-                KaspadMessagePayloadType::SmtMetadata,
-                KaspadMessagePayloadType::SmtLaneChunk,
-            ]),
+            router.subscribe(ibd_payloads),
             relay_receiver,
             use_ibd_chunks,
+            supports_quhash,
         )),
         Box::new(HandleRelayBlockRequests::new(
             ctx.clone(),
@@ -98,14 +107,6 @@ pub(crate) fn register_flows(ctx: FlowContext, router: Arc<Router>, use_ibd_chun
                 KaspadMessagePayloadType::RequestNextPruningPointAndItsAnticoneBlocks,
             ]),
             use_ibd_chunks,
-        )),
-        Box::new(RequestPruningPointUtxoSetFlow::new(
-            ctx.clone(),
-            router.clone(),
-            router.subscribe(vec![
-                KaspadMessagePayloadType::RequestPruningPointUtxoSet,
-                KaspadMessagePayloadType::RequestNextPruningPointUtxoSetChunk,
-            ]),
         )),
         Box::new(RequestPruningPointSmtStateFlow::new(
             ctx.clone(),
@@ -159,6 +160,31 @@ pub(crate) fn register_flows(ctx: FlowContext, router: Arc<Router>, use_ibd_chun
             router.subscribe(vec![KaspadMessagePayloadType::RequestBlockLocator]),
         )),
     ];
+
+    if supports_quhash {
+        flows.push(Box::new(RequestPruningPointQuHashFlow::new(
+            ctx.clone(),
+            router.clone(),
+            router.subscribe(vec![
+                KaspadMessagePayloadType::RequestPruningPointQuHash,
+                KaspadMessagePayloadType::RequestPruningPointQuHashLinks,
+                KaspadMessagePayloadType::RequestPruningPointQuHashEvents,
+                KaspadMessagePayloadType::RequestNextPruningPointQuHashChunk,
+                KaspadMessagePayloadType::RequestPruningPointUtxoRange,
+                KaspadMessagePayloadType::RequestPruningPointUtxoSet,
+                KaspadMessagePayloadType::RequestNextPruningPointUtxoSetChunk,
+            ]),
+        )));
+    } else {
+        flows.push(Box::new(RequestPruningPointUtxoSetFlow::new(
+            ctx.clone(),
+            router.clone(),
+            router.subscribe(vec![
+                KaspadMessagePayloadType::RequestPruningPointUtxoSet,
+                KaspadMessagePayloadType::RequestNextPruningPointUtxoSetChunk,
+            ]),
+        )));
+    }
 
     let invs_route = router.subscribe_with_capacity(vec![KaspadMessagePayloadType::InvRelayBlock], ctx.block_invs_channel_size());
     let shared_invs_route = SharedIncomingRoute::new(invs_route);
