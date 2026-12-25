@@ -1,12 +1,12 @@
 use super::*;
-use crate::tests::{ActiveQueue, digest};
+use crate::tests::{ActiveQueue, create, digest, spend};
 use kaspa_database::{
     create_temp_db,
     prelude::{CachePolicy, CachedDbAccess, ConnBuilder, DbKey, DirectDbWriter},
     registry::DatabaseStorePrefixes::*,
 };
 use kaspa_hashes::Hash;
-use kaspa_quhash::{Event::*, Queue};
+use kaspa_quhash::Queue;
 use kaspa_utils::mem_size::MemMode;
 
 #[test]
@@ -46,7 +46,7 @@ fn cursor_codec_uses_fixed_little_endian_values() {
 
 #[test]
 fn frame_cache_units_cover_frame_payload() {
-    let frame = StoredFrame(Arc::new(Frame::from_storage(digest(1), digest(2), &[Create(digest(3))])));
+    let frame = StoredFrame(Arc::new(Frame::from_storage(digest(1), digest(2), &[create(3)])));
     // Exclude the Vec descriptor, but include any future fields added to Frame.
     let fixed_bytes = size_of::<Frame>() - size_of::<Vec<Event>>();
     let payload_bytes = fixed_bytes + std::mem::size_of_val(frame.0.events());
@@ -56,18 +56,18 @@ fn frame_cache_units_cover_frame_payload() {
 #[test]
 fn frame_codec_preserves_events_across_page_boundaries() {
     let mut active = ActiveQueue::default();
-    let first = (1..=7).map(|i| Create(digest(i))).collect::<Vec<_>>();
+    let first = (1..=7).map(create).collect::<Vec<_>>();
     let parent = active.publish_block(1.into(), Cursor::initial(), &first);
-    let events = std::iter::once(Spend(digest(7))).chain((8..=71).map(|i| Create(digest(i)))).collect::<Vec<_>>();
+    let events = std::iter::once(spend(7)).chain((8..=71).map(create)).collect::<Vec<_>>();
     let update = Queue::new(parent, &active).apply(&events).unwrap();
     let frame = StoredFrame(Arc::new(update.frame.unwrap()));
 
     // The spend rotates the first six creations. The next page starts in the same event stream.
     let mut expected = [&parent.tail_hash.as_bytes()[..], frame.0.frame_root().as_bytes()].concat();
-    expected.push(0);
+    expected.push(6); // Spend of an outpoint whose transaction ID starts with 7.
     expected.extend([7; Hash384::SIZE]);
     for i in (1..=6).chain(8..=71) {
-        expected.push(1);
+        expected.push(i | 1);
         expected.extend([i; Hash384::SIZE]);
     }
     assert_eq!(frame.encode().unwrap(), expected);
@@ -79,9 +79,9 @@ fn frame_codec_preserves_events_across_page_boundaries() {
 }
 
 #[test]
-fn frame_codec_rejects_invalid_sizes_and_tags() {
+fn frame_codec_rejects_invalid_sizes() {
     let active = ActiveQueue::default();
-    let update = Queue::new(Cursor::initial(), &active).apply(&[Create(digest(1))]).unwrap();
+    let update = Queue::new(Cursor::initial(), &active).apply(&[create(1)]).unwrap();
     let mut bytes = StoredFrame(Arc::new(update.frame.unwrap())).encode().unwrap();
     const HEADER_SIZE: usize = size_of::<FrameHeader>();
     const FRAME_SIZE: usize = HEADER_SIZE + size_of::<Event>();
@@ -89,16 +89,13 @@ fn frame_codec_rejects_invalid_sizes_and_tags() {
     assert!(StoredFrame::decode(&bytes[..FRAME_SIZE - 1]).is_err());
     bytes.push(0);
     assert!(StoredFrame::decode(&bytes).is_err());
-    bytes.pop();
-    bytes[HEADER_SIZE] = 2;
-    assert!(StoredFrame::decode(&bytes).is_err());
 }
 
 #[test]
 fn cached_access_reads_stored_rows_and_shares_frames() {
     let (_lifetime, db) = create_temp_db!(ConnBuilder::default().with_files_limit(10));
     let active = ActiveQueue::default();
-    let update = Queue::new(Cursor::initial(), &active).apply(&[Create(digest(1))]).unwrap();
+    let update = Queue::new(Cursor::initial(), &active).apply(&[create(1)]).unwrap();
     let block = Hash::from_u64_word(1);
     let cursor = StoredCursor(update.cursor);
     let key = FrameKey::new(0, update.cursor.tail_hash);
@@ -117,6 +114,6 @@ fn cached_access_reads_stored_rows_and_shares_frames() {
     let frames = CachedDbAccess::<FrameKey, StoredFrame>::new(db.clone(), policy, QuHashFrameData.into());
     let first = frames.read(key).unwrap().0;
     let second = frames.read(key).unwrap().0;
-    assert_eq!(first.events(), &[Create(digest(1))]);
+    assert_eq!(first.events(), &[create(1)]);
     assert!(Arc::ptr_eq(&first, &second));
 }

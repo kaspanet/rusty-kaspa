@@ -7,7 +7,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use blake2b_simd::{Params, State};
 use kaspa_hashes::{Hash, HasherBase, QuHashRoot};
-use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, TryFromBytes, Unaligned};
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
 mod queue;
 pub use queue::{INSPECTIONS_PER_SPEND, Queue, QueueReader, QueueUpdate, SpendDiff, SpendSet};
@@ -111,12 +111,49 @@ impl HasherBase for RecordHasher {
     }
 }
 
-/// The stored sign byte matches the sign hashed in each page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, TryFromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub enum Event {
-    Create(Hash384) = 1,
-    Spend(Hash384) = 0,
+pub enum EventKind {
+    Create = 1,
+    Spend = 0,
+}
+
+/// The tag holds the first seven bits of the outpoint's transaction ID in UTXO key order
+/// and the event kind in the low bit. Each page hashes the tag and digest verbatim.
+/// A syncing node can thus count live outputs in each of 128 lexicographic ranges
+/// before receiving the UTXO set and check for omissions as each range completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct Event {
+    tag: u8,
+    digest: Hash384,
+}
+
+impl Event {
+    const fn new(kind: EventKind, outpoint_tx_id: Hash, digest: Hash384) -> Self {
+        Self { tag: (outpoint_tx_id.as_bytes()[0] & 0xfe) | kind as u8, digest }
+    }
+
+    pub const fn create(outpoint_tx_id: Hash, digest: Hash384) -> Self {
+        Self::new(EventKind::Create, outpoint_tx_id, digest)
+    }
+
+    /// Use the transaction ID of the spent outpoint, just as for its creation.
+    pub const fn spend(outpoint_tx_id: Hash, digest: Hash384) -> Self {
+        Self::new(EventKind::Spend, outpoint_tx_id, digest)
+    }
+
+    pub const fn kind(&self) -> EventKind {
+        if self.tag & 1 == 0 { EventKind::Spend } else { EventKind::Create }
+    }
+
+    pub const fn bucket(&self) -> u8 {
+        self.tag >> 1
+    }
+
+    pub const fn digest(&self) -> Hash384 {
+        self.digest
+    }
 }
 
 fn page_hash(events: &[Event]) -> Hash384 {

@@ -7,10 +7,11 @@ fn record(value: u8) -> Hash384 {
     hasher.finalize()
 }
 
+// Keep the original frame and cursor vectors in bucket zero.
 fn events<const N: usize>() -> [Event; N] {
     core::array::from_fn(|i| {
         let digest = record(u8::try_from(i / 2).unwrap());
-        if i.is_multiple_of(2) { Event::Create(digest) } else { Event::Spend(digest) }
+        if i.is_multiple_of(2) { Event::create(Hash::default(), digest) } else { Event::spend(Hash::default(), digest) }
     })
 }
 
@@ -43,6 +44,24 @@ fn record_and_initial_cursor_vectors() {
 }
 
 #[test]
+fn event_tag_commits_to_outpoint_prefix_and_kind() {
+    let digest = record(0);
+    for first in 0..=u8::MAX {
+        let mut bytes = [0; 32];
+        bytes[0] = first;
+        let id = Hash::from_bytes(bytes);
+        for (event, kind, sign) in [(Event::create(id, digest), EventKind::Create, 1), (Event::spend(id, digest), EventKind::Spend, 0)]
+        {
+            assert_eq!(event.kind(), kind);
+            assert_eq!(event.bucket(), first >> 1);
+            let mut state = hasher(PAGE);
+            state.write_len(1).update(&[(first & 0xfe) | sign]).update(digest.as_bytes());
+            assert_eq!(page_hash(&[event]), finalize(&state));
+        }
+    }
+}
+
+#[test]
 fn page_hash_matches_explicit_event_encoding() {
     let events = events::<PAGE_SIZE>();
     for len in 1..=PAGE_SIZE {
@@ -50,11 +69,11 @@ fn page_hash_matches_explicit_event_encoding() {
         let mut state = hasher(PAGE);
         state.write_len(len);
         for event in page {
-            let (sign, digest) = match event {
-                Event::Create(digest) => (1, digest),
-                Event::Spend(digest) => (0, digest),
+            let sign = match event.kind() {
+                EventKind::Create => 1,
+                EventKind::Spend => 0,
             };
-            state.update(&[sign]).update(digest.as_bytes());
+            state.update(&[sign]).update(event.digest().as_bytes());
         }
         assert_eq!(page_hash(page), finalize(&state), "{len} events");
     }

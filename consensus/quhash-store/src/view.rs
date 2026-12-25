@@ -1,5 +1,5 @@
 use crate::{ActiveFrameStore, ActiveFrameStoreReader, FrameDataStore, MissingKey, SpendSetStore};
-use kaspa_quhash::{Cursor, Event, Frame, Hash384, INSPECTIONS_PER_SPEND, QueueReader, SpendDiff, SpendSet};
+use kaspa_quhash::{Cursor, Event, EventKind, Frame, Hash384, INSPECTIONS_PER_SPEND, QueueReader, SpendDiff, SpendSet};
 use rocksdb::WriteBatch;
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -175,14 +175,15 @@ impl QueueDiff {
             let events = &frame.events()[skip..];
             let count = remaining.min(events.len() as u64);
             for &event in &events[..count as usize] {
-                match event {
-                    Event::Create(x) => {
+                let x = event.digest();
+                match event.kind() {
+                    EventKind::Create => {
                         creations.insert(x);
                     }
                     // When S is empty, apply drops all new spends. The only
                     // edits are the old markers, exactly the pairs in C.
-                    Event::Spend(x) if retained == 0 && creations.contains(&x) => spends.removed.push(x),
-                    Event::Spend(_) => {}
+                    EventKind::Spend if retained == 0 && creations.contains(&x) => spends.removed.push(x),
+                    EventKind::Spend => {}
                 }
             }
             remaining = remaining.strict_sub(count);
@@ -199,11 +200,12 @@ impl QueueDiff {
         // A consumed creation either rotated (+x in A), was spent in this
         // transition (-x in A), or had a marker in the parent (neither).
         for &event in appended {
-            match event {
-                Event::Create(x) => {
+            let x = event.digest();
+            match event.kind() {
+                EventKind::Create => {
                     creations.remove(&x);
                 }
-                Event::Spend(x) => {
+                EventKind::Spend => {
                     if !creations.remove(&x) {
                         spends.added.insert(x);
                     }
@@ -241,8 +243,8 @@ where
     pub fn prefetch(mut self, parent: &Cursor, events: &[Event]) -> Result<Self, F::Error> {
         let mut new_spends = SpendSet::new();
         for &event in events {
-            if let Event::Spend(digest) = event {
-                new_spends.insert(digest);
+            if event.kind() == EventKind::Spend {
+                new_spends.insert(event.digest());
             }
         }
         let mut remaining = parent.length.min(INSPECTIONS_PER_SPEND.saturating_mul(new_spends.len() as u64));
@@ -256,11 +258,9 @@ where
             let active = &frame.events()[skip..];
             let count = remaining.min(active.len() as u64);
             for event in &active[..count as usize] {
-                if let Event::Create(digest) = event
-                    && !new_spends.contains(digest)
-                    && !self.diff.spends.contains_key(digest)
-                {
-                    unresolved.push(*digest);
+                let digest = event.digest();
+                if event.kind() == EventKind::Create && !new_spends.contains(&digest) && !self.diff.spends.contains_key(&digest) {
+                    unresolved.push(digest);
                 }
             }
             self.frames.insert(seq, frame);

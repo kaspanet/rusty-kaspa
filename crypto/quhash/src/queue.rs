@@ -1,6 +1,7 @@
-use crate::{Cursor, Event, Frame, Hash384};
+use crate::{Cursor, Event, EventKind, Frame, Hash384};
 use alloc::{sync::Arc, vec::Vec};
 use hashbrown::HashSet;
+use kaspa_hashes::Hash;
 
 #[cfg(test)]
 mod tests;
@@ -58,10 +59,10 @@ pub struct QueueUpdate {
 }
 
 impl QueueUpdate {
-    /// Seed the queue with creations in the supplied order. There is no parent to read.
-    pub fn seeded(digests: impl IntoIterator<Item = Hash384>) -> Self {
+    /// Seed the queue with (outpoint transaction ID, record digest) pairs in the supplied order.
+    pub fn seeded(records: impl IntoIterator<Item = (Hash, Hash384)>) -> Self {
         let mut cursor = Cursor::initial();
-        let frame = cursor.append_frame(digests.into_iter().map(Event::Create).collect());
+        let frame = cursor.append_frame(records.into_iter().map(|(tx_id, digest)| Event::create(tx_id, digest)).collect());
         Self { cursor, frame, spends: SpendDiff::default() }
     }
 }
@@ -95,8 +96,8 @@ impl<'a, R: QueueReader> Queue<'a, R> {
         // Mark all spends up front so processing -a does not rotate an inherited +b
         // when -b appears later in the mergeset.
         for &event in events {
-            if let Event::Spend(digest) = event {
-                self.spends.mark(digest);
+            if event.kind() == EventKind::Spend {
+                self.spends.mark(event.digest());
             }
         }
 
@@ -108,7 +109,7 @@ impl<'a, R: QueueReader> Queue<'a, R> {
         // TODO(QuHash): Consider dropping this pass if L <= max(2N, 2B) suffices, where
         // B bounds the full frame size in events, including rotations.
         if self.cursor.length == 0 {
-            self.pending_events.retain(|event| matches!(event, Event::Create(_)));
+            self.pending_events.retain(|event| event.kind() == EventKind::Create);
         }
         let frame = self.cursor.append_frame(self.pending_events);
         Ok(QueueUpdate { cursor: self.cursor, frame, spends: self.spends })
@@ -116,12 +117,13 @@ impl<'a, R: QueueReader> Queue<'a, R> {
 
     fn push(&mut self, event: Event) -> Result<(), R::Error> {
         self.pending_events.push(event);
-        let Event::Spend(_) = event else { return Ok(()) };
+        if event.kind() == EventKind::Create {
+            return Ok(());
+        }
 
         for _ in 0..self.cursor.length.min(INSPECTIONS_PER_SPEND) {
             let event = self.pop_stored()?;
-            let Event::Create(digest) = event else { continue };
-            if !self.spends.consume(&digest, self.reader)? {
+            if event.kind() == EventKind::Create && !self.spends.consume(&event.digest(), self.reader)? {
                 self.pending_events.push(event);
             }
         }
