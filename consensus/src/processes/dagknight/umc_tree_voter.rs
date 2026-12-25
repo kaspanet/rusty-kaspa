@@ -1,22 +1,8 @@
-//! The tree-based UMC vote: the virtual mergeset is applied over the published
-//! UMC tree states and the zone qualifies when the working tree's root minimum
-//! stays within the deficit. Every vote publishes its working tree as a
-//! speculative state, so the next vote for the same side extends it instead of
-//! replaying the mergeset.
+//! The tree-based UMC vote: the virtual mergeset is applied over the published UMC tree states and the zone qualifies when the working tree's root minimum stays within the deficit. Every vote publishes its working tree as a speculative state, so the next vote for the same side extends it instead of replaying the mergeset.
 //!
-//! A run extends the side's previous run when it selects the same parent,
-//! every arrival of the previous run is among its own arrivals with the same
-//! color, and no arrival new to the run is an ancestor of one already applied.
-//! Only the arrivals new to the run are applied, in the new run's order.
+//! A run extends the side's previous run when it selects the same parent, every arrival of the previous run is among its own arrivals with the same color, and no arrival new to the run is an ancestor of one already applied. Only the arrivals new to the run are applied, in the new run's order, blues before reds within the run.
 //!
-//! That equals a from-scratch replay over the same arrivals. The combined
-//! order is topological, and in a topological order the scores do not depend
-//! on the arrangement of the leaves while the blue set stays a K-cluster: the
-//! builder repairs non-ancestor leaves within the last `2k-1` leaves, and a
-//! K-cluster keeps every arrival's incomparable leaves there whatever the leaf
-//! order. The ancestry condition covers what order alone does not: a block
-//! that was gray for the previous vote (own side, so never an arrival) can
-//! turn blue later while an arrival descending from it stays in the mergeset.
+//! The head of a valid extension equals a from-scratch application of the same arrivals over the committed state. The scorer's arithmetic is exact: every arrival's effect is the signed work of its strict descendants, whatever the blue set's shape, so a leaf's score is a sum over the applied arrival multiset that does not depend on the arrangement of the leaves. The guards are the conditions under which the sums the extension accumulates equal that multiset: the same selected parent keeps the committed base, the membership and color conditions keep a previously applied arrival from applying twice or with a changed color, and the ancestry condition with the blues-before-reds order of a run keeps an applied arrival's write from missing a leaf appended after it. The ancestry condition covers what order alone does not: a block that was gray for the previous vote (own side, so never an arrival) can turn blue later while an arrival descending from it stays in the mergeset.
 
 use std::sync::Arc;
 
