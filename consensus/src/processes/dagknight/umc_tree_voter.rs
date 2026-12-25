@@ -253,7 +253,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
 impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for TreeUmcVoter<O, R> {
     fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
         let events = self.zone_events(ctx);
-        let (accepted, minimum, answered_state) = self.decide(ctx, &events);
+        let (accepted, minimum, _answered_state) = self.decide(ctx, &events);
         let root_minimum = minimum.unwrap_or_else(SignedWork::zero);
 
         debug!(
@@ -266,14 +266,14 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> UmcVoter for Tree
         );
 
         #[cfg(feature = "speculative-debugging")]
-        self.shadow_decide(ctx, &events, answered_state);
+        self.shadow_decide(ctx, &events, _answered_state);
 
         VoteResult {
             root_minimum,
             accepted,
             voting_blocks: events.len() as u64,
             #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
-            answered_state: Some(answered_state),
+            answered_state: Some(_answered_state),
         }
     }
 }
