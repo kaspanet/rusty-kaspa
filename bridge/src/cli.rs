@@ -112,6 +112,10 @@ pub struct Cli {
     #[arg(long)]
     pub testnet: bool,
 
+    /// Start Stratum and CPU mining before sync. External kaspad nodes require the same flag.
+    #[arg(long)]
+    pub enable_unsynced_mining: bool,
+
     #[arg(long, value_enum)]
     pub node_mode: Option<NodeMode>,
 

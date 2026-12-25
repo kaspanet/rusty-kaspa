@@ -725,7 +725,7 @@ pub const TESTNET_PARAMS: Params = Params {
 };
 
 pub const TESTNET14_PARAMS: Params = Params {
-    dns_seeders: &[],
+    dns_seeders: &["n-testnet-14.kaspa.ws"],
     net: NetworkId::with_suffix(NetworkType::Testnet, 14),
     genesis: TESTNET14_GENESIS,
     timestamp_deviation_tolerance: TIMESTAMP_DEVIATION_TOLERANCE,
