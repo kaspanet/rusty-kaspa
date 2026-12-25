@@ -103,7 +103,7 @@ pub struct DagknightExecutor<
     pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     pub reachability_service: MTReachabilityService<R>,
     pub counters: Arc<DagknightCounters>,
-    /// Skips the side's speculative states in every vote: pure committed runs, for isolating the incremental layer's contribution.
+    /// Skips the side's speculative states in every vote: the votes that build run pure committed, isolating the incremental layer's contribution; a view the zone already built still answers from the content key with zero applies.
     pub no_speculative: bool,
 }
 
