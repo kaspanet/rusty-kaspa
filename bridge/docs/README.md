@@ -224,6 +224,13 @@ The bridge supports automatic difficulty adjustment based on worker performance:
 
 VarDiff helps optimize mining efficiency by automatically adjusting difficulty to match each worker's hashrate.
 
+### Mining before sync
+
+Pass `--enable-unsynced-mining` to the bridge to start Stratum listeners and serve jobs without
+waiting for peers or sync. The flag also applies to the built-in CPU miner when enabled.
+The bridge enables the same setting on an embedded node. For an external node, pass
+`--enable-unsynced-mining` to both `kaspad` and the bridge.
+
 ### Internal CPU miner (feature-gated)
 
 The internal CPU miner is a **compile-time feature**.

@@ -135,14 +135,21 @@ pub struct KaspaApi {
     notification_rx: Arc<Mutex<Option<mpsc::UnboundedReceiver<Notification>>>>,
     connected: Arc<Mutex<bool>>,
     coinbase_tag: Vec<u8>,
+    enable_unsynced_mining: bool,
 }
 
 impl KaspaApi {
     /// Create a new Kaspa API client
-    pub async fn new(
+    pub async fn new(address: String, coinbase_tag_suffix: Option<String>, shutdown_rx: watch::Receiver<bool>) -> Result<Arc<Self>> {
+        Self::new_with_mining_policy(address, coinbase_tag_suffix, shutdown_rx, false).await
+    }
+
+    /// Configure whether mining can start and continue while the node is unsynced.
+    pub async fn new_with_mining_policy(
         address: String,
         coinbase_tag_suffix: Option<String>,
         mut shutdown_rx: watch::Receiver<bool>,
+        enable_unsynced_mining: bool,
     ) -> Result<Arc<Self>> {
         info!("Connecting to Kaspa node at {}", address);
 
@@ -270,7 +277,8 @@ impl KaspaApi {
         };
 
         let coinbase_tag = build_coinbase_tag_bytes(coinbase_tag_suffix.as_deref());
-        let api = Arc::new(Self { client, notification_rx, connected: Arc::new(Mutex::new(true)), coinbase_tag });
+        let api =
+            Arc::new(Self { client, notification_rx, connected: Arc::new(Mutex::new(true)), coinbase_tag, enable_unsynced_mining });
 
         // Start network stats thread
         let api_clone = Arc::clone(&api);
@@ -587,6 +595,9 @@ impl KaspaApi {
 
     /// Wait for node to sync
     async fn wait_for_sync(&self) -> Result<()> {
+        if self.enable_unsynced_mining {
+            return Ok(());
+        }
         loop {
             match self.client.get_sync_status().await {
                 Ok(is_synced) => {
@@ -606,7 +617,11 @@ impl KaspaApi {
     }
 
     pub async fn wait_for_sync_with_shutdown(&self, mut shutdown_rx: watch::Receiver<bool>) -> Result<()> {
-        debug!("checking kaspad sync state");
+        if self.enable_unsynced_mining {
+            info!("Unsynced mining enabled, starting without waiting for node sync");
+            return Ok(());
+        }
+        info!("Waiting for node sync before starting mining");
 
         loop {
             let sync_fut = self.client.get_sync_status();

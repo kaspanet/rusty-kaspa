@@ -233,6 +233,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // Start in-process node after tracing is initialized so bridge logs (including the stats table)
     // are not filtered out by a tracing subscriber installed by kaspad.
+    let mut mine_unsynced = cli.enable_unsynced_mining;
     let mut inprocess_node: Option<InProcessNode> = None;
     if node_mode == NodeMode::Inprocess {
         let mut node_args: Vec<String> = cli.kaspad_args;
@@ -259,7 +260,9 @@ async fn main() -> Result<(), anyhow::Error> {
         let mut argv: Vec<OsString> = Vec::with_capacity(node_args.len() + 1);
         argv.push(OsString::from("kaspad"));
         argv.extend(node_args.iter().map(OsString::from));
-        let args = kaspad_args::Args::parse(argv).map_err(|e| anyhow::anyhow!("{}", e))?;
+        let mut args = kaspad_args::Args::parse(argv).map_err(|e| anyhow::anyhow!("{}", e))?;
+        mine_unsynced |= args.enable_unsynced_mining;
+        args.enable_unsynced_mining = mine_unsynced;
         inprocess_node = Some(InProcessNode::start_from_args(args)?);
     }
 
@@ -284,10 +287,14 @@ async fn main() -> Result<(), anyhow::Error> {
     }
 
     // Create shared kaspa API client (all instances use the same node)
-    let kaspa_api =
-        KaspaApi::new(config.global.kaspad_address.clone(), config.global.coinbase_tag_suffix.clone(), shutdown_rx.clone())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create Kaspa API client: {}", e))?;
+    let kaspa_api = KaspaApi::new_with_mining_policy(
+        config.global.kaspad_address.clone(),
+        config.global.coinbase_tag_suffix.clone(),
+        shutdown_rx.clone(),
+        mine_unsynced,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("Failed to create Kaspa API client: {}", e))?;
 
     if !config.global.web_dashboard_port.is_empty() {
         let web_dashboard_port = config.global.web_dashboard_port.clone();
@@ -298,15 +305,12 @@ async fn main() -> Result<(), anyhow::Error> {
         });
     }
 
-    tracing::info!("Waiting for node to fully sync before starting stratum listeners");
     kaspa_api
         .wait_for_sync_with_shutdown(shutdown_rx.clone())
         .await
         .map_err(|e| anyhow::anyhow!("Failed while waiting for node sync: {}", e))?;
-    tracing::info!("Node is synced, starting stratum listeners");
 
     // Optional: internal CPU miner (feature-gated)
-    #[cfg(feature = "rkstratum_cpu_miner")]
     #[cfg(feature = "rkstratum_cpu_miner")]
     {
         if cli.internal_cpu_miner {
