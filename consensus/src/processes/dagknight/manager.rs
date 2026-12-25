@@ -32,7 +32,7 @@ use crate::{
             AncestryProbe, AppendableSegmentTreeApi, Arrival, OpenTree, TreeBuilder,
             topology_iterator::TopologyIterator,
             umc_tree::{PublishedVersion, UmcTreeStore, UmcTreeStores},
-            umc_voting::{ColoringReader, ForeignRedsSide, SignedWork, foreign_reds, merged_blues},
+            umc_voting::{ColoringReader, ForeignRedsSubgroup, SignedWork, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
         ghostdag::ordering::SortableBlock,
@@ -170,7 +170,7 @@ impl<
 
     /// The UMC state of a freshly colored block, to publish at `version`: the
     /// selected parent's published state extended by the coloring's merged
-    /// blues, the block itself, and the reds of the other chain sides.
+    /// blues, the block itself, and the reds of the other subgroups.
     ///
     /// The root's selected parent (ORIGIN) is never registered, so the root's
     /// state starts from scratch. The fill colors bottom-up, so every other
@@ -186,14 +186,14 @@ impl<
 
     /// The arrivals that turn the selected parent's state into `pov_hash`'s:
     /// the coloring's merged blues beyond the selected parent, the block
-    /// itself, and the reds of the sides the block does not belong to.
+    /// itself, and the reds of the subgroups the block does not belong to.
     fn state_arrivals(&self, pov_hash: Hash, coloring: &ColoringData) -> Vec<Arrival<Hash, SignedWork>> {
         let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
         let mut arrivals: Vec<Arrival<Hash, SignedWork>> = merged_blues(coloring, &work).collect();
         arrivals.push(Arrival { block: pov_hash, blue: true, work: work(pov_hash) });
         arrivals.extend(foreign_reds(
             coloring,
-            ForeignRedsSide { side_block: pov_hash, conflict_genesis: self.root },
+            ForeignRedsSubgroup { subgroup_block: pov_hash, conflict_genesis: self.root },
             &self.reachability_service,
             &work,
         ));
@@ -2634,11 +2634,11 @@ mod tests {
             }
             leaves.push(block);
             blue_set.insert(block);
-            // Reds of the block's own chain side are its grays and never vote.
-            let own_side_nca = reachability.get_next_chain_ancestor(block, root);
-            let is_own_side = |hash: Hash| reachability.is_chain_ancestor_of(own_side_nca, hash);
+            // Reds of the block's own subgroup are its grays and never vote.
+            let subgroup_nca = reachability.get_next_chain_ancestor(block, root);
+            let is_gray = |hash: Hash| reachability.is_chain_ancestor_of(subgroup_nca, hash);
             for &red in cd.reds.iter() {
-                if !is_own_side(red) {
+                if !is_gray(red) {
                     voted_reds.push(red);
                 }
             }
@@ -2782,7 +2782,7 @@ mod tests {
             )
             .unwrap();
         // b's coloring drops r from the packet and votes it red: r is no chain
-        // descendant of b's own side, so the red is foreign and votes.
+        // descendant of b's own subgroup, so the red is foreign and votes.
         manager
             .insert(
                 zone.b,
@@ -2817,8 +2817,8 @@ mod tests {
         );
     }
 
-    /// The gray-filter zone: the tip merges its own side's branch with the
-    /// other side's chain.
+    /// The gray-filter zone: the tip merges its own subgroup's branch with the
+    /// other subgroup's chain.
     struct GrayZone {
         g: Hash,
         a: Hash,
@@ -2881,7 +2881,7 @@ mod tests {
 
     /// The gray filter at fill time: a state build votes only the reds that
     /// are not chain descendants of the block's own next chain ancestor above
-    /// the root. X's own-side reds leave every score untouched, other-side
+    /// the root. X's own-subgroup reds leave every score untouched, other-subgroup
     /// reds count. Kills the gray-filter sense (a flipped filter moves e2's
     /// vote in and z's and z1's out) and the nca source (any other bound
     /// block, the root or the selected parent included, classifies e2 or z1
@@ -2890,10 +2890,10 @@ mod tests {
     /// In c3's coloring e2, z and z1 all land red, each incomparable with the
     /// selected parent c1. e2 is a chain descendant of a, c3's own next chain
     /// ancestor above g, so it is gray and must not vote; z and z1 sit on the
-    /// other side and must vote, z on the genesis leaf only, z1 on the
+    /// other subgroup and must vote, z on the genesis leaf only, z1 on the
     /// genesis leaf and a.
     #[test]
-    fn test_gray_filter_excludes_own_side_reds_at_fill() {
+    fn test_gray_filter_excludes_own_subgroup_reds_at_fill() {
         let stores = zone_stores();
         let mut reachability = MemoryReachabilityStore::new();
         let mut relations = MemoryRelationsStore::new();
@@ -2910,13 +2910,13 @@ mod tests {
         let tree = &stores.tree_store;
         assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &blocks, unit_work);
 
-        // The own-side red is nowhere in the merged state: not leafed, and
+        // The own-subgroup red is nowhere in the merged state: not leafed, and
         // its work absent from every score.
         let key = ConflictZoneColoringKey::new(zone.g, zone.c3, 0, false);
         let version = tree.resolve_anchor(&key).unwrap().unwrap();
         let leaves: Vec<Hash> = tree.scores(0, version).unwrap().into_iter().map(|leaf| leaf.value).collect();
         assert_eq!(leaves, vec![zone.g, zone.a, zone.c1, zone.c3], "state(c3)'s leaves are its blue set");
-        assert!(!leaves.contains(&zone.e2), "the own-side red is not leafed");
+        assert!(!leaves.contains(&zone.e2), "the own-subgroup red is not leafed");
     }
 
     /// A tree store that refuses every publish.
@@ -3082,7 +3082,13 @@ mod tests {
         }
         insert_weighted_headers(
             headers,
-            &[(zone.g, vec![], 0), (zone.w, vec![], 1), (zone.z, vec![zone.g], 1), (zone.y, vec![zone.w, zone.g], 2), (zone.x, vec![zone.g, zone.y, zone.z], 4)],
+            &[
+                (zone.g, vec![], 0),
+                (zone.w, vec![], 1),
+                (zone.z, vec![zone.g], 1),
+                (zone.y, vec![zone.w, zone.g], 2),
+                (zone.x, vec![zone.g, zone.y, zone.z], 4),
+            ],
         );
         zone
     }
@@ -3138,23 +3144,23 @@ mod tests {
 #[allow(clippy::arc_with_non_send_sync)]
 mod anchor_search_probes {
     use super::*;
+    use crate::model::stores::conflict_zone_coloring::{
+        ConflictZoneColoringStore, ConflictZoneColoringStoreReader, DbConflictZoneColoringStore,
+    };
     use crate::model::stores::{
         conflict_zone_coloring::MemoryConflictZoneColoringStore, headers::MemoryHeaderStore, reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
     use crate::processes::dagknight::DagknightCounters;
     use crate::processes::dagknight::protocol::DagknightExecutor;
-    use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
-    use crate::model::stores::conflict_zone_coloring::{
-        ConflictZoneColoringStore, ConflictZoneColoringStoreReader, DbConflictZoneColoringStore,
-    };
     use crate::processes::dagknight::umc_tree::MemoryUmcTreeStore;
-    use kaspa_database::prelude::{DbWriter, ReservedId};
-    use parking_lot::Mutex;
-    use kaspa_database::utils::DbLifetime;
+    use crate::processes::dagknight::umc_tree::test_support::test_facade_with_coloring;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
     use kaspa_consensus_core::blockhash::ORIGIN;
     use kaspa_consensus_core::header::Header;
+    use kaspa_database::prelude::{DbWriter, ReservedId};
+    use kaspa_database::utils::DbLifetime;
+    use parking_lot::Mutex;
     use parking_lot::RwLock;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -3819,12 +3825,7 @@ mod anchor_search_probes {
     }
 
     /// The executor of `dagknight()` over the in-memory stores.
-    type Executor = DagknightExecutor<
-        NodeColoringStore,
-        MemoryHeaderStore,
-        MemoryRelationsStore,
-        MemoryReachabilityStore,
-    >;
+    type Executor = DagknightExecutor<NodeColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>;
 
     /// One stored record, reduced to what the comparisons read.
     #[derive(Debug, PartialEq, Eq)]

@@ -18,7 +18,7 @@ use crate::{
         dagknight::{
             AncestryProbe, AppendableSegmentTreeApi, Arrival, DeltaOutcome, OpenTree,
             umc_tree::{UmcTreeStoreReader, UmcTreeStores},
-            umc_voting::{ForeignRedsSide, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
+            umc_voting::{ForeignRedsSubgroup, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         },
         difficulty::calc_work,
     },
@@ -56,14 +56,13 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
     }
 
     /// The vote's arrival run, oldest first: the virtual mergeset's blues
-    /// beyond the selected parent and the reds of the sides the subgroup does
-    /// not belong to.
+    /// beyond the selected parent and the reds of the other subgroups.
     fn zone_events(&self, ctx: &UmcVotingContext<'_>) -> Vec<Arrival<Hash, SignedWork>> {
         let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).expect("zone block header missing")));
         let mut events: Vec<Arrival<Hash, SignedWork>> = merged_blues(ctx.virtual_cd, &work).collect();
         events.extend(foreign_reds(
             ctx.virtual_cd,
-            ForeignRedsSide { side_block: ctx.subgroup[0], conflict_genesis: ctx.conflict_genesis },
+            ForeignRedsSubgroup { subgroup_block: ctx.subgroup[0], conflict_genesis: ctx.conflict_genesis },
             &self.reachability_service,
             &work,
         ));
