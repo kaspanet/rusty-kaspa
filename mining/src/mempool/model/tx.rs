@@ -32,11 +32,8 @@ impl MempoolTransaction {
     /// Returns the calculated fee and normalized mass whose ratio is [`Self::feerate`],
     /// so callers can aggregate the feerate over a set of transactions
     pub(crate) fn fee_and_mass(&self, cofactors: &MassCofactors) -> (u64, u64) {
-        let mass = Mass::new(
-            self.mtx.calculated_non_contextual_masses.unwrap(),
-            ContextualMasses::new(self.mtx.tx.storage_mass()),
-        )
-        .normalized_max(cofactors);
+        let mass = Mass::new(self.mtx.calculated_non_contextual_masses.unwrap(), ContextualMasses::new(self.mtx.tx.storage_mass()))
+            .normalized_max(cofactors);
         (self.mtx.calculated_fee.unwrap(), mass)
     }
 }
