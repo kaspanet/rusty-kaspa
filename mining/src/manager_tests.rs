@@ -1700,7 +1700,8 @@ mod tests {
         let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
         let funding_txs = create_and_add_funding_transactions(&consensus, 3);
 
-        // The parent is the cheapest ready transaction, but its chained child pays a higher feerate than the newcomer
+        // The parent is the cheapest ready transaction, but the pair's combined feerate
+        // (total fee over total mass, child included) is higher than the newcomer's
         let parent = create_transaction(&funding_txs[0], DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
         let child = create_transaction(&parent, 100 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
         let filler = create_transaction(&funding_txs[1], 10 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
@@ -1716,7 +1717,7 @@ mod tests {
         }
         assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "the pool should be full");
 
-        // Making room must skip the parent (evicting it would cascade to the higher-feerate child) and evict the filler instead
+        // Making room must skip the parent (the evicted pair's combined feerate beats the newcomer) and evict the filler instead
         let newcomer = create_transaction(&funding_txs[2], 20 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
         let result = mining_manager.validate_and_insert_transaction(
             consensus.as_ref(),
@@ -1734,5 +1735,50 @@ mod tests {
         assert!(!mining_manager.has_transaction(&filler.id(), TransactionQuery::TransactionsOnly), "the filler should be evicted");
         assert!(mining_manager.has_transaction(&newcomer.id(), TransactionQuery::TransactionsOnly));
         assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "after eviction");
+    }
+
+    #[test]
+    fn test_evict_large_low_fee_parent_with_tiny_high_fee_child() {
+        const MAX_TRANSACTION_COUNT: usize = 2;
+        let consensus = Arc::new(ConsensusMock::new());
+        let mut config =
+            Config::build_default(TARGET_TIME_PER_BLOCK, false, BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS), BLOCK_LANE_LIMITS);
+        config.maximum_transaction_count = MAX_TRANSACTION_COUNT;
+        let mining_manager = MiningManager::with_config(config, None, Arc::new(MiningCounters::default()));
+        let funding_txs = create_and_add_funding_transactions(&consensus, 2);
+
+        // A large low-feerate parent with a tiny child paying a far higher feerate than the newcomer.
+        // The pair's combined feerate (total fee / total mass) is still below the newcomer's, so a
+        // per-redeemer feerate check would pin the pair in the mempool even though evicting it is
+        // fee-positive overall.
+        let mut parent = create_transaction(&funding_txs[0], 50 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        parent.payload = vec![0u8; 10_000];
+        parent.finalize();
+        let child = create_transaction(&parent, 500 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        for tx in [parent.clone(), child.clone()] {
+            let result = mining_manager.validate_and_insert_transaction(
+                consensus.as_ref(),
+                tx,
+                Priority::Low,
+                Orphan::Allowed,
+                RbfPolicy::Forbidden,
+            );
+            assert!(result.is_ok(), "{result:?}");
+        }
+        assert_transaction_count(&mining_manager, MAX_TRANSACTION_COUNT, "the pool should be full");
+
+        let newcomer = create_transaction(&funding_txs[1], 30 * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            newcomer.clone(),
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "the pair's combined feerate is below the newcomer's: {result:?}");
+        assert!(!mining_manager.has_transaction(&parent.id(), TransactionQuery::TransactionsOnly), "the parent should be evicted");
+        assert!(!mining_manager.has_transaction(&child.id(), TransactionQuery::TransactionsOnly), "the child should be evicted");
+        assert!(mining_manager.has_transaction(&newcomer.id(), TransactionQuery::TransactionsOnly));
+        assert_transaction_count(&mining_manager, 1, "after eviction");
     }
 }

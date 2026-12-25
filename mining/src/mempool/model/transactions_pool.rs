@@ -221,10 +221,10 @@ impl TransactionsPool {
     /// Returns the exceeding low-priority transactions having the lowest fee rates in order
     /// to make room for `transaction`. The returned transactions are guaranteed to not be
     /// parent of `transaction` and to have no high-priority chained redeemer, since removing
-    /// a returned transaction also removes all its redeemers. No transaction in the evicted
-    /// set (returned transactions plus their redeemers) has a feerate above `transaction`'s.
-    /// The count and estimated bytes of those redeemers are accounted for when checking
-    /// whether enough room is freed.
+    /// a returned transaction also removes all its redeemers. The combined feerate (total fee
+    /// over total mass) of each evicted set (a returned transaction plus its redeemers) is not
+    /// above `transaction`'s feerate. The count and estimated bytes of those redeemers are
+    /// accounted for when checking whether enough room is freed.
     ///
     /// An error is returned if the mempool is filled with high priority transactions, or
     /// there are not enough lower feerate transactions that can be removed to accommodate `transaction`
@@ -272,12 +272,16 @@ impl TransactionsPool {
                 return Err(err);
             }
 
-            // Removing `tx` cascades to its redeemers, so the feerate check covers the whole evicted set:
-            // skip `tx` if any redeemer pays a higher feerate than the pending transaction
-            if redeemers
+            // Removing `tx` cascades to its redeemers, so compare the pending transaction with the
+            // combined feerate (total fee over total mass) of the whole evicted set, `tx` included.
+            // A per-redeemer check would pin a large low-fee parent whose tiny child pays a high
+            // feerate, even when evicting the pair is fee-positive overall.
+            let (total_fee, total_mass) = redeemers
                 .iter()
-                .any(|id| self.all_transactions.get(id).is_some_and(|mtx| mtx.feerate(&tx_cofactors) > feerate_threshold))
-            {
+                .filter_map(|id| self.all_transactions.get(id))
+                .map(|mtx| mtx.fee_and_mass(&tx_cofactors))
+                .fold((0u64, 0u64), |(fee, mass), (f, m)| (fee.saturating_add(f), mass.saturating_add(m)));
+            if total_fee as f64 / total_mass as f64 > feerate_threshold {
                 continue;
             }
 
