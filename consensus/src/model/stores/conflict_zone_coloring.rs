@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(id.get(), 1);
 
         let key = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(2), 4, false);
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 4));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 4));
         store.insert(key.clone(), data, id).expect("insert");
 
         assert_eq!(store.versions().get(&key).expect("registration read").expect("registered id"), id.get());
@@ -525,7 +525,7 @@ mod tests {
         assert!(db.get(marker).unwrap().is_some_and(|value| value.is_empty()), "the id marker rides the insert batch");
 
         // A duplicate insert is the unchanged error and marks no id.
-        let again = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 4));
+        let again = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 4));
         let rejected_id = ReservedId::new(id.get() + 5);
         let error = store.insert(key.clone(), again, rejected_id).unwrap_err();
         assert!(matches!(error, StoreError::KeyAlreadyExists(_)));
@@ -551,7 +551,7 @@ mod tests {
         let id = store.allocate_version().unwrap();
         let key = ConflictZoneColoringKey::new(Hash::from_u64_word(3), Hash::from_u64_word(4), 2, true);
         let mut batch = WriteBatch::default();
-        let data = Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let data = Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 2));
         store.insert_into(&mut BatchDbWriter::new(&mut batch), key.clone(), data, id).expect("insert_into");
 
         assert_eq!(store.versions().get(&key).unwrap(), None, "nothing is visible before the batch commits");
@@ -570,7 +570,7 @@ mod tests {
         let (_lifetime, db) = kaspa_database::create_temp_db!(ConnBuilder::default().with_files_limit(10));
         let store = DbConflictZoneColoringStore::new(db.clone(), CachePolicy::Count(16), versions_map(&db));
         let key = ConflictZoneColoringKey::new(Hash::from_u64_word(3), Hash::from_u64_word(4), 2, true);
-        let data = || Arc::new(ColoringData::new_with_selected_parent(key.pov_hash, 2));
+        let data = || Arc::new(ColoringData::new_with_selected_anchor(key.pov_hash, 2));
         let id = store.allocate_version().unwrap();
         store.insert(key.clone(), data(), id).expect("insert");
 
@@ -589,7 +589,7 @@ mod tests {
         let store = MemoryConflictZoneColoringStore::new(RefCell::new(HashMap::new()));
         let first = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(2), 4, false);
         let second = ConflictZoneColoringKey::new(Hash::from_u64_word(1), Hash::from_u64_word(3), 4, false);
-        let data = || Arc::new(ColoringData::new_with_selected_parent(Hash::from_u64_word(9), 4));
+        let data = || Arc::new(ColoringData::new_with_selected_anchor(Hash::from_u64_word(9), 4));
 
         let id = store.allocate_version().unwrap();
         store.insert(first.clone(), data(), id).unwrap();
