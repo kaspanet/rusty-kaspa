@@ -236,7 +236,7 @@ pub trait ConflictZoneColoringStore {
     fn delete(&self, key: ConflictZoneColoringKey) -> Result<(), StoreError>;
     /// Stage the deletion of every coloring entry and version registration
     /// rooted at `hash` into `writer`, returning the removed registrations
-    /// and the prune receipt to settle after the batch commits.
+    /// and the prune receipt.
     fn delete_rooted_range(
         &self,
         writer: &mut impl DbWriter,
@@ -349,12 +349,12 @@ impl DbConflictZoneColoringStore {
     }
 
     /// Drop the pruned registrations' coloring entries from the read cache and
-    /// settle the prune receipt, clearing the version map's entry cache. Call
-    /// it only after the batch built by `delete_rooted_range` committed, so a
-    /// concurrent read cannot refill what it removed.
-    pub fn forget_rooted(&self, pruned: &[PrunedRegistration], staged: &PruneStaged) {
+    /// clear the version map's entry cache. Call it only after the batch
+    /// built by `delete_rooted_range` committed, so a concurrent read cannot
+    /// refill what it removed.
+    pub fn forget_rooted(&self, pruned: &[PrunedRegistration]) {
         self.access.remove_cached_many(pruned.iter().map(|r| r.key.clone()));
-        self.versions.settle(staged);
+        self.versions.settle();
     }
 }
 
@@ -707,14 +707,14 @@ mod tests {
         let root_b_keys: Vec<_> = inserted.iter().filter(|(key, _)| key.root_hash == root_b).collect();
 
         let mut batch = WriteBatch::default();
-        let (pruned, staged) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root_a).unwrap();
+        let (pruned, _) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root_a).unwrap();
         for (key, version) in &root_a_keys {
             assert!(db.get(coloring_entry(key)).unwrap().is_some(), "nothing is deleted before the batch commits");
             assert!(db.get(version_entry(key)).unwrap().is_some());
             assert!(db.get(id_marker(*version)).unwrap().is_some());
         }
         db.write(batch).unwrap();
-        store.forget_rooted(&pruned, &staged);
+        store.forget_rooted(&pruned);
 
         assert_eq!(pruned.len(), root_a_keys.len(), "every root-a registration is returned");
         for (key, version) in &root_a_keys {
@@ -749,11 +749,11 @@ mod tests {
         store.get_data(key.clone()).expect("the entry cache is warm before the prune");
 
         let mut batch = WriteBatch::default();
-        let (pruned, staged) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root_a).unwrap();
+        let (pruned, _) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root_a).unwrap();
         db.write(batch).unwrap();
 
         assert!(store.has(key.clone()).unwrap(), "the stale cache still answers has after the commit");
-        store.forget_rooted(&pruned, &staged);
+        store.forget_rooted(&pruned);
         assert!(!store.has(key.clone()).unwrap(), "the pruned key is gone from the cache");
         assert!(matches!(store.get_data(key), Err(StoreError::KeyNotFound(_))), "a read after the forget is KeyNotFound");
     }
@@ -773,9 +773,9 @@ mod tests {
         store.insert(key.clone(), data, version).unwrap();
 
         let mut batch = WriteBatch::default();
-        let (pruned, staged) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root).unwrap();
+        let (pruned, _) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root).unwrap();
         db.write(batch).unwrap();
-        store.forget_rooted(&pruned, &staged);
+        store.forget_rooted(&pruned);
 
         assert_eq!(pruned.len(), 1, "the registration at the largest k is pruned");
         let fresh = DbConflictZoneColoringStore::new(db, CachePolicy::Count(16), versions_map(&store.db));
@@ -799,9 +799,9 @@ mod tests {
         store.insert(key.clone(), data.clone(), ReservedId::new(old_version)).unwrap();
 
         let mut batch = WriteBatch::default();
-        let (pruned, staged) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root_a).unwrap();
+        let (pruned, _) = store.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), root_a).unwrap();
         db.write(batch).unwrap();
-        store.forget_rooted(&pruned, &staged);
+        store.forget_rooted(&pruned);
 
         let new_version = store.allocate_version().unwrap().get();
         store.insert(key.clone(), data, ReservedId::new(new_version)).expect("the pruned key inserts again");

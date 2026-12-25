@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use kaspa_consensus_core::KType;
-use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, ReservedId, StoreResult, VersionMap};
+use kaspa_database::prelude::{BatchDbWriter, DB, DbWriter, StoreResult, VersionMap};
 use kaspa_hashes::Hash;
 use parking_lot::Mutex;
 use rocksdb::WriteBatch;
@@ -81,14 +81,6 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         }
     }
 
-    /// Reserve the next id off the shared image, in memory only. The id
-    /// becomes durable with the batch that publishes under it
-    /// ([`Self::publish_speculative`]); a reserved id nothing publishes under
-    /// is handed out again after a restart.
-    pub fn reserve_id(&self) -> StoreResult<ReservedId> {
-        self.db.reserve_id()
-    }
-
     /// The side's latest speculative vote state, or `None` when it has none.
     pub fn speculative_entry(&self, key: &SpeculativeKey) -> StoreResult<Option<SpeculativeEntry<S>>> {
         self.speculative_store.get(key)
@@ -127,6 +119,32 @@ impl<T: Clone + ValueWire, S: Score + ScoreWire> UmcTreeStores<T, S> {
         Ok(states)
     }
 
+    /// Delete the records and the metadata of the pruned registrations' states
+    /// into `writer`. Records are deleted outright, not reference-counted: prune
+    /// only states no surviving state extends. Nothing becomes visible until
+    /// the caller's batch commits; call [`Self::forget_versions`] afterwards.
+    pub fn prune_versions_into(&self, writer: &mut impl DbWriter, pruned: &[PrunedRegistration]) -> StoreResult<()> {
+        for registration in pruned {
+            self.db.prune_version_into(writer, registration.key.k, registration.version)?;
+        }
+        Ok(())
+    }
+
+    /// Drop the given versions from both caches. Only valid after the batch
+    /// that removed them committed: called earlier, a read could refill a
+    /// cache with rows the database still serves. The version map's entry
+    /// cache is settled through the same prune's forget instead, alongside the
+    /// registration cache it shares.
+    pub fn forget_versions(&self, versions: impl IntoIterator<Item = u64>) {
+        let dead: HashSet<u64> = versions.into_iter().collect();
+        if dead.is_empty() {
+            return;
+        }
+        let mut caches = self.caches.lock();
+        caches.nodes.remove_versions(|key| dead.contains(&key.version()));
+        caches.versions.remove_versions(|key| dead.contains(&key.version()));
+    }
+
     /// Enter a published state into both caches. Eviction is a pure drop
     /// because the database copy is durable.
     fn write_through(&self, k: KType, publish: &PublishedVersion<T, S>) {
@@ -151,32 +169,6 @@ impl<T: Clone + Eq + std::hash::Hash + ValueWire, S: Score + ScoreWire> UmcTreeS
         is_ancestor: impl Fn(AncestryProbe<'_, T>) -> bool + 'a,
     ) -> TreeBuilder<'a, T, S, Self> {
         TreeBuilder::begin(self, k, open, is_ancestor)
-    }
-
-    /// Delete the records and the metadata of the pruned registrations' states
-    /// into `writer`. Records are deleted outright, not reference-counted: prune
-    /// only states no surviving state extends. Nothing becomes visible until
-    /// the caller's batch commits; call [`Self::forget_versions`] afterwards.
-    pub fn prune_versions_into(&self, writer: &mut impl DbWriter, pruned: &[PrunedRegistration]) -> StoreResult<()> {
-        for registration in pruned {
-            self.db.prune_version_into(writer, registration.key.k, registration.version)?;
-        }
-        Ok(())
-    }
-
-    /// Drop the given versions from both caches. Only valid after the batch
-    /// that removed them committed: called earlier, a read could refill a
-    /// cache with rows the database still serves. The version map's entry
-    /// cache is settled through the prune receipt instead, alongside the
-    /// registration cache it shares.
-    pub fn forget_versions(&self, versions: impl IntoIterator<Item = u64>) {
-        let dead: HashSet<u64> = versions.into_iter().collect();
-        if dead.is_empty() {
-            return;
-        }
-        let mut caches = self.caches.lock();
-        caches.nodes.remove_versions(|key| dead.contains(&key.version()));
-        caches.versions.remove_versions(|key| dead.contains(&key.version()));
     }
 }
 
@@ -1003,11 +995,11 @@ mod tests {
 
         // One batch, one commit, then the caches are forgotten.
         let mut batch = WriteBatch::default();
-        let (registrations, staged) =
+        let (registrations, _) =
             coloring.delete_rooted_range(&mut BatchDbWriter::new(&mut batch), Hash::from_u64_word(0xAAAA)).unwrap();
         tree.prune_versions_into(&mut BatchDbWriter::new(&mut batch), &registrations).unwrap();
         db.write(batch).unwrap();
-        coloring.forget_rooted(&registrations, &staged);
+        coloring.forget_rooted(&registrations);
         tree.forget_versions(registrations.iter().map(|registration| registration.version));
 
         let dead: HashSet<u64> = [s1, s2, s3].into();
@@ -1127,8 +1119,8 @@ mod tests {
 
         // Two runs for the side: the second replaces the first.
         let mut heads = Vec::new();
-        for (value, sp) in [(3u64, 33u64), (4, 44)] {
-            let id = stores.reserve_id().unwrap().get();
+        for (pov, value, sp) in [(60u64, 3u64, 33u64), (61, 4, 44)] {
+            let id = stores.register_version(anchor_key(AnchorInput { root: 11, pov, k: 0 })).unwrap();
             stores
                 .publish_speculative(
                     0,
@@ -1143,7 +1135,7 @@ mod tests {
         assert_eq!(stores.speculative_entry(&key).unwrap().unwrap().id, heads[1], "the second run replaced the side's row");
         // A speculative state of another zone stays out of the prune.
         let other = SpeculativeKey::new(Hash::from_u64_word(99), 0, Hash::from_u64_word(22));
-        let other_id = stores.reserve_id().unwrap().get();
+        let other_id = stores.register_version(anchor_key(AnchorInput { root: 99, pov: 70, k: 0 })).unwrap();
         stores
             .publish_speculative(
                 0,

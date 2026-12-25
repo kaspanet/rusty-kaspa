@@ -480,7 +480,7 @@ mod tree_voter_tests {
         umc_tree::{
             Capacities, MemoryUmcTreeStore, SpeculativeKey, UmcTreeStore, UmcTreeStoreReader, UmcTreeStores, test_support::test_facade,
         },
-        umc_tree_voter::{TreeUmcVoter, umc_deficit_work, virtual_content_key},
+        umc_tree_voter::{TreeUmcVoter, umc_deficit_work},
     };
     use crate::processes::difficulty::calc_work;
     use crate::processes::reachability::tests::{DagBlock, DagBuilder};
@@ -626,21 +626,9 @@ mod tree_voter_tests {
         let third = voter.vote(&fixture.context());
         assert_eq!(third, first, "a repeat of the first order answers identically");
 
-        let nca = fixture.nca();
-        let content_key = ConflictZoneColoringKey::new(
-            fixture.conflict_genesis,
-            virtual_content_key(
-                fixture.conflict_genesis,
-                fixture.k,
-                nca,
-                fixture.virtual_cd.selected_anchor,
-                &fixture.virtual_arrivals(),
-            ),
-            fixture.k,
-            false,
-        );
+        let content_key = voter.content_key(&fixture.context(), &fixture.virtual_arrivals());
         let id = rig.tree_store.resolve_anchor(&content_key).unwrap().expect("the vote registered the view's content key");
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, nca);
+        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
         let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the vote published the side's entry");
         assert_eq!(id, entry.id, "the content key names the one state the view published");
         assert!(rig.tree_store.metadata(fixture.k, id).unwrap().is_some(), "the content key's state is published");
@@ -651,28 +639,16 @@ mod tree_voter_tests {
     fn tree_vote_rebuilds_at_the_id_of_a_registered_but_unpublished_view() {
         let fixture = Fixture::new();
         let rig = fixture.tree_rig();
-        let nca = fixture.nca();
-        let content_key = ConflictZoneColoringKey::new(
-            fixture.conflict_genesis,
-            virtual_content_key(
-                fixture.conflict_genesis,
-                fixture.k,
-                nca,
-                fixture.virtual_cd.selected_anchor,
-                &fixture.virtual_arrivals(),
-            ),
-            fixture.k,
-            false,
-        );
-        let registered = rig.tree_store.register_version(content_key.clone()).unwrap();
-        assert!(rig.tree_store.metadata(fixture.k, registered).unwrap().is_none(), "the registration outlived no publish");
-
         let voter = TreeUmcVoter::new(
             fixture.headers.clone(),
             fixture.reachability.clone(),
             rig.tree_store.clone(),
             umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
         );
+        let content_key = voter.content_key(&fixture.context(), &fixture.virtual_arrivals());
+        let registered = rig.tree_store.register_version(content_key.clone()).unwrap();
+        assert!(rig.tree_store.metadata(fixture.k, registered).unwrap().is_none(), "the registration outlived no publish");
+
         let result = voter.vote(&fixture.context());
 
         // The clean rig's answer is the rebuild's measure.
@@ -689,7 +665,7 @@ mod tree_voter_tests {
         assert_eq!(result, clean_result, "the rebuild answers like a clean build");
         assert_eq!(rig.tree_store.resolve_anchor(&content_key).unwrap(), Some(registered), "the vote rebuilt at the registered id");
         assert!(rig.tree_store.metadata(fixture.k, registered).unwrap().is_some(), "the rebuild published at the registered id");
-        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, nca);
+        let side = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
         let entry = rig.tree_store.speculative_entry(&side).unwrap().expect("the rebuild published the side's entry");
         assert_eq!(entry.id, registered, "the entry names the registered id");
     }

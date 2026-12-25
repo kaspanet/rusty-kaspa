@@ -32,28 +32,6 @@ pub fn umc_deficit_work<O: HeaderStoreReader>(k: KType, conflict_genesis: Hash, 
     SignedWork::from(calc_work(bits) * u64::from(k.isqrt()))
 }
 
-/// Content key of a virtual vote view: the hash of the zone root, the k partition, the side's next chain ancestor, the selected anchor, and the colored arrival multiset in block order. The multiset is the whole voting identity of the view: a block's work follows its header, and under exact arithmetic two views with the same multiset land on the same scores whatever their internal mergeset order, so identical views resolve the same key everywhere. The profile and the byte layout are part of the stored identity: a change re-registers every view.
-pub(crate) fn virtual_content_key(
-    root: Hash,
-    k: KType,
-    nca: Hash,
-    selected_anchor: Hash,
-    events: &[Arrival<Hash, SignedWork>],
-) -> Hash {
-    let mut pairs: Vec<(Hash, u8)> = events.iter().map(|arrival| (arrival.block, u8::from(arrival.blue))).collect();
-    pairs.sort_unstable_by_key(|&(block, _)| block);
-    let mut hasher = BlockHash::new();
-    hasher.write(root.as_slice());
-    hasher.write(k.to_be_bytes());
-    hasher.write(nca.as_slice());
-    hasher.write(selected_anchor.as_slice());
-    for &(block, color) in &pairs {
-        hasher.write(block.as_slice());
-        hasher.write([color]);
-    }
-    hasher.finalize()
-}
-
 /// UMC voter over the UMC tree. Resolves the view's content key first, then resumes the virtual selected parent's published state, applies the virtual mergeset over it, qualifies the working tree at the deficit, and publishes the working tree as the side's speculative state.
 pub struct TreeUmcVoter<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> {
     /// Headers of the zone's blocks, for their work.
@@ -91,6 +69,23 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         events
     }
 
+    /// Content key of a virtual vote view: the hash of the zone root, the k partition, the side's next chain ancestor, the selected anchor, and the colored arrival multiset in block order. The multiset is the whole voting identity of the view: a block's work follows its header, and under exact arithmetic two views with the same multiset land on the same scores whatever their internal mergeset order, so identical views resolve the same key everywhere. The profile and the byte layout are part of the stored identity: a change re-registers every view.
+    pub(crate) fn content_key(&self, ctx: &UmcVotingContext<'_>, events: &[Arrival<Hash, SignedWork>]) -> ConflictZoneColoringKey {
+        let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
+        let mut pairs: Vec<(Hash, u8)> = events.iter().map(|arrival| (arrival.block, u8::from(arrival.blue))).collect();
+        pairs.sort_unstable_by_key(|&(block, _)| block);
+        let mut hasher = BlockHash::new();
+        hasher.write(ctx.conflict_genesis.as_slice());
+        hasher.write(ctx.k.to_be_bytes());
+        hasher.write(nca.as_slice());
+        hasher.write(ctx.virtual_cd.selected_anchor.as_slice());
+        for &(block, color) in &pairs {
+            hasher.write(block.as_slice());
+            hasher.write([color]);
+        }
+        ConflictZoneColoringKey::new(ctx.conflict_genesis, hasher.finalize(), ctx.k, false)
+    }
+
     /// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
     /// A registration whose publish never committed rebuilds at the id the key already has.
     /// Returns the qualification and the root minimum it rests on.
@@ -99,13 +94,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         let tree = &self.store;
         let k = ctx.k;
         let sp = ctx.virtual_cd.selected_anchor;
-        let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
-        let content_key = ConflictZoneColoringKey::new(
-            ctx.conflict_genesis,
-            virtual_content_key(ctx.conflict_genesis, k, nca, sp, events),
-            k,
-            false,
-        );
+        let content_key = self.content_key(ctx, events);
         if let Some(id) = tree.resolve_anchor(&content_key).expect("content key resolution failed")
             && tree.metadata(k, id).expect("content state metadata read failed").is_some()
         {
@@ -119,6 +108,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
             .resolve_anchor(&committed_key)
             .expect("anchor resolution failed")
             .expect("the virtual selected parent is a colored chain block, so it is registered");
+        let nca = self.reachability_service.get_next_chain_ancestor(ctx.subgroup[0], ctx.conflict_genesis);
         let side = SpeculativeKey::new(ctx.conflict_genesis, k, nca);
         let resume = self.speculative_resume(tree, &side, sp, events, committed);
         if resume.run.is_empty() {
