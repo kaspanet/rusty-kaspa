@@ -2642,7 +2642,7 @@ mod tests {
                 }
             }
             for &red in &voted_reds {
-                if reachability.is_dag_ancestor_of(leaf, red) {
+                if red != leaf && reachability.is_dag_ancestor_of(leaf, red) {
                     score = score - unit_work;
                 }
             }
@@ -2699,6 +2699,111 @@ mod tests {
             let tree = &stores.tree_store;
             assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, k, &blocks, unit_work);
         }
+    }
+
+    /// The reclassification zone: a packet block the chain classifies twice,
+    /// first blue, then red.
+    struct ReclassZone {
+        g: Hash,
+        r: Hash,
+        a: Hash,
+        b: Hash,
+    }
+
+    /// Builds the reclassification zone:
+    ///
+    ///         g
+    ///        / \
+    ///       r   a    (a's parents are g and r; selected parent g)
+    ///           |
+    ///           b    (b's selected parent is a)
+    ///
+    /// r carries no coloring of its own: the chain blocks classify it.
+    fn build_reclass_zone(
+        reachability: &mut MemoryReachabilityStore,
+        relations: &mut MemoryRelationsStore,
+        headers: &Arc<MemoryHeaderStore>,
+    ) -> ReclassZone {
+        let zone = ReclassZone { g: 1_u64.into(), r: 2_u64.into(), a: 3_u64.into(), b: 4_u64.into() };
+        {
+            let mut builder = DagBuilder::new(reachability, relations);
+            builder.init();
+            builder.add_block(DagBlock::new(zone.g, vec![ORIGIN]));
+            builder.add_block_with_selected_parent(DagBlock::new(zone.r, vec![zone.g]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.a, vec![zone.g, zone.r]), zone.g);
+            builder.add_block_with_selected_parent(DagBlock::new(zone.b, vec![zone.a]), zone.a);
+        }
+        insert_weighted_headers(
+            headers,
+            &[(zone.g, vec![], 0), (zone.r, vec![zone.g], 1), (zone.a, vec![zone.g, zone.r], 2), (zone.b, vec![zone.a], 3)],
+        );
+        zone
+    }
+
+    /// A packet block the chain reclassifies keeps its single leaf: its own red lands on its strict ancestors alone, never on itself, and the leaf keeps the work of its blue future.
+    /// The two classifications are the ones a packet competition hands to two points of view over the same candidates; the colorings here feed them to one chain so one state build answers for both.
+    /// The oracle must agree with the built states: a red never debits the leaf of its own block.
+    #[test]
+    fn test_reclassified_packet_block_never_debits_its_own_leaf() {
+        let stores = zone_stores();
+        let mut reachability = MemoryReachabilityStore::new();
+        let mut relations = MemoryRelationsStore::new();
+        let headers = Arc::new(MemoryHeaderStore::new());
+        let zone = build_reclass_zone(&mut reachability, &mut relations, &headers);
+        let reachability_service = MTReachabilityService::new(Arc::new(RwLock::new(reachability)));
+        let relations_service = FutureIntersectRelations::new(relations, reachability_service.clone(), zone.g);
+        let manager = zone_manager(&stores, 0, zone.g, &headers, relations_service, reachability_service.clone());
+
+        manager.init_root();
+        let unit_blue = calc_work(0x207fffff);
+        // a's coloring merges r as its packet winner: r leafs blue.
+        manager
+            .insert(
+                zone.a,
+                Arc::new(ColoringData::new(
+                    3,
+                    unit_blue * 3,
+                    zone.g,
+                    BlockHashes::new(vec![zone.g, zone.r]),
+                    BlockHashes::new(Vec::new()),
+                    unit_blue,
+                )),
+            )
+            .unwrap();
+        // b's coloring drops r from the packet and votes it red: r is no chain
+        // descendant of b's own side, so the red is foreign and votes.
+        manager
+            .insert(
+                zone.b,
+                Arc::new(ColoringData::new(
+                    4,
+                    unit_blue * 4,
+                    zone.a,
+                    BlockHashes::new(vec![zone.a]),
+                    BlockHashes::new(vec![zone.r]),
+                    unit_blue,
+                )),
+            )
+            .unwrap();
+
+        let unit_work = SignedWork::from(unit_blue);
+        let tree = &stores.tree_store;
+        let blocks = vec![zone.g, zone.a, zone.b];
+        assert_states_match_oracle(&manager, &reachability_service, tree, zone.g, 0, &blocks, unit_work);
+
+        // Hand-derived state of b: the reclassified leaf keeps the work of its blue future (+1 from a, +1 from b) and pays no red of its own, while its red debits g alone; a keeps b's blue work only.
+        let key = ConflictZoneColoringKey::new(zone.g, zone.b, 0, false);
+        let version = tree.resolve_anchor(&key).unwrap().unwrap();
+        assert_eq!(
+            tree.scores(0, version).unwrap(),
+            vec![
+                LeafScore { value: zone.g, score: SignedWork::from(unit_blue * 2) },
+                LeafScore { value: zone.r, score: SignedWork::from(unit_blue * 2) },
+                LeafScore { value: zone.a, score: unit_work },
+                LeafScore { value: zone.b, score: SignedWork::zero() },
+            ],
+            "state(b): the reclassified leaf keeps its blue future and never pays its own red"
+        );
     }
 
     /// The gray-filter zone: the tip merges its own side's branch with the
