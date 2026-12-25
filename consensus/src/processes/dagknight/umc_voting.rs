@@ -96,7 +96,7 @@ pub struct VoteResult {
     pub accepted: bool,
     /// Arrivals the vote applied: the virtual mergeset.
     pub voting_blocks: u64,
-    /// The state the vote answered from, when the vote keeps one: the id a state-building vote published at or resolved, so a check on the vote reads the state that actually answered. A from-scratch vote names none.
+    /// The state the vote answered from, when the vote keeps one: the id a state-building vote published at or resolved. A from-scratch vote names none.
     #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
     pub answered_state: Option<u64>,
 }

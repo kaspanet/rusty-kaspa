@@ -78,7 +78,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         self
     }
 
-    /// Selects pure committed runs: the side's speculative state is never resumed, every vote applies its whole run over the selected parent's committed state.
+    /// Selects pure committed runs: the side's speculative state is never resumed, so a vote that builds applies its whole run over the selected parent's committed state; a view the zone already built still answers from the content key with zero applies.
     pub fn with_no_speculative(mut self, no_speculative: bool) -> Self {
         self.no_speculative = no_speculative;
         self
@@ -115,7 +115,7 @@ impl<O: HeaderStoreReader, R: ReachabilityStoreReader + Clone> TreeUmcVoter<O, R
         ConflictZoneColoringKey::new(ctx.conflict_genesis, hasher.finalize(), ctx.k, false)
     }
 
-    ////// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
+    /// Resolve the vote over `events`: the view's content key first, so a view the zone has already built answers from its published state with zero applies; a view new to the zone registers its key, builds on what [`Self::speculative_resume`] picks and publishes at the registered id whatever the deficit says.
     /// A registration whose publish never committed rebuilds at the id the key already has.
     /// A publish that lost the id to a concurrent vote for the identical view answers from the state that won it.
     /// Returns the qualification, the root minimum it rests on, and the state the answer came from.

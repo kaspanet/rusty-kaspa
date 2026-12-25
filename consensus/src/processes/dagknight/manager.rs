@@ -4740,9 +4740,8 @@ mod anchor_search_probes {
 
 // The diamond-coloring vote fixtures: the tree vote and the from-scratch baseline
 // must agree on the leaf scores, the root minimum and the decision of every zone
-// whose blocks draw diamond packets. The module runs only with the
-// baseline-debugging feature on, so the default suite is unaffected by fixtures
-// that pin behavior the incremental scorer does not yet have.
+// whose blocks draw diamond packets. Regression pins riding the baseline-debugging
+// build, the module runs only with that feature on.
 #[cfg(all(test, feature = "baseline-debugging"))]
 #[allow(clippy::arc_with_non_send_sync)]
 mod diamond_fixtures {
@@ -4769,14 +4768,17 @@ mod diamond_fixtures {
     const LOW: u32 = 0x207fffff; // work 2
     const HIGH: u32 = 0x1f0fffff; // work 4096
 
+    /// The block hash of the fixture id `x`.
     fn h(x: u64) -> Hash {
         Hash::from_u64_word(x)
     }
 
+    /// The fixture id of the block hash `x`.
     fn id(x: &Hash) -> u64 {
         x.to_le_u64()[3]
     }
 
+    /// The committed zone manager over the fixtures' store types.
     type Manager = ConflictZoneManager<DbConflictZoneColoringStore, MemoryHeaderStore, MemoryRelationsStore, MemoryReachabilityStore>;
 
     /// The shared stores of one growing zone: headers, reachability, relations and
@@ -4793,6 +4795,7 @@ mod diamond_fixtures {
     }
 
     impl Zone {
+        /// A fresh zone over empty stores: only the origin, every block added by the fixture.
         fn new() -> Self {
             let (db, tree_store, coloring, _arc_db) = test_facade_with_coloring();
             let mut reachability = MemoryReachabilityStore::new();
@@ -4839,19 +4842,10 @@ mod diamond_fixtures {
         /// The tips' latest common chain ancestor, as the executor computes it.
         fn lcca(&self, tips: &[u64]) -> u64 {
             let sp = |x: u64| id(&self.reach.get_chain_parent(h(x)));
-            let on_chain = |x: u64, a: u64| {
-                let mut cur = a;
-                while cur != 0 {
-                    if cur == x {
-                        return true;
-                    }
-                    cur = if cur == 1 { 0 } else { sp(cur) };
-                }
-                false
-            };
+            let rest: Vec<Hash> = tips[1..].iter().copied().map(h).collect();
             let mut cur = tips[0];
             while cur != 1 {
-                if tips[1..].iter().all(|&t| on_chain(cur, t)) {
+                if self.reach.is_chain_ancestor_of_all(h(cur), &rest) {
                     return cur;
                 }
                 cur = sp(cur);
@@ -4863,7 +4857,9 @@ mod diamond_fixtures {
     /// Both voters' answer over one side's virtual endpoint, plus the state the
     /// tree vote answered from, for the leaf-score comparison.
     struct VotePair {
+        /// The tree vote's answer.
         tree: VoteResult,
+        /// The baseline's answer to the same view.
         baseline: VoteResult,
         /// The tree state's leaf scores, in leaf order.
         tree_scores: Vec<(Hash, SignedWork)>,
@@ -4885,15 +4881,27 @@ mod diamond_fixtures {
             k,
             coloring_reader: mgr,
         };
-        let deficit = umc_deficit_work(k, h(root), &zone.headers);
-        let tree = TreeUmcVoter::new(zone.headers.clone(), zone.reach.clone(), zone.tree_store.clone(), deficit);
-        let baseline = BaselineUmcVoter::new(zone.headers.clone(), zone.reach.clone());
-        let tree_result = tree.vote(&ctx);
-        let baseline_result = baseline.vote(&ctx);
+        run_both_voters(&zone.headers, &zone.reach, &zone.tree_store, k, root, &ctx)
+    }
+
+    /// Both voters' answer over one voting context, with the leaf scores of the
+    /// state the tree vote answered from.
+    fn run_both_voters(
+        headers: &Arc<MemoryHeaderStore>,
+        reach: &MTReachabilityService<MemoryReachabilityStore>,
+        tree_store: &Arc<UmcTreeStores<Hash, SignedWork>>,
+        k: u16,
+        root: u64,
+        ctx: &UmcVotingContext<'_>,
+    ) -> VotePair {
+        let deficit = umc_deficit_work(k, h(root), headers);
+        let tree = TreeUmcVoter::new(headers.clone(), reach.clone(), tree_store.clone(), deficit);
+        let baseline = BaselineUmcVoter::new(headers.clone(), reach.clone());
+        let tree_result = tree.vote(ctx);
+        let baseline_result = baseline.vote(ctx);
         let answered_state = tree_result.answered_state.expect("the tree vote names the state it answered from");
-        let tree_scores =
-            zone.tree_store.scores(k, answered_state).unwrap().into_iter().map(|leaf| (leaf.value, leaf.score)).collect();
-        let baseline_scores = baseline.raw_scores(&ctx);
+        let tree_scores = tree_store.scores(k, answered_state).unwrap().into_iter().map(|leaf| (leaf.value, leaf.score)).collect();
+        let baseline_scores = baseline.raw_scores(ctx);
         VotePair { tree: tree_result, baseline: baseline_result, tree_scores, baseline_scores }
     }
 
@@ -5111,16 +5119,7 @@ mod diamond_fixtures {
                 k,
                 coloring_reader: &self.reader,
             };
-            let deficit = umc_deficit_work(k, h(root), &self.headers);
-            let tree = TreeUmcVoter::new(self.headers.clone(), self.reach.clone(), self.tree_store.clone(), deficit);
-            let baseline = BaselineUmcVoter::new(self.headers.clone(), self.reach.clone());
-            let tree_result = tree.vote(&ctx);
-            let baseline_result = baseline.vote(&ctx);
-            let answered_state = tree_result.answered_state.expect("the tree vote names the state it answered from");
-            let tree_scores =
-                self.tree_store.scores(k, answered_state).unwrap().into_iter().map(|leaf| (leaf.value, leaf.score)).collect();
-            let baseline_scores = baseline.raw_scores(&ctx);
-            VotePair { tree: tree_result, baseline: baseline_result, tree_scores, baseline_scores }
+            run_both_voters(&self.headers, &self.reach, &self.tree_store, k, root, &ctx)
         }
     }
 
@@ -5138,6 +5137,7 @@ mod diamond_fixtures {
         SyntheticZone::new(k, 2, spec, cds)
     }
 
+    /// The shared diamond skeleton as a spec: the chain the walk follows, the recordless escape branch, and the packet candidates off D via u.
     fn diamond_spec() -> SynSpec {
         vec![
             (1, vec![], 0, LOW),
@@ -5151,13 +5151,13 @@ mod diamond_fixtures {
         ]
     }
 
-    // A chain block and the virtual endpoint draw diamond packets over the same
-    // candidate set with different winners. The virtual's first draw over the
-    // tips picks P2; the next draw, over the same candidates after they settled,
-    // picks nobody, so the vote answers from the committed state. The side's
-    // published entry still holds the first draw, and the comparison reads that
-    // stale state against the current view: the entry's leaf set carries the
-    // first winner P2 while the baseline's blue set never heard of it.
+    /// A chain block and the virtual endpoint draw diamond packets over the same
+    /// candidate set with different winners. The virtual's first draw over the
+    /// tips picks P2; the next draw, over the same candidates after they settled,
+    /// picks nobody, so the vote answers from the committed state. The side's
+    /// published entry still holds the first draw, and the comparison reads that
+    /// stale state against the current view: the entry's leaf set carries the
+    /// first winner P2 while the baseline's blue set never heard of it.
     #[test]
     fn diamond_packet_competition_between_a_chain_block_and_the_virtual() {
         let spec = diamond_spec();
@@ -5183,12 +5183,12 @@ mod diamond_fixtures {
         assert_vote_matches_baseline(&second, "packet competition, second draw");
     }
 
-    // Two packet winners of successive chain colorings that are DAG-incomparable:
-    // the k = 0 empty-window case. T1's coloring picks P1 blue; T2's coloring
-    // picks T2's own incomparable sibling P2, and P2's work lands on every leaf
-    // including P1's. The window that would re-debit P1's leaf holds 2k-1 = 0
-    // leaves at k = 0, so the earlier winner's leaf carries the later winner's
-    // +w while the baseline, whose rule is the strict future, never gives it.
+    /// Two packet winners of successive chain colorings that are DAG-incomparable:
+    /// the k = 0 empty-window case. T1's coloring picks P1 blue; T2's coloring
+    /// picks T2's own incomparable sibling P2, and P2's work lands on every leaf
+    /// including P1's. The window that would re-debit P1's leaf holds 2k-1 = 0
+    /// leaves at k = 0, so the earlier winner's leaf carries the later winner's
+    /// +w while the baseline, whose rule is the strict future, never gives it.
     #[test]
     fn diamond_incomparable_winners_at_k0() {
         let spec = diamond_spec();
@@ -5209,11 +5209,11 @@ mod diamond_fixtures {
         assert_vote_matches_baseline(&pair, "incomparable winners at k=0");
     }
 
-    // One block winning two chain colorings' packets: P1 wins T1's packet and
-    // T2's packet too, so its blue event fires twice in the accumulated chain.
-    // Its own leaf must stay free of its own work while its ancestors take +w per
-    // occurrence: the baseline's duplicate blues entries carry identical scores,
-    // so the map form of the comparison stays lossless.
+    /// One block winning two chain colorings' packets: P1 wins T1's packet and
+    /// T2's packet too, so its blue event fires twice in the accumulated chain.
+    /// Its own leaf must stay free of its own work while its ancestors take +w per
+    /// occurrence: the baseline's duplicate blues entries carry identical scores,
+    /// so the map form of the comparison stays lossless.
     #[test]
     fn diamond_duplicate_winner_two_chain_colorings() {
         let spec = diamond_spec();
@@ -5235,10 +5235,10 @@ mod diamond_fixtures {
         assert_vote_matches_baseline(&pair, "duplicate winner");
     }
 
-    // A block blue in one chain coloring and red in a later one: P1 wins T1's
-    // packet, then loses T2's packet to P2 and arrives as a foreign red in T2's
-    // coloring. Its own red must never hit its own leaf, and its ancestors must
-    // net zero from the pair of events.
+    /// A block blue in one chain coloring and red in a later one: P1 wins T1's
+    /// packet, then loses T2's packet to P2 and arrives as a foreign red in T2's
+    /// coloring. Its own red must never hit its own leaf, and its ancestors must
+    /// net zero from the pair of events.
     #[test]
     fn diamond_blue_then_red_double_classification() {
         let spec: SynSpec = vec![
@@ -5268,13 +5268,13 @@ mod diamond_fixtures {
         assert_vote_matches_baseline(&pair, "blue-then-red double classification");
     }
 
-    // The fifth fixture, the virtual view's identity: two votes over the same
-    // colored arrival multiset in different internal orders resolve the same
-    // content key, so one registration id answers both, the second order from
-    // the state the first published, and both agree with the baseline.
-    //
-    // The virtual endpoint anchored at T1 draws both packet candidates blue;
-    // the two votes differ only in the mergeset's internal order.
+    /// The fifth fixture, the virtual view's identity: two votes over the same
+    /// colored arrival multiset in different internal orders resolve the same
+    /// content key, so one registration id answers both, the second order from
+    /// the state the first published, and both agree with the baseline.
+    ///
+    /// The virtual endpoint anchored at T1 draws both packet candidates blue;
+    /// the two votes differ only in the mergeset's internal order.
     #[test]
     fn diamond_same_multiset_in_two_orders_answers_through_one_registration() {
         let spec = diamond_spec();
@@ -5329,17 +5329,17 @@ mod diamond_fixtures {
         assert_vote_matches_baseline(&second, "same multiset, second order");
     }
 
-    // Speculative resume, extension valid: two consecutive votes for one side with
-    // the same selected parent, the second over a grown mergeset with stable
-    // colors. The extension must equal a from-scratch rebuild over the committed
-    // state with the whole current run.
-    //
-    // 1 genesis - 2 CG -+-- 4 S -- Z1(6) -- Z2(8)   side N: S's chain, then two
-    //                   |                                recordless candidates
-    //                   +-- 7 Y1                             side Y tip
-    //
-    // The first vote runs over [Z1, Y1], the second, after Z2 arrives, over the
-    // grown view; both anchor at S and the second extends the first.
+    /// Speculative resume, extension valid: two consecutive votes for one side with
+    /// the same selected parent, the second over a grown mergeset with stable
+    /// colors. The extension must equal a from-scratch rebuild over the committed
+    /// state with the whole current run.
+    ///
+    /// 1 genesis - 2 CG -+-- 4 S -- Z1(6) -- Z2(8)   side N: S's chain, then two
+    ///                   |                                recordless candidates
+    ///                   +-- 7 Y1                             side Y tip
+    ///
+    /// The first vote runs over [Z1, Y1], the second, after Z2 arrives, over the
+    /// grown view; both anchor at S and the second extends the first.
     #[test]
     fn speculative_extension_valid_equals_a_from_scratch_rebuild() {
         let zone = Zone::new();
@@ -5370,16 +5370,16 @@ mod diamond_fixtures {
         assert_vote_matches_baseline(&second, "extension valid, second view");
     }
 
-    // Speculative resume, reclassification: a packet winner changes color between
-    // two votes. The vote must rebuild on the committed state and still equal a
-    // from-scratch rebuild.
-    //
-    // 1 genesis - 2 CG -+-- 4 S -- W(6) -- M(9)   side N chain
-    //                   |    \-- W(5) via u(3), then H(8) heavy via u(3)
-    //                   +-- 7 Y1                        side Y tip
-    //
-    // The first vote's packet holds W; the heavy H arrives, wins the second vote's
-    // packet and W turns red in the second view, forcing the fallback.
+    /// Speculative resume, reclassification: a packet winner changes color between
+    /// two votes. The vote must rebuild on the committed state and still equal a
+    /// from-scratch rebuild.
+    ///
+    /// 1 genesis - 2 CG -+-- 4 S -- W(6) -- M(9)   side N chain
+    ///                   |    \-- W(5) via u(3), then H(8) heavy via u(3)
+    ///                   +-- 7 Y1                        side Y tip
+    ///
+    /// The first vote's packet holds W; the heavy H arrives, wins the second vote's
+    /// packet and W turns red in the second view, forcing the fallback.
     #[test]
     fn speculative_reclassification_forces_a_committed_rebuild() {
         let zone = Zone::new();

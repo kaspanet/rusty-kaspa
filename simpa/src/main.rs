@@ -108,7 +108,7 @@ struct Args {
     #[arg(long, default_value_t = false)]
     testnet11: bool,
 
-    /// Skips the UMC side states in dagknight's votes: every vote applies its whole run over the selected parent's committed state, isolating the incremental layer's contribution
+    /// Skips the UMC side states in dagknight's votes: a vote that builds applies its whole run over the selected parent's committed state while a view the zone already built still answers from the content key with zero applies, isolating the incremental layer's contribution
     #[arg(long, default_value_t = false)]
     umc_no_speculative: bool,
     /// Enable performance metrics: cpu, memory, disk io usage
