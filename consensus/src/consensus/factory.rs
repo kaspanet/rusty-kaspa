@@ -10,7 +10,7 @@ use kaspa_core::{debug, time::unix_now, warn};
 use kaspa_database::{
     prelude::{
         BatchDbWriter, CachePolicy, CachedDbAccess, CachedDbItem, DB, DirectDbWriter, RocksDbPreset, StoreError, StoreResult,
-        StoreResultExt,
+        StoreResultExt, delete_wal_subdir,
     },
     registry::DatabaseStorePrefixes,
 };
@@ -20,7 +20,13 @@ use kaspa_utils::mem_size::MemSizeEstimator;
 use parking_lot::RwLock;
 use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, error::Error, fs, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ConsensusEntry {
@@ -307,6 +313,15 @@ impl Factory {
         factory.delete_inactive_consensus_entries();
         factory
     }
+
+    /// Deletes the WAL subdirectory of a new consensus DB about to be created at `dir`, if the DB does not exist yet.
+    /// Such a subdirectory is left over by a deleted DB of the same name (e.g. by older versions, which did not
+    /// delete WAL subdirectories), and RocksDB refuses to create a new DB over its log files.
+    fn delete_stale_wal_subdir(&self, dir: &Path) {
+        if !dir.exists() {
+            delete_wal_subdir(self.wal_dir.as_deref(), dir).unwrap();
+        }
+    }
 }
 
 impl ConsensusFactory for Factory {
@@ -329,6 +344,9 @@ impl ConsensusFactory for Factory {
         };
 
         let dir = self.db_root_dir.join(entry.directory_name.clone());
+        if is_new_consensus {
+            self.delete_stale_wal_subdir(&dir);
+        }
         let db = kaspa_database::prelude::ConnBuilder::default()
             .with_db_path(dir)
             .with_parallelism(self.db_parallelism)
@@ -368,6 +386,7 @@ impl ConsensusFactory for Factory {
 
         let entry = self.management_store.write().new_staging_consensus_entry().unwrap();
         let dir = self.db_root_dir.join(entry.directory_name);
+        self.delete_stale_wal_subdir(&dir);
         let db = kaspa_database::prelude::ConnBuilder::default()
             .with_db_path(dir)
             .with_parallelism(self.db_parallelism)
@@ -418,16 +437,15 @@ impl ConsensusFactory for Factory {
             .filter_map(|entry_result| {
                 let entry = entry_result.unwrap();
                 let dir = self.db_root_dir.join(entry.directory_name.clone());
-                if dir.exists() {
-                    match fs::remove_dir_all(dir) {
-                        Ok(_) => Some(entry),
-                        Err(e) => {
-                            warn!("Error deleting consensus entry {}: {}", entry.key, e);
-                            None
-                        }
+                // Also delete the WAL subdirectory when the DB directory is already gone, completing an earlier partial delete
+                let result = if dir.exists() { fs::remove_dir_all(&dir) } else { Ok(()) }
+                    .and_then(|_| delete_wal_subdir(self.wal_dir.as_deref(), &dir));
+                match result {
+                    Ok(_) => Some(entry),
+                    Err(e) => {
+                        warn!("Error deleting consensus entry {}: {}", entry.key, e);
+                        None
                     }
-                } else {
-                    Some(entry)
                 }
             })
             .collect_vec();
@@ -441,7 +459,7 @@ impl ConsensusFactory for Factory {
         let mut write_guard = self.management_store.write();
         if let Some(entry) = write_guard.staging_consensus_entry() {
             let dir = self.db_root_dir.join(entry.directory_name.clone());
-            match fs::remove_dir_all(dir) {
+            match fs::remove_dir_all(&dir).and_then(|_| delete_wal_subdir(self.wal_dir.as_deref(), &dir)) {
                 Ok(_) => {
                     write_guard.delete_entry(entry).unwrap();
                 }
@@ -456,8 +474,91 @@ impl ConsensusFactory for Factory {
 
 #[cfg(test)]
 mod tests {
-    use super::MultiConsensusManagementStore;
-    use kaspa_database::{prelude::ConnBuilder, utils::get_kaspa_tempdir};
+    use super::{Factory, MultiConsensusManagementStore};
+    use kaspa_consensus_core::config::{ConfigBuilder, params::DEVNET_PARAMS};
+    use kaspa_consensus_notify::{notification::Notification, root::ConsensusNotificationRoot};
+    use kaspa_consensusmanager::ConsensusFactory;
+    use kaspa_database::{
+        prelude::{ConnBuilder, RocksDbPreset},
+        utils::get_kaspa_tempdir,
+    };
+    use std::{collections::HashSet, fs, path::Path, sync::Arc};
+
+    /// Returns a factory and the receiver of its notification channel, which has to be kept for the factory to stay open
+    fn new_factory(db_root_dir: &Path, meta_db_dir: &Path, wal_dir: &Path) -> (Factory, async_channel::Receiver<Notification>) {
+        let meta_db = ConnBuilder::default().with_db_path(meta_db_dir.to_owned()).with_files_limit(5).build().unwrap();
+        let (notification_sender, notification_receiver) = async_channel::unbounded();
+        let factory = Factory::new(
+            meta_db,
+            &ConfigBuilder::new(DEVNET_PARAMS).build(),
+            db_root_dir.to_owned(),
+            1,
+            Arc::new(ConsensusNotificationRoot::new(notification_sender)),
+            Default::default(),
+            Default::default(),
+            20,
+            Default::default(),
+            RocksDbPreset::Default,
+            RocksDbPreset::Default.mem_budget(1.0),
+            Some(wal_dir.to_owned()),
+            None,
+        );
+        (factory, notification_receiver)
+    }
+
+    #[test]
+    fn test_deleting_consensus_entries_deletes_their_wal_subdirs() {
+        let tempdir = get_kaspa_tempdir();
+        let (db_root_dir, wal_dir) = (tempdir.path().join("consensus"), tempdir.path().join("wal"));
+        let (factory, _notification_receiver) = new_factory(&db_root_dir, &tempdir.path().join("meta"), &wal_dir);
+        let wal_subdirs = || fs::read_dir(&wal_dir).unwrap().map(|entry| entry.unwrap().file_name()).collect::<HashSet<_>>();
+
+        // The first active consensus becomes inactive once a staging consensus is committed,
+        // and a second staging consensus is left uncommitted
+        let first = factory.new_active_consensus();
+        let committed = factory.new_staging_consensus();
+        factory.management_store.write().commit_staging_consensus().unwrap();
+        let uncommitted = factory.new_staging_consensus();
+        drop((first, committed, uncommitted));
+        assert_eq!(wal_subdirs().len(), 3);
+
+        factory.delete_staging_entry();
+        factory.delete_inactive_consensus_entries();
+
+        let active_dir = db_root_dir.join(factory.management_store.read().active_consensus_dir_name().unwrap().unwrap());
+        assert_eq!(
+            fs::read_dir(&db_root_dir).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>(),
+            vec![active_dir.clone()]
+        );
+        assert_eq!(wal_subdirs(), HashSet::from([active_dir.file_name().unwrap().to_owned()]));
+    }
+
+    #[test]
+    fn test_new_consensus_deletes_stale_wal_subdir() {
+        let tempdir = get_kaspa_tempdir();
+        let (db_root_dir, wal_dir) = (tempdir.path().join("consensus"), tempdir.path().join("wal"));
+
+        // A consensus DB deleted without its WAL subdirectory, as older versions did, leaves log files behind
+        // under a directory name that a reset DB reuses for its first consensus
+        let (factory, _notification_receiver) = new_factory(&db_root_dir, &tempdir.path().join("meta"), &wal_dir);
+        let first_dir = db_root_dir.join(factory.management_store.write().new_staging_consensus_entry().unwrap().directory_name);
+        drop(factory);
+        let db = ConnBuilder::default()
+            .with_db_path(first_dir.clone())
+            .with_files_limit(5)
+            .with_wal_dir(Some(wal_dir.clone()))
+            .build()
+            .unwrap();
+        db.put(b"key", b"value").unwrap();
+        drop(db);
+        fs::remove_dir_all(&db_root_dir).unwrap();
+
+        // A reset DB starts over with the same directory name for its first consensus
+        let (factory, _notification_receiver) = new_factory(&db_root_dir, &tempdir.path().join("reset-meta"), &wal_dir);
+        let (instance, _ctl) = factory.new_active_consensus();
+        assert_eq!(db_root_dir.join(factory.management_store.read().active_consensus_dir_name().unwrap().unwrap()), first_dir);
+        drop(instance);
+    }
 
     #[test]
     fn archival_node_flag_persists_after_reopen() {

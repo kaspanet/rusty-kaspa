@@ -137,12 +137,7 @@ macro_rules! default_opts {
         // Configure WAL directory if specified (for RAM cache / tmpfs)
         // Auto-generate unique subdirectory from database path to avoid conflicts
         if let Some(ref wal_base) = $self.wal_dir {
-            let db_name = $self
-                .db_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .expect(&format!("Invalid database path: {}", $self.db_path.display()));
-            let wal_subdir = wal_base.join(db_name);
+            let wal_subdir = super::wal_subdir(wal_base, &$self.db_path);
 
             // Create subdirectory if needed (each DB gets its own WAL space)
             std::fs::create_dir_all(&wal_subdir).expect(&format!(
