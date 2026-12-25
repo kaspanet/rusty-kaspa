@@ -103,6 +103,8 @@ pub struct DagknightExecutor<
     pub umc_tree_store: Arc<UmcTreeStores<Hash, SignedWork>>,
     pub reachability_service: MTReachabilityService<R>,
     pub counters: Arc<DagknightCounters>,
+    /// Skips the side's speculative states in every vote: pure committed runs, for isolating the incremental layer's contribution.
+    pub no_speculative: bool,
 }
 
 #[derive(Clone)]
@@ -247,8 +249,9 @@ impl<
             self.reachability_service.clone(),
             self.umc_tree_store.clone(),
             umc_deficit_work(k, conflict_genesis, &self.headers_store),
-        );
-        #[cfg(feature = "baseline-debugging")]
+        )
+        .with_no_speculative(self.no_speculative);
+        #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
         let voter = voter.with_counters(self.counters.clone());
         let ctx = UmcVotingContext { conflict_genesis, subgroup, virtual_cd, k, coloring_reader: conflict_zone_manager };
         voter.vote(&ctx)
@@ -772,6 +775,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
@@ -974,6 +978,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
         let mut builder = DagBuilder::new(&mut reachability, &mut relations);
@@ -1052,6 +1057,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability.clone()))),
             relations_store: Arc::new(RwLock::new(relations.clone())),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
 
@@ -1168,6 +1174,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
 
@@ -1218,6 +1225,7 @@ mod tests {
             reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
             relations_store: Arc::new(RwLock::new(relations)),
             counters: Arc::new(DagknightCounters::new()),
+            no_speculative: false,
             umc_tree_store: tree_store,
         };
 
@@ -1302,6 +1310,7 @@ mod tests {
                 reachability_service: MTReachabilityService::new(Arc::new(RwLock::new(reachability))),
                 relations_store: Arc::new(RwLock::new(relations_store)),
                 counters: Arc::new(DagknightCounters::new()),
+                no_speculative: false,
                 umc_tree_store: tree_store,
             };
             Self { executor, genesis, side1, side2, _db_lifetime: db_lifetime }

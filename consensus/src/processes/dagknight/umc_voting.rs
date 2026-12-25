@@ -477,6 +477,8 @@ mod tree_voter_tests {
         reachability::MemoryReachabilityStore,
         relations::MemoryRelationsStore,
     };
+    #[cfg(feature = "speculative-debugging")]
+    use crate::processes::dagknight::DagknightCounters;
     use crate::processes::dagknight::stores::DagKnightStores;
     use crate::processes::dagknight::{
         AncestryProbe, AppendableSegmentTreeApi, Arrival, OpenTree,
@@ -893,6 +895,97 @@ mod tree_voter_tests {
         let entry_after = rig.tree_store.speculative_entry(&side).unwrap().expect("the stale entry stands");
         assert_eq!(entry_after.id, stale.id, "the answer published nothing over the stale entry");
         assert_eq!(first.answered_state, Some(stale.id), "the first vote had answered from its own publish");
+    }
+
+    /// A repeat of an already built view records the content-key hit: the vote answered with zero applies, and the shadow decides still measure what the committed path would have applied.
+    #[cfg(feature = "speculative-debugging")]
+    #[test]
+    fn a_repeat_vote_records_the_content_key_hit() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let counters = Arc::new(DagknightCounters::new());
+        let voter = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            rig.tree_store.clone(),
+            umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
+        )
+        .with_counters(counters.clone());
+        let first = voter.vote(&fixture.context());
+        let second = voter.vote(&fixture.context());
+
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.from_content_key, 1, "the repeat answered from the view's registered key");
+        assert_eq!(snapshot.total_applied_blocks, first.voting_blocks, "only the first vote applied arrivals");
+        assert_eq!(snapshot.total_from_committed, 1, "the first vote built over the committed state");
+        assert_eq!(snapshot.total_from_speculative, 0, "no vote extended a side state");
+        assert_eq!(snapshot.shadow_applied, 2 * second.voting_blocks, "every vote's shadow applied the whole run");
+        assert_eq!(snapshot.rebuilds_by_reclassification, 0, "no fallback happened");
+    }
+
+    /// A vote whose arrival changed color records the reclassification fallback: the extension checks failed on the color, so the run rebuilt on the committed state.
+    #[cfg(feature = "speculative-debugging")]
+    #[test]
+    fn a_changed_color_records_the_reclassification_rebuild() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let counters = Arc::new(DagknightCounters::new());
+        let voter = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            rig.tree_store.clone(),
+            umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
+        )
+        .with_counters(counters.clone());
+        let moved: Hash = 17_u64.into();
+        let blue_first = {
+            let reds: Vec<Hash> = fixture.virtual_cd.reds.iter().copied().filter(|red| *red != moved).collect();
+            Arc::new(make_cd(fixture.virtual_cd.selected_anchor, vec![fixture.virtual_cd.selected_anchor, moved], reds, 0))
+        };
+        let blue_first_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &blue_first,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        voter.vote(&blue_first_ctx);
+        voter.vote(&fixture.context());
+
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.rebuilds_by_reclassification, 1, "the changed color forced the rebuild");
+        assert_eq!(snapshot.total_from_committed, 2, "both votes built over the committed state");
+        assert_eq!(snapshot.from_content_key, 0, "neither view was built before");
+    }
+
+    /// A vote whose selected parent moved records no reclassification: a parent move is a normal miss, not a check failure, and neither vote touched the content keys.
+    #[cfg(feature = "speculative-debugging")]
+    #[test]
+    fn a_parent_move_records_no_reclassification() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let counters = Arc::new(DagknightCounters::new());
+        let voter = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            rig.tree_store.clone(),
+            umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
+        )
+        .with_counters(counters.clone());
+        voter.vote(&fixture.context());
+        let moved = Arc::new(make_cd(9_u64.into(), vec![9_u64.into()], vec![], 8));
+        let moved_ctx = UmcVotingContext {
+            conflict_genesis: fixture.conflict_genesis,
+            subgroup: &fixture.subgroup,
+            virtual_cd: &moved,
+            k: fixture.k,
+            coloring_reader: &fixture.reader,
+        };
+        voter.vote(&moved_ctx);
+
+        let snapshot = counters.snapshot();
+        assert_eq!(snapshot.rebuilds_by_reclassification, 0, "a parent move is a normal miss");
+        assert_eq!(snapshot.from_content_key, 0, "neither view was built before");
     }
 
     /// A blue arrival extends the previous run as a red one does: with the

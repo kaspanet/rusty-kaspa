@@ -4312,6 +4312,7 @@ mod anchor_search_probes {
                 relations_store: relations.clone(),
                 counters: Arc::new(DagknightCounters::new()),
                 umc_tree_store: tree_store,
+                no_speculative: false,
             };
             Self { reachability, relations, topology_store, topology, headers, executor, _tree_lifetime: tree_lifetime }
         }
