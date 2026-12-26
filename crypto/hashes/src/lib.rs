@@ -21,6 +21,7 @@ use kaspa_utils::{
     hex::{FromHex, ToHex},
     serde_impl_deser_fixed_bytes_ref, serde_impl_ser_fixed_bytes_ref,
 };
+#[cfg(feature = "wasm-bindgen")]
 use wasm_bindgen::prelude::*;
 
 // export libraries so it's possible to use macros
@@ -41,7 +42,7 @@ pub use hashers::*;
     feature = "zerocopy",
     derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable, zerocopy::KnownLayout, zerocopy::Unaligned)
 )]
-#[wasm_bindgen]
+#[cfg_attr(feature = "wasm-bindgen", wasm_bindgen)]
 #[repr(transparent)]
 pub struct Hash([u8; HASH_SIZE]);
 
@@ -203,6 +204,7 @@ impl FromHex for Hash {
 #[cfg(feature = "mem_size")]
 impl kaspa_utils::mem_size::MemSizeEstimator for Hash {}
 
+#[cfg(feature = "wasm-bindgen")]
 #[wasm_bindgen]
 impl Hash {
     #[wasm_bindgen(constructor)]

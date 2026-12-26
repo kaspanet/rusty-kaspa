@@ -28,7 +28,7 @@ smallvec.workspace = true
 thiserror.workspace = true
 triggered = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4", "fast-rng", "serde", "js"], optional = true }
-wasm-bindgen.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rlimit = { workspace = true, optional = true }
@@ -47,8 +47,9 @@ name = "bench"
 harness = false
 
 [features]
-default = ["std", "sync", "mem_size", "sim", "triggers", "hashmap", "peer-id"]
-std = ["async-channel/std", "borsh/std","faster-hex/std", "ipnet/std", "itertools/use_std", "log/std", "once_cell/std", "serde/std", "sha2/std", "thiserror/std", "uuid/std", "wasm-bindgen/std"]
+default = ["std", "sync", "mem_size", "sim", "triggers", "hashmap", "peer-id", "wasm-bindgen"]
+std = ["async-channel/std", "borsh/std","faster-hex/std", "ipnet/std", "itertools/use_std", "log/std", "once_cell/std", "serde/std", "sha2/std", "thiserror/std", "uuid?/std", "wasm-bindgen?/std"]
+wasm-bindgen = ["dep:wasm-bindgen"]
 
 semaphore-trace = []
 sync = ["std", "dep:event-listener"]

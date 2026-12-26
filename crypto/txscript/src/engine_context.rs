@@ -8,6 +8,7 @@ use kaspa_consensus_core::hashing::sighash::{SigHashReusedValues, SigHashReusedV
 pub struct MissingReusedValues;
 
 pub struct EngineContext<'a, Reused> {
+    #[cfg_attr(not(feature = "secp256k1"), allow(dead_code))]
     pub(crate) reused_values: &'a Reused,
     pub(crate) sig_cache: &'a SigCache,
     pub(crate) covenants_ctx: &'a CovenantsContext,

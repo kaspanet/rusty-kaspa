@@ -13,9 +13,11 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "peer-id")]
 use uuid::Uuid;
+#[cfg(feature = "wasm-bindgen")]
 use wasm_bindgen::prelude::*;
 
 // A network address serialization of [`ContextualNetAddress`].
+#[cfg(feature = "wasm-bindgen")]
 #[wasm_bindgen(typescript_custom_section)]
 const TS_IP_ADDRESS: &'static str = r#"
     /**

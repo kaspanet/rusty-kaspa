@@ -77,12 +77,14 @@ pub const ZERO_SIG: &[u8] = &[0u8; 64];
 
 pub type DynOpcodeImplementation<Tx, Reused> = Box<dyn OpCodeImplementation<Tx, Reused>>;
 
+#[cfg(feature = "secp256k1")]
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum Signature {
     Secp256k1(secp256k1::schnorr::Signature),
     Ecdsa(secp256k1::ecdsa::Signature),
 }
 
+#[cfg(feature = "secp256k1")]
 #[derive(Clone, Hash, PartialEq, Eq)]
 enum PublicKey {
     Schnorr(secp256k1::XOnlyPublicKey),
@@ -90,12 +92,17 @@ enum PublicKey {
 }
 
 // TODO: Make it pub(crate)
+#[cfg(feature = "secp256k1")]
 #[derive(Clone, Hash, PartialEq, Eq)]
 pub struct SigCacheKey {
     signature: Signature,
     pub_key: PublicKey,
     message: secp256k1::Message,
 }
+
+#[cfg(not(feature = "secp256k1"))]
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub struct SigCacheKey;
 
 enum ScriptSource<'a, T: VerifiableTransaction> {
     TxInput { tx: &'a T, input: &'a TransactionInput, idx: usize, utxo_entry: &'a UtxoEntry, is_p2sh: bool },
@@ -414,6 +421,7 @@ pub fn is_unspendable<T: VerifiableTransaction, Reused: SigHashReusedValues>(scr
 }
 
 /// Translates a `secp256k1::Error` into the self-contained [`Secp256k1Error`].
+#[cfg(feature = "secp256k1")]
 fn map_secp_error(err: secp256k1::Error) -> Secp256k1Error {
     use secp256k1::Error;
     match err {
@@ -862,18 +870,26 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         F: FnOnce(&Reused) -> Hash,
     {
         self.consume_sig_op_cost(1)?;
-        let pk = secp256k1::XOnlyPublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
-        let sig = secp256k1::schnorr::Signature::from_slice(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
-        let msg_hash = msg_hash(self.reused_values);
-        let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
-        let sig_cache_key = SigCacheKey { signature: Signature::Secp256k1(sig), pub_key: PublicKey::Schnorr(pk), message: secp_msg };
+        #[cfg(feature = "secp256k1")]
+        {
+            let pk = secp256k1::XOnlyPublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
+            let sig = secp256k1::schnorr::Signature::from_slice(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
+            let msg_hash = msg_hash(self.reused_values);
+            let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
+            let sig_cache_key = SigCacheKey { signature: Signature::Secp256k1(sig), pub_key: PublicKey::Schnorr(pk), message: secp_msg };
 
-        if let Some(valid) = self.sig_cache.get(&sig_cache_key) {
-            Ok(valid)
-        } else {
-            let valid = sig.verify(&secp_msg, &pk).is_ok();
-            self.sig_cache.insert(sig_cache_key, valid);
-            Ok(valid)
+            if let Some(valid) = self.sig_cache.get(&sig_cache_key) {
+                Ok(valid)
+            } else {
+                let valid = sig.verify(&secp_msg, &pk).is_ok();
+                self.sig_cache.insert(sig_cache_key, valid);
+                Ok(valid)
+            }
+        }
+        #[cfg(not(feature = "secp256k1"))]
+        {
+            let _ = (key, sig, msg_hash);
+            Err(TxScriptError::InvalidSignature(Secp256k1Error::IncorrectSignature))
         }
     }
 
@@ -892,18 +908,26 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
     {
         self.consume_sig_op_cost(1)?;
         Self::check_pub_key_encoding_ecdsa(key)?;
-        let pk = secp256k1::PublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
-        let sig = secp256k1::ecdsa::Signature::from_compact(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
-        let msg_hash = msg_hash(self.reused_values);
-        let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
-        let sig_cache_key = SigCacheKey { signature: Signature::Ecdsa(sig), pub_key: PublicKey::Ecdsa(pk), message: secp_msg };
+        #[cfg(feature = "secp256k1")]
+        {
+            let pk = secp256k1::PublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
+            let sig = secp256k1::ecdsa::Signature::from_compact(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
+            let msg_hash = msg_hash(self.reused_values);
+            let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
+            let sig_cache_key = SigCacheKey { signature: Signature::Ecdsa(sig), pub_key: PublicKey::Ecdsa(pk), message: secp_msg };
 
-        if let Some(valid) = self.sig_cache.get(&sig_cache_key) {
-            Ok(valid)
-        } else {
-            let valid = sig.verify(&secp_msg, &pk).is_ok();
-            self.sig_cache.insert(sig_cache_key, valid);
-            Ok(valid)
+            if let Some(valid) = self.sig_cache.get(&sig_cache_key) {
+                Ok(valid)
+            } else {
+                let valid = sig.verify(&secp_msg, &pk).is_ok();
+                self.sig_cache.insert(sig_cache_key, valid);
+                Ok(valid)
+            }
+        }
+        #[cfg(not(feature = "secp256k1"))]
+        {
+            let _ = (sig, msg_hash);
+            Err(TxScriptError::InvalidSignature(Secp256k1Error::IncorrectSignature))
         }
     }
 }
