@@ -10,11 +10,12 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["keccak?/asm", "mem_size", "std", "workflow"]
+default = ["keccak?/asm", "mem_size", "std", "workflow", "wasm-bindgen"]
 no-asm = ["keccak"]
 mem_size = ["kaspa-utils/mem_size"]
-std = ["blake2b_simd/std", "blake3/std", "borsh/std", "faster-hex/std", "js-sys?/std", "kaspa-utils/std", "serde/std", "sha2/std", "wasm-bindgen/std"]
-workflow = ["std", "dep:workflow-wasm", "dep:js-sys"]
+std = ["blake2b_simd/std", "blake3/std", "borsh/std", "faster-hex/std", "js-sys?/std", "kaspa-utils/std", "serde/std", "sha2/std", "wasm-bindgen?/std"]
+wasm-bindgen = ["dep:wasm-bindgen"]
+workflow = ["std", "wasm-bindgen", "dep:workflow-wasm", "dep:js-sys"]
 zerocopy = ["dep:zerocopy"]
 
 [dependencies]
@@ -28,7 +29,7 @@ keccak = { workspace = true, optional = true }
 serde.workspace = true
 sha2.workspace = true
 sha2-const-stable.workspace = true
-wasm-bindgen.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
 workflow-wasm = { workspace = true, optional = true }
 zerocopy = { workspace = true, optional = true }
 

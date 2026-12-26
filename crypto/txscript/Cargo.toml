@@ -13,16 +13,33 @@ repository.workspace = true
 name = "kip-10"
 
 [features]
-wasm32-core = ["dep:js-sys", "dep:kaspa-wasm-core"]
+default = ["wasm-bindgen", "rand", "zk-precompiles", "secp256k1"]
+wasm-bindgen = ["dep:wasm-bindgen", "dep:serde-wasm-bindgen", "dep:workflow-wasm"]
+wasm32-core = ["wasm-bindgen", "dep:js-sys", "dep:kaspa-wasm-core", "dep:getrandom_03"]
 wasm32-sdk = ["wasm32-core", "kaspa-consensus-core/wasm32-sdk"]
+rand = ["dep:rand", "secp256k1?/rand-std"]
+secp256k1 = ["dep:secp256k1"]
+zk-precompiles = [
+    "dep:ark-bn254",
+    "dep:ark-ec",
+    "dep:ark-groth16",
+    "dep:ark-relations",
+    "dep:ark-serialize",
+    "dep:ark-snark",
+    "dep:risc0-binfmt",
+    "dep:kaspa-r0-recursion-legacy",
+    "dep:risc0-core",
+    "dep:risc0-zkp",
+    "dep:getrandom_03",
+]
 
 [dependencies]
-ark-bn254.workspace = true
-ark-ec.workspace = true
-ark-groth16.workspace = true
-ark-relations.workspace = true
-ark-serialize.workspace = true
-ark-snark.workspace = true
+ark-bn254 = { workspace = true, optional = true }
+ark-ec = { workspace = true, optional = true }
+ark-groth16 = { workspace = true, optional = true }
+ark-relations = { workspace = true, optional = true }
+ark-serialize = { workspace = true, optional = true }
+ark-snark = { workspace = true, optional = true }
 blake2b_simd.workspace = true
 blake3.workspace = true
 borsh.workspace = true
@@ -33,30 +50,30 @@ indexmap.workspace = true
 itertools.workspace = true
 js-sys = { workspace = true, optional = true }
 kaspa-addresses.workspace = true
-kaspa-consensus-core.workspace = true
+kaspa-consensus-core = { version = "2.3.0", path = "../../consensus/core", default-features = false, features = ["std", "sighash-sync"] }
 kaspa-hashes.workspace = true
 kaspa-txscript-errors = { workspace = true, features = ["std"] }
 kaspa-utils.workspace = true
 kaspa-wasm-core = { workspace = true, optional = true }
 log.workspace = true
 parking_lot.workspace = true
-rand.workspace = true
-risc0-binfmt.workspace = true
-kaspa-r0-recursion-legacy.workspace = true
-risc0-core.workspace = true
-risc0-zkp.workspace = true
-secp256k1 = { workspace = true, features = ["std", "global-context", "rand-std", "serde"] }
-serde-wasm-bindgen.workspace = true
+rand = { workspace = true, optional = true }
+risc0-binfmt = { workspace = true, optional = true }
+kaspa-r0-recursion-legacy = { workspace = true, optional = true }
+risc0-core = { workspace = true, optional = true }
+risc0-zkp = { workspace = true, optional = true }
+secp256k1 = { workspace = true, features = ["std", "global-context", "serde"], optional = true }
+serde-wasm-bindgen = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
-wasm-bindgen.workspace = true
-workflow-wasm.workspace = true
+wasm-bindgen = { workspace = true, optional = true }
+workflow-wasm = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom_03 = { workspace = true, features = ["wasm_js"] }
+getrandom_03 = { workspace = true, features = ["wasm_js"], optional = true }
 
 # Pull risc0-zkvm-platform directly with `export-syscalls` so it defines its
 # host stubs (e.g. sys_alloc_aligned as `unimplemented!()`); otherwise the symbol

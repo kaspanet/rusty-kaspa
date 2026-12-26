@@ -118,11 +118,11 @@ impl<'de> Deserialize<'de> for ScriptPublicKey {
             type Value = ScriptPublicKey;
 
             fn expecting(&self, formatter: &mut Formatter) -> core::fmt::Result {
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
                 {
                     write!(formatter, "string-type: string, str; bytes-type: slice of bytes, vec of bytes; map; number-type - pointer")
                 }
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(all(target_arch = "wasm32", feature = "wasm32-sdk")))]
                 {
                     write!(formatter, "string-type: string, str; bytes-type: slice of bytes, vec of bytes; map")
                 }
@@ -136,14 +136,14 @@ impl<'de> Deserialize<'de> for ScriptPublicKey {
             // - review multiple integer mappings (are they all needed?)
             // - consider manual marshaling of RPC data structures
             // (which is now possible due to the introduction of the kaspa-consensus-wasm crate)
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
             fn visit_i32<E>(self, v: i32) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
                 self.visit_u32(v as u32)
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
             fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
@@ -151,21 +151,21 @@ impl<'de> Deserialize<'de> for ScriptPublicKey {
                 self.visit_u32(v as u32)
             }
 
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
             fn visit_f32<E>(self, v: f32) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
                 self.visit_u32(v as u32)
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
             fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
                 self.visit_u32(v as u32)
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
             fn visit_u32<E>(self, v: u32) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
@@ -174,7 +174,7 @@ impl<'de> Deserialize<'de> for ScriptPublicKey {
                 let instance_ref = unsafe { Self::Value::ref_from_abi(wasm_bindgen::__rt::WasmPtr::from_usize(v as usize)) }; // todo add checks for safecast
                 Ok(instance_ref.clone())
             }
-            #[cfg(target_arch = "wasm32")]
+            #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
             fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
@@ -394,9 +394,9 @@ impl TryCastFromJs for ScriptPublicKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
     use js_sys::Object;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
     use wasm_bindgen::__rt::IntoJsResult;
 
     #[test]
@@ -429,12 +429,12 @@ mod tests {
         assert_eq!(spk, spk2);
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
     use wasm_bindgen_test::wasm_bindgen_test;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
     use workflow_wasm::serde::{from_value, to_value};
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
     #[wasm_bindgen_test]
     pub fn test_wasm_serde_constructor() {
         let version = 0xc0de;
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(JsValue::from_str("string"), spk_js.js_typeof());
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
     #[wasm_bindgen_test]
     pub fn test_wasm_serde_js_spk_object() {
         let version = 0xc0de;
@@ -472,7 +472,7 @@ mod tests {
         assert_eq!(spk, actual);
     }
 
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", feature = "wasm32-sdk"))]
     #[wasm_bindgen_test]
     pub fn test_wasm_serde_spk_object() {
         let version = 0xc0de;

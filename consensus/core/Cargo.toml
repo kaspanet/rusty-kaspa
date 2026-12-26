@@ -48,6 +48,7 @@ wasm32-sdk = [
     "std",
     "kaspa-addresses/wasm32-sdk",
     "dep:getrandom",
+    "dep:getrandom_03",
     "dep:wasm-bindgen",
     "dep:js-sys",
     "dep:serde-wasm-bindgen",
@@ -96,7 +97,7 @@ workflow-serializer = { workspace = true, optional = true }
 workflow-wasm = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom_03 = { workspace = true, features = ["wasm_js"] }
+getrandom_03 = { workspace = true, features = ["wasm_js"], optional = true }
 
 [dev-dependencies]
 criterion.workspace = true

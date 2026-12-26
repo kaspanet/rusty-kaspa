@@ -1,5 +1,6 @@
 use indexmap::IndexMap;
 use parking_lot::RwLock;
+#[cfg(feature = "rand")]
 use rand::Rng;
 use std::{
     collections::hash_map::RandomState,
@@ -14,7 +15,9 @@ use std::{
 pub struct Cache<TKey: Clone + std::hash::Hash + Eq + Send + Sync, TData: Clone + Send + Sync, S = RandomState> {
     // We use IndexMap and not HashMap, because it makes it cheaper to remove a random element when the cache is full.
     map: Arc<RwLock<IndexMap<TKey, TData, S>>>,
+    #[cfg_attr(not(feature = "secp256k1"), allow(dead_code))]
     size: usize,
+    #[cfg_attr(not(feature = "secp256k1"), allow(dead_code))]
     counters: Arc<TxScriptCacheCounters>,
 }
 
@@ -35,19 +38,24 @@ impl<TKey: Clone + std::hash::Hash + Eq + Send + Sync, TData: Clone + Send + Syn
         self.map.write().clear();
     }
 
+    #[cfg_attr(not(feature = "secp256k1"), allow(dead_code))]
     pub(crate) fn get(&self, key: &TKey) -> Option<TData> {
         self.map.read().get(key).cloned().inspect(|_data| {
             self.counters.get_counts.fetch_add(1, Ordering::Relaxed);
         })
     }
 
+    #[cfg_attr(not(feature = "secp256k1"), allow(dead_code))]
     pub(crate) fn insert(&self, key: TKey, data: TData) {
         if self.size == 0 {
             return;
         }
         let mut write_guard = self.map.write();
         if write_guard.len() == self.size {
+            #[cfg(feature = "rand")]
             write_guard.swap_remove_index(rand::thread_rng().gen_range(0..self.size));
+            #[cfg(not(feature = "rand"))]
+            write_guard.swap_remove_index(0);
         }
         write_guard.insert(key, data);
         self.counters.insert_counts.fetch_add(1, Ordering::Relaxed);
