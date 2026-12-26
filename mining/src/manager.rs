@@ -30,7 +30,7 @@ use kaspa_consensus_core::{
     block::{BlockTemplate, TemplateBuildMode, TemplateTransactionSelector},
     coinbase::MinerData,
     errors::{block::RuleError as BlockRuleError, tx::TxRuleError},
-    mass::{BlockLaneLimits, BlockMassLimits},
+    mass::{BlockLaneLimits, BlockMassLimits, MassCofactors},
     tx::{MutableTransaction, Transaction, TransactionId},
 };
 use kaspa_consensusmanager::{ConsensusProxy, spawn_blocking};
@@ -259,7 +259,9 @@ impl MiningManager {
             let BlockTemplate { block: kaspa_consensus_core::block::MutableBlock { transactions, .. }, calculated_fees, .. } =
                 self.get_block_template(consensus, &miner_data)?;
 
-            let Some(Stats { max, median, min }) = feerate_stats(transactions, calculated_fees) else {
+            let Some(Stats { max, median, min }) =
+                feerate_stats(consensus, &self.config.mempool_mass_cofactors, transactions, calculated_fees)
+            else {
                 return Ok(resp);
             };
 
@@ -1074,10 +1076,14 @@ struct Stats {
 }
 /// Calculates the maximum, median, and minimum fee rates (fee per unit mass)
 /// for a set of transactions, excluding the first transaction which is assumed
-/// to be the coinbase transaction.
+/// to be the coinbase transaction. Fee rates are the ones used by the mempool,
+/// see [`MutableTransaction::calculated_feerate`].
 ///
 /// # Arguments
 ///
+/// * `consensus` - Used for calculating the non-contextual masses, which are not
+///   part of the block template.
+/// * `cofactors` - The mempool mass cofactors.
 /// * `transactions` - A vector of `Transaction` objects. The first transaction
 ///   is assumed to be the coinbase transaction and is excluded from fee rate
 ///   calculations.
@@ -1089,8 +1095,13 @@ struct Stats {
 ///
 /// Returns an `Option<Stats>` containing the maximum, median, and minimum fee
 /// rates if the input vectors are valid. Returns `None` if the vectors are
-/// empty or if the lengths are inconsistent.
-fn feerate_stats(transactions: Vec<Transaction>, calculated_fees: Vec<u64>) -> Option<Stats> {
+/// empty, if the lengths are inconsistent or if any of the fee rates is not computable.
+fn feerate_stats(
+    consensus: &dyn ConsensusApi,
+    cofactors: &MassCofactors,
+    transactions: Vec<Transaction>,
+    calculated_fees: Vec<u64>,
+) -> Option<Stats> {
     if calculated_fees.is_empty() {
         return None;
     }
@@ -1104,15 +1115,18 @@ fn feerate_stats(transactions: Vec<Transaction>, calculated_fees: Vec<u64>) -> O
         return None;
     }
     debug_assert!(transactions[0].is_coinbase());
-    let mut feerates = calculated_fees
+    let mut feerates = transactions
         .into_iter()
-        .zip(transactions
-            .iter()
-            // skip coinbase tx
-            .skip(1)
-            .map(Transaction::storage_mass))
-        .map(|(fee, mass)| fee as f64 / mass as f64)
-        .collect_vec();
+        // skip coinbase tx
+        .skip(1)
+        .zip(calculated_fees)
+        .map(|(tx, fee)| {
+            let calculated_non_contextual_masses = consensus.calculate_transaction_non_contextual_masses(&tx).ok();
+            let mtx = MutableTransaction { calculated_fee: Some(fee), calculated_non_contextual_masses, ..MutableTransaction::new(tx) };
+            // A zero mass results in a non-finite feerate
+            mtx.calculated_feerate(cofactors).filter(|feerate| feerate.is_finite())
+        })
+        .collect::<Option<Vec<_>>>()?;
     feerates.sort_unstable_by(f64::total_cmp);
 
     #[allow(clippy::arithmetic_side_effects, reason = "Empty fees is checked above.")]
@@ -1126,13 +1140,14 @@ fn feerate_stats(transactions: Vec<Transaction>, calculated_fees: Vec<u64>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kaspa_consensus_core::subnets;
+    use crate::testutils::consensus_mock::ConsensusMock;
+    use kaspa_consensus_core::{mass::transaction_estimated_serialized_size, subnets};
     use std::iter::repeat_n;
 
-    fn transactions(length: usize) -> Vec<Transaction> {
+    fn transactions(length: usize, storage_mass: u64) -> Vec<Transaction> {
         let tx = || {
             let tx = Transaction::new(0, vec![], vec![], 0, Default::default(), 0, vec![]);
-            tx.set_storage_mass(2);
+            tx.set_storage_mass(storage_mass);
             tx
         };
         let mut txs = repeat_n(tx(), length).collect_vec();
@@ -1140,27 +1155,53 @@ mod tests {
         txs
     }
 
+    fn mock_feerate_stats(limits: BlockMassLimits, transactions: Vec<Transaction>, calculated_fees: Vec<u64>) -> Option<Stats> {
+        feerate_stats(&ConsensusMock::new(), &limits.cofactors(), transactions, calculated_fees)
+    }
+
+    const LIMITS: BlockMassLimits = BlockMassLimits::with_shared_limit(500_000);
+
     #[test]
     fn feerate_stats_test() {
-        let calculated_fees = vec![100u64, 200, 300, 400];
-        let txs = transactions(calculated_fees.len() + 1);
-        let Stats { max, median, min } = feerate_stats(txs, calculated_fees).unwrap();
-        assert_eq!(max, 200.0);
-        assert_eq!(median, 150.0);
-        assert_eq!(min, 50.0);
+        // The mock sets both compute and transient masses to the serialized size
+        let size = transaction_estimated_serialized_size(&transactions(2, 0)[1]);
+        let cases = [
+            ("no storage mass", LIMITS, 0, size),
+            ("low storage mass", LIMITS, 2, size),
+            ("dominant storage mass", LIMITS, 2 * size, 2 * size),
+            ("scaled transient mass", BlockMassLimits { transient: LIMITS.transient / 4, ..LIMITS }, 2 * size, 4 * size),
+        ];
+        for (name, limits, storage_mass, mass) in cases {
+            let calculated_fees = vec![100u64, 200, 300, 400];
+            let txs = transactions(calculated_fees.len() + 1, storage_mass);
+            let Stats { max, median, min } = mock_feerate_stats(limits, txs, calculated_fees).unwrap();
+            assert_eq!(max, 400.0 / mass as f64, "{name}");
+            assert_eq!(median, 300.0 / mass as f64, "{name}");
+            assert_eq!(min, 100.0 / mass as f64, "{name}");
+        }
+    }
+
+    #[test]
+    fn feerate_stats_zero_mass_test() {
+        // The mock sets zero masses for coinbase transactions
+        for fee in [0, 100] {
+            let mut txs = transactions(3, 0);
+            txs[2].subnetwork_id = subnets::SUBNETWORK_ID_COINBASE;
+            assert!(mock_feerate_stats(LIMITS, txs, vec![100, fee]).is_none());
+        }
     }
 
     #[test]
     fn feerate_stats_empty_test() {
         let calculated_fees = vec![];
-        let txs = transactions(calculated_fees.len() + 1);
-        assert!(feerate_stats(txs, calculated_fees).is_none());
+        let txs = transactions(calculated_fees.len() + 1, 2);
+        assert!(mock_feerate_stats(LIMITS, txs, calculated_fees).is_none());
     }
 
     #[test]
     fn feerate_stats_inconsistent_test() {
         let calculated_fees = vec![100u64, 200, 300, 400];
-        let txs = transactions(calculated_fees.len());
-        assert!(feerate_stats(txs, calculated_fees).is_none());
+        let txs = transactions(calculated_fees.len(), 2);
+        assert!(mock_feerate_stats(LIMITS, txs, calculated_fees).is_none());
     }
 }
