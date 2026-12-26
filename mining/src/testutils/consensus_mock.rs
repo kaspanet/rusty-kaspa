@@ -89,6 +89,16 @@ impl ConsensusApi for ConsensusMock {
         _build_mode: TemplateBuildMode,
     ) -> Result<BlockTemplate, RuleError> {
         let mut txs = tx_selector.select_transactions();
+        let utxos = self.utxos.read();
+        let calculated_fees = txs
+            .iter()
+            .map(|tx| {
+                let total_in: u64 = tx.inputs.iter().filter_map(|x| utxos.get(&x.previous_outpoint)).map(|x| x.amount).sum();
+                let total_out: u64 = tx.outputs.iter().map(|x| x.value).sum();
+                // Some tests fill the UTXO entries manually, in which case the inputs are unknown here
+                total_in.saturating_sub(total_out)
+            })
+            .collect();
         let coinbase_manager = CoinbaseManagerMock::new();
         let coinbase = coinbase_manager.expected_coinbase_transaction(miner_data.clone());
         txs.insert(0, coinbase.tx);
@@ -110,7 +120,7 @@ impl ConsensusApi for ConsensusMock {
         );
         let mutable_block = MutableBlock::new(header, txs);
 
-        Ok(BlockTemplate::new(mutable_block, miner_data, coinbase.has_red_reward, now, 0, ZERO_HASH, vec![]))
+        Ok(BlockTemplate::new(mutable_block, miner_data, coinbase.has_red_reward, now, 0, ZERO_HASH, calculated_fees))
     }
 
     fn validate_mempool_transaction(&self, mutable_tx: &mut MutableTransaction, _: &TransactionValidationArgs) -> TxResult<()> {

@@ -1254,6 +1254,38 @@ mod tests {
         }
     }
 
+    // test_next_block_template_feerates verifies that the verbose fee estimate reports the feerates used by the mempool.
+    #[test]
+    fn test_next_block_template_feerates() {
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = default_mining_manager();
+        let funding_txs = create_and_add_funding_transactions(&consensus, 3);
+        for (funding_tx, multiplier) in funding_txs.iter().zip(1..) {
+            let tx = create_transaction(funding_tx, multiplier * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+            validate_and_insert_transactions(
+                &mining_manager,
+                consensus.as_ref(),
+                once(&tx),
+                Priority::Low,
+                Orphan::Forbidden,
+                RbfPolicy::Forbidden,
+            );
+        }
+
+        let cofactors = BlockMassLimits::with_shared_limit(MAX_BLOCK_MASS).cofactors();
+        let (pool_txs, _) = mining_manager.get_all_transactions(TransactionQuery::TransactionsOnly);
+        assert!(pool_txs.iter().all(|tx| tx.tx.storage_mass() == 0), "this test covers transactions with no storage mass");
+        let expected = pool_txs.iter().map(|tx| tx.calculated_feerate(&cofactors).unwrap()).sorted_by(f64::total_cmp).collect_vec();
+
+        let estimate = mining_manager.get_realtime_feerate_estimations_verbose(consensus.as_ref(), Prefix::Mainnet).unwrap();
+        let feerates = [
+            estimate.next_block_template_feerate_min,
+            estimate.next_block_template_feerate_median,
+            estimate.next_block_template_feerate_max,
+        ];
+        assert_eq!(expected, feerates);
+    }
+
     fn validate_and_insert_mutable_transaction(
         mining_manager: &MiningManager,
         consensus: &dyn ConsensusApi,
