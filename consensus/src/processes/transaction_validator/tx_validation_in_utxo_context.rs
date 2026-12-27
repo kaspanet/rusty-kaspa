@@ -183,7 +183,7 @@ impl TransactionValidator {
 
 pub fn check_scripts(tx: &(impl VerifiableTransaction + Sync), ctx: EngineCtx<'_>, flags: EngineFlags) -> TxResult<()> {
     if tx.inputs().len() > CHECK_SCRIPTS_PARALLELISM_THRESHOLD {
-        let reused_values = SigHashReusedValuesSync::with_input_count(tx.inputs().len());
+        let reused_values = SigHashReusedValuesSync::new();
         check_scripts_par_iter(tx, ctx.with_reused(&reused_values), flags)
     } else {
         let reused_values = SigHashReusedValuesUnsync::new();

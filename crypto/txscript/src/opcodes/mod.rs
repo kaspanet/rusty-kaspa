@@ -14,7 +14,7 @@ use crate::{
     data_stack::{OpcodeData, StackEntry, serialize_i64},
 };
 use blake2b_simd::Params;
-use kaspa_consensus_core::hashing::sighash::{SigHashReusedValues, calc_schnorr_signature_hash};
+use kaspa_consensus_core::hashing::sighash::SigHashReusedValues;
 use kaspa_consensus_core::hashing::sighash_type::SigHashType;
 use kaspa_consensus_core::mass::ScriptUnits;
 use kaspa_consensus_core::tx::{ScriptPublicKey, VerifiableTransaction};
@@ -1590,7 +1590,7 @@ opcode_list! {
             return Err(TxScriptError::InvalidSigHashTypeLength(flag.len()));
         };
         let hash_type = SigHashType::from_u8(flag_byte).map_err(|_| TxScriptError::InvalidSigHashType(flag_byte))?;
-        let hash = calc_schnorr_signature_hash(tx, idx, hash_type, vm.reused_values);
+        let hash = vm.cached_schnorr_signature_hash(tx, idx, hash_type);
         vm.dstack.push_item(hash)
     }
 

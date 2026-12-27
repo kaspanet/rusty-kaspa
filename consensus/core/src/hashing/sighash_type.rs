@@ -13,7 +13,7 @@ pub const SIG_HASH_ANY_ONE_CAN_PAY: SigHashType = SigHashType(0b10000000);
 /// to identify which outputs are signed.
 pub const SIG_HASH_MASK: u8 = 0b00000111;
 
-pub(super) const ALLOWED_SIG_HASH_TYPES_VALUES: [u8; 6] = [
+const ALLOWED_SIG_HASH_TYPES_VALUES: [u8; 6] = [
     SIG_HASH_ALL.0,
     SIG_HASH_NONE.0,
     SIG_HASH_SINGLE.0,
@@ -45,10 +45,6 @@ impl SigHashType {
 
     pub fn to_u8(self) -> u8 {
         self.0
-    }
-
-    pub(super) fn cache_index(self) -> Option<usize> {
-        ALLOWED_SIG_HASH_TYPES_VALUES.iter().position(|&value| value == self.0)
     }
 
     pub fn from_u8(val: u8) -> Result<Self, &'static str> {
