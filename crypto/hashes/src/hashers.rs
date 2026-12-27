@@ -91,12 +91,14 @@ macro_rules! blake2b_hasher {
         pub struct $name($crate::blake2b_simd::State);
 
         impl $name {
+            const DOMAIN: &'static [u8] = $domain_sep;
+
             #[inline(always)]
             pub fn new() -> Self {
                 Self(
                     $crate::blake2b_simd::Params::new()
                         .hash_length(32)
-                        .key($domain_sep)
+                        .key(Self::DOMAIN)
                         .to_state(),
                 )
             }
@@ -184,6 +186,35 @@ macro_rules! impl_hasher {
 }
 
 use {blake2b_hasher, blake3_hasher, sha256_hasher};
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl TransactionSigningHash {
+    // Keep the original little-endian byte length and complete payload in order.
+    // Only the caller's large, single-input path uses this implementation.
+    pub fn single_input_payload(payload: &[u8]) -> crate::Hash {
+        let len = (payload.len() as u64).to_le_bytes();
+
+        let copied = payload.len().min(64);
+        let mut first = [0u8; 72];
+        first[..8].copy_from_slice(&len);
+        first[8..][..copied].copy_from_slice(&payload[..copied]);
+        let head = &first[..8usize.saturating_add(copied)];
+        let tail = &payload[copied..];
+
+        use blake2::{
+            Blake2bMac,
+            digest::{Mac, typenum::U32},
+        };
+        let mut state =
+            Blake2bMac::<U32>::new_from_slice(Self::DOMAIN).expect("The fixed transaction signing domain fits the BLAKE2b key limit");
+
+        state.update(head);
+        for part in tail.chunks(24 * 1024) {
+            state.update(part);
+        }
+        crate::Hash::from_bytes(state.finalize().into_bytes().into())
+    }
+}
 
 #[cfg(test)]
 mod tests {
