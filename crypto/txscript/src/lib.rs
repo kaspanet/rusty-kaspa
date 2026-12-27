@@ -1836,7 +1836,6 @@ mod tests {
         let keypair = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &secret_key.secret_bytes()).unwrap();
 
         let sig_cache = Cache::new(10_000);
-        let reused_values = SigHashReusedValuesUnsync::new();
 
         // Helper functions for creating signatures
         let create_schnorr_signature = move |tx: &MutableTransaction<Transaction>, reused: &SigHashReusedValuesUnsync| {
@@ -1939,6 +1938,7 @@ mod tests {
         ];
 
         for test in test_cases {
+            let reused_values = SigHashReusedValuesUnsync::new();
             // Create script
             let mut script_builder = ScriptBuilder::new();
             (test.script_builder)(&mut script_builder)?;

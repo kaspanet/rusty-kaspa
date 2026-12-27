@@ -2,16 +2,22 @@
 use alloc::sync::Arc;
 #[cfg(feature = "sighash-sync")]
 use arc_swap::ArcSwapOption;
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use kaspa_hashes::{Hash, Hasher, HasherBase, TransactionSigningHash, TransactionSigningHashECDSA, ZERO_HASH};
+use smallvec::SmallVec;
+#[cfg(feature = "sighash-sync")]
+use std::sync::OnceLock;
 
 use crate::tx::{ScriptPublicKey, Transaction, TransactionOutpoint, TransactionOutput, VerifiableTransaction};
 
-use super::{HasherExtensions, sighash_type::SigHashType};
+use super::{
+    HasherExtensions,
+    sighash_type::{ALLOWED_SIG_HASH_TYPES_VALUES, SigHashType},
+};
 
-/// Holds all fields used in the calculation of a transaction's sig_hash which are
-/// the same for all transaction inputs.
-/// Reuse of such values prevents the quadratic hashing problem.
+type InputHashes<T> = [T; ALLOWED_SIG_HASH_TYPES_VALUES.len()];
+
+/// Single-threaded signature hash cache for one populated transaction.
 #[derive(Default)]
 pub struct SigHashReusedValuesUnsync {
     previous_outputs_hash: Cell<Option<Hash>>,
@@ -19,6 +25,8 @@ pub struct SigHashReusedValuesUnsync {
     sig_op_counts_hash: Cell<Option<Hash>>,
     outputs_hash: Cell<Option<Hash>>,
     payload_hash: Cell<Option<Hash>>,
+    // Keep the single-input validation path allocation-free.
+    input_hashes: OnceCell<SmallVec<[InputHashes<OnceCell<Hash>>; 1]>>,
 }
 
 impl SigHashReusedValuesUnsync {
@@ -27,6 +35,7 @@ impl SigHashReusedValuesUnsync {
     }
 }
 
+/// Shared signature hash cache for parallel validation of one populated transaction.
 #[cfg(feature = "sighash-sync")]
 #[derive(Default)]
 pub struct SigHashReusedValuesSync {
@@ -35,6 +44,7 @@ pub struct SigHashReusedValuesSync {
     sig_op_counts_hash: ArcSwapOption<Hash>,
     outputs_hash: ArcSwapOption<Hash>,
     payload_hash: ArcSwapOption<Hash>,
+    input_hashes: OnceLock<Box<[InputHashes<OnceLock<Hash>>]>>,
 }
 
 #[cfg(feature = "sighash-sync")]
@@ -42,14 +52,40 @@ impl SigHashReusedValuesSync {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Preallocate slots for a transaction with `input_count` inputs before
+    /// dispatching validation workers. Otherwise the first lookup allocates them.
+    pub fn with_input_count(input_count: usize) -> Self {
+        let cache = Self::new();
+        cache.input_hashes(input_count);
+        cache
+    }
+
+    fn input_hashes(&self, input_count: usize) -> &[InputHashes<OnceLock<Hash>>] {
+        self.input_hashes.get_or_init(|| (0..input_count).map(|_| Default::default()).collect())
+    }
 }
 
+/// Reuse only while the transaction and spent UTXOs are unchanged. Signature
+/// scripts can be filled in during signing since they are excluded from the hash.
 pub trait SigHashReusedValues {
     fn previous_outputs_hash(&self, set: impl Fn() -> Hash) -> Hash;
     fn sequences_hash(&self, set: impl Fn() -> Hash) -> Hash;
     fn sig_op_counts_hash(&self, set: impl Fn() -> Hash) -> Hash;
     fn outputs_hash(&self, set: impl Fn() -> Hash) -> Hash;
     fn payload_hash(&self, set: impl Fn() -> Hash) -> Hash;
+
+    /// Cache the complete digest by input and exact flag. The default leaves
+    /// caching to implementations that support per-input storage.
+    fn schnorr_signature_hash(
+        &self,
+        _input_count: usize,
+        _input_index: usize,
+        _hash_type: SigHashType,
+        set: impl FnOnce() -> Hash,
+    ) -> Hash {
+        set()
+    }
 }
 
 impl SigHashReusedValues for SigHashReusedValuesUnsync {
@@ -91,6 +127,18 @@ impl SigHashReusedValues for SigHashReusedValuesUnsync {
             self.payload_hash.set(Some(hash));
             hash
         })
+    }
+
+    fn schnorr_signature_hash(
+        &self,
+        input_count: usize,
+        input_index: usize,
+        hash_type: SigHashType,
+        set: impl FnOnce() -> Hash,
+    ) -> Hash {
+        let Some(flag) = hash_type.cache_index() else { return set() };
+        let inputs = self.input_hashes.get_or_init(|| (0..input_count).map(|_| Default::default()).collect());
+        *inputs[input_index][flag].get_or_init(set)
     }
 }
 
@@ -139,6 +187,18 @@ impl SigHashReusedValues for SigHashReusedValuesSync {
         let hash = set();
         self.payload_hash.rcu(|_| Arc::new(hash));
         hash
+    }
+
+    fn schnorr_signature_hash(
+        &self,
+        input_count: usize,
+        input_index: usize,
+        hash_type: SigHashType,
+        set: impl FnOnce() -> Hash,
+    ) -> Hash {
+        let Some(flag) = hash_type.cache_index() else { return set() };
+        let inputs = self.input_hashes(input_count);
+        *inputs[input_index][flag].get_or_init(set)
     }
 }
 
@@ -253,6 +313,20 @@ pub fn calc_schnorr_signature_hash(
     hash_type: SigHashType,
     reused_values: &impl SigHashReusedValues,
 ) -> Hash {
+    // The outpoint and spent script are hashed inline after a flag-dependent
+    // prefix. Caching the final digest preserves that byte stream and also
+    // avoids rehashing the corresponding output for SIGHASH_SINGLE.
+    reused_values.schnorr_signature_hash(verifiable_tx.inputs().len(), input_index, hash_type, || {
+        calc_schnorr_signature_hash_uncached(verifiable_tx, input_index, hash_type, reused_values)
+    })
+}
+
+fn calc_schnorr_signature_hash_uncached(
+    verifiable_tx: &impl VerifiableTransaction,
+    input_index: usize,
+    hash_type: SigHashType,
+    reused_values: &impl SigHashReusedValues,
+) -> Hash {
     let input = verifiable_tx.populated_input(input_index);
     let tx = verifiable_tx.tx();
     let mut hasher = TransactionSigningHash::new();
@@ -300,8 +374,6 @@ pub fn calc_ecdsa_signature_hash(
 mod tests {
     use std::{str::FromStr, vec};
 
-    use smallvec::SmallVec;
-
     use crate::{
         hashing::sighash_type::{SIG_HASH_ALL, SIG_HASH_ANY_ONE_CAN_PAY, SIG_HASH_NONE, SIG_HASH_SINGLE},
         subnets::{SUBNETWORK_ID_NATIVE, SubnetworkId},
@@ -309,6 +381,71 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn signature_hashes_are_cached_per_input_and_flag() {
+        fn check(tx: &PopulatedTransaction, cache: &impl SigHashReusedValues) {
+            for flag in ALLOWED_SIG_HASH_TYPES_VALUES {
+                let hash_type = SigHashType::from_u8(flag).unwrap();
+                for i in 0..tx.inputs().len() {
+                    let expected = calc_schnorr_signature_hash_uncached(tx, i, hash_type, &SigHashReusedValuesUnsync::new());
+                    assert_eq!(calc_schnorr_signature_hash(tx, i, hash_type, cache), expected);
+                }
+            }
+
+            // BitOr can also produce flags rejected by the script engine. They
+            // must never alias a valid flag's slot.
+            let invalid = SIG_HASH_ALL | SIG_HASH_NONE;
+            let expected = calc_schnorr_signature_hash_uncached(tx, 0, invalid, &SigHashReusedValuesUnsync::new());
+            assert_eq!(calc_schnorr_signature_hash(tx, 0, invalid, cache), expected);
+
+            // All flags must remain cached even after computing other inputs and flags.
+            for flag in ALLOWED_SIG_HASH_TYPES_VALUES {
+                let hash_type = SigHashType::from_u8(flag).unwrap();
+                for i in 0..tx.inputs().len() {
+                    let cached = cache.schnorr_signature_hash(tx.inputs().len(), i, hash_type, || panic!("unexpected cache miss"));
+                    assert_eq!(calc_schnorr_signature_hash(tx, i, hash_type, cache), cached);
+                }
+            }
+        }
+
+        for version in [0, 1] {
+            let inputs = [0, 1].map(|i| {
+                let outpoint = TransactionOutpoint::new(ZERO_HASH, i);
+                if version == 0 {
+                    TransactionInput::new(outpoint, vec![], 0, 1)
+                } else {
+                    TransactionInput::new_with_compute_budget(outpoint, vec![], 0, 0)
+                }
+            });
+            let script = ScriptPublicKey::new(0, vec![42; 10_000].into());
+            // Only the first input has a corresponding SIGHASH_SINGLE output.
+            let outputs = vec![TransactionOutput::new(1, script.clone())];
+            let tx = Transaction::new(version, inputs.into(), outputs, 0, Default::default(), 0, vec![]);
+            let tx = PopulatedTransaction::new(&tx, vec![UtxoEntry::new(2, script, 0, false, None); 2]);
+            check(&tx, &SigHashReusedValuesUnsync::new());
+            #[cfg(feature = "sighash-sync")]
+            check(&tx, &SigHashReusedValuesSync::new());
+        }
+    }
+
+    #[cfg(feature = "sighash-sync")]
+    #[test]
+    fn input_hashes_initialize_independently() {
+        let cache = SigHashReusedValuesSync::with_input_count(2);
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            cache.schnorr_signature_hash(2, 0, SIG_HASH_ALL, || {
+                // Input 1 must finish while input 0 is still being initialized.
+                scope.spawn(|| {
+                    let hash = cache.schnorr_signature_hash(2, 1, SIG_HASH_ALL, || Hash::from_u64_word(1));
+                    send.send(hash).unwrap();
+                });
+                assert_eq!(recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Hash::from_u64_word(1));
+                ZERO_HASH
+            });
+        });
+    }
 
     #[test]
     fn test_signature_hash() {
