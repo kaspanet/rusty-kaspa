@@ -107,5 +107,13 @@ harness = false
 name = "signature_opcodes"
 harness = false
 
+[[bench]]
+name = "sighash_density"
+harness = false
+
+[[bench]]
+name = "sighash_standard"
+harness = false
+
 [lints]
 workspace = true

@@ -41,6 +41,7 @@ use log::trace;
 use opcodes::codes::OpReturn;
 use opcodes::{OpCond, codes};
 use script_class::ScriptClass;
+use smallvec::SmallVec;
 
 pub mod prelude {
     pub use super::standard::*;
@@ -132,6 +133,8 @@ pub struct TxScriptEngine<'a, T: VerifiableTransaction, Reused: SigHashReusedVal
 
     cond_stack: Vec<OpCond>, // Following if stacks, and whether it is running
 
+    // The sighash depends on the input and the flag. This VM is bound to one input, so we only key by flag.
+    sighash_cache: SmallVec<[(SigHashType, Hash); 1]>,
     num_ops: i32,
     field: Option<field::Field>,
     runtime_resource_meter: RuntimeResourceMeter,
@@ -362,6 +365,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             script_source: ScriptSource::StandAloneScripts(vec![]),
             ctx,
             cond_stack: vec![],
+            sighash_cache: SmallVec::new(),
             num_ops: 0,
             field: None,
             runtime_resource_meter,
@@ -452,6 +456,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             script_source: ScriptSource::TxInput { tx, input, idx: input_idx, utxo_entry, is_p2sh },
             ctx,
             cond_stack: Default::default(),
+            sighash_cache: SmallVec::new(),
             num_ops: 0,
             field: None,
             runtime_resource_meter,
@@ -482,6 +487,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
             script_source: ScriptSource::StandAloneScripts(vec![script]),
             ctx: EngineCtx::new(sig_cache).with_reused(reused_values),
             cond_stack: Default::default(),
+            sighash_cache: SmallVec::new(),
             num_ops: 0,
             field: None,
             runtime_resource_meter,
@@ -545,6 +551,7 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
     }
 
     fn execute_script(&mut self, script: &[u8], verify_only_push: bool) -> Result<(), TxScriptError> {
+        self.sighash_cache.clear();
         let script_result = parse_script(script).try_for_each(|opcode| {
             let opcode = opcode?;
             if opcode.is_disabled() {
@@ -773,24 +780,33 @@ impl<'a, T: VerifiableTransaction, Reused: SigHashReusedValues> TxScriptEngine<'
         Ok(())
     }
 
+    fn cached_schnorr_signature_hash(&mut self, tx: &T, idx: usize, hash_type: SigHashType) -> Hash {
+        if let Some(&(_, hash)) = self.sighash_cache.iter().find(|(flag, _)| *flag == hash_type) {
+            return hash;
+        }
+        let hash = calc_schnorr_signature_hash(tx, idx, hash_type, self.reused_values);
+        self.sighash_cache.push((hash_type, hash));
+        hash
+    }
+
     #[inline]
     fn check_schnorr_signature(&mut self, hash_type: SigHashType, key: &[u8], sig: &[u8]) -> Result<bool, TxScriptError> {
         match self.script_source {
-            ScriptSource::TxInput { tx, idx, .. } => self.check_schnorr_signature_with_msg_hash(key, sig, |reused_values| {
-                calc_schnorr_signature_hash(tx, idx, hash_type, reused_values)
-            }),
+            ScriptSource::TxInput { tx, idx, .. } => {
+                self.check_schnorr_signature_with_msg_hash(key, sig, |vm| vm.cached_schnorr_signature_hash(tx, idx, hash_type))
+            }
             _ => Err(TxScriptError::NotATransactionInput),
         }
     }
 
     fn check_schnorr_signature_with_msg_hash<F>(&mut self, key: &[u8], sig: &[u8], msg_hash: F) -> Result<bool, TxScriptError>
     where
-        F: FnOnce(&Reused) -> Hash,
+        F: FnOnce(&mut Self) -> Hash,
     {
         self.consume_sig_op_cost(1)?;
         let pk = secp256k1::XOnlyPublicKey::from_slice(key).map_err(|e| TxScriptError::InvalidPubkey(map_secp_error(e)))?;
         let sig = secp256k1::schnorr::Signature::from_slice(sig).map_err(|e| TxScriptError::InvalidSignature(map_secp_error(e)))?;
-        let msg_hash = msg_hash(self.reused_values);
+        let msg_hash = msg_hash(self);
         let secp_msg = secp256k1::Message::from_digest(msg_hash.into());
         let sig_cache_key = SigCacheKey { signature: Signature::Secp256k1(sig), pub_key: PublicKey::Schnorr(pk), message: secp_msg };
 
@@ -879,7 +895,6 @@ mod tests {
     use kaspa_core::assert_match;
     use kaspa_utils::hex::FromHex;
     use slh_dsa::{Sha2_128s, SigningKey, signature::Signer};
-    use smallvec::SmallVec;
 
     struct ScriptTestCase {
         script: &'static [u8],
@@ -1836,7 +1851,6 @@ mod tests {
         let keypair = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &secret_key.secret_bytes()).unwrap();
 
         let sig_cache = Cache::new(10_000);
-        let reused_values = SigHashReusedValuesUnsync::new();
 
         // Helper functions for creating signatures
         let create_schnorr_signature = move |tx: &MutableTransaction<Transaction>, reused: &SigHashReusedValuesUnsync| {
@@ -1939,6 +1953,7 @@ mod tests {
         ];
 
         for test in test_cases {
+            let reused_values = SigHashReusedValuesUnsync::new();
             // Create script
             let mut script_builder = ScriptBuilder::new();
             (test.script_builder)(&mut script_builder)?;
@@ -2073,6 +2088,74 @@ mod tests {
         )
         .with_pq_opcodes(true);
         assert_eq!(vm.execute(), Err(TxScriptError::NotATransactionInput));
+        Ok(())
+    }
+
+    #[test]
+    fn test_sighash_opcode_caches_each_flag_per_script() -> ScriptBuilderResult<()> {
+        use std::cell::Cell;
+
+        // Each call to calc_schnorr_signature_hash reads the populated input once.
+        struct CountingTx<'a> {
+            inner: PopulatedTransaction<'a>,
+            reads: Cell<usize>,
+        }
+        impl VerifiableTransaction for CountingTx<'_> {
+            fn tx(&self) -> &Transaction {
+                self.inner.tx()
+            }
+
+            fn populated_input(&self, index: usize) -> (&TransactionInput, &UtxoEntry) {
+                self.reads.set(self.reads.get() + 1);
+                self.inner.populated_input(index)
+            }
+
+            fn utxo(&self, index: usize) -> Option<&UtxoEntry> {
+                self.inner.utxo(index)
+            }
+        }
+
+        let flags = [SIG_HASH_ALL, SIG_HASH_NONE, SIG_HASH_SINGLE].map(|flag| [flag, flag | SIG_HASH_ANY_ONE_CAN_PAY]).concat();
+        let mut builder = ScriptBuilder::new();
+        for flag in flags.iter().chain(&flags) {
+            builder.add_data(&[flag.to_u8()])?.add_op(OpSigHash)?;
+        }
+        let script = builder.drain();
+        let entry = UtxoEntry::new(50, ScriptPublicKey::new(0, script.as_slice().into()), 0, false, None);
+        let input = TransactionInput::new_with_compute_budget(Default::default(), vec![], 0, 0);
+        let tx = Transaction::new(1, vec![input], vec![], 0, Default::default(), 0, vec![]);
+        let tx = CountingTx { inner: PopulatedTransaction::new(&tx, vec![entry]), reads: Cell::new(0) };
+        let (input, entry) = tx.inner.populated_input(0);
+        let cache = Cache::new(0);
+        let reused = SigHashReusedValuesUnsync::new();
+        let ctx = EngineCtx::new(&cache).with_reused(&reused).with_pq_opcodes(true);
+        let mut vm = TxScriptEngine::from_transaction_input(&tx, input, 0, entry, ctx, EngineFlags::default());
+
+        vm.execute_script(&script, false).unwrap();
+        assert_eq!(tx.reads.get(), 6);
+        assert_eq!(vm.used_script_units(), ScriptUnits(12 * 32));
+        assert_eq!(vm.stacks().dstack.len(), 12);
+        for (item, &flag) in vm.stacks().dstack.iter().zip(flags.iter().cycle()) {
+            let expected = calc_schnorr_signature_hash(&tx.inner, 0, flag, &SigHashReusedValuesUnsync::new());
+            assert_eq!(item.as_slice(), expected.as_bytes(), "{flag}");
+        }
+
+        // A new script starts cold, then OpCheckSig reuses the digest from OpSigHash.
+        let keypair = secp256k1::Keypair::from_seckey_slice(secp256k1::SECP256K1, &[1; 32]).unwrap();
+        let digest = calc_schnorr_signature_hash(&tx.inner, 0, SIG_HASH_ALL, &SigHashReusedValuesUnsync::new());
+        let mut sig = keypair.sign_schnorr(secp256k1::Message::from_digest(digest.into())).as_ref().to_vec();
+        sig.push(SIG_HASH_ALL.to_u8());
+        let script = ScriptBuilder::new()
+            .add_op(OpTrue)?
+            .add_op(OpSigHash)?
+            .add_op(OpDrop)?
+            .add_data(&sig)?
+            .add_data(&keypair.x_only_public_key().0.serialize())?
+            .add_op(OpCheckSigVerify)?
+            .drain();
+        vm.execute_script(&script, false).unwrap();
+        assert_eq!(tx.reads.get(), 7);
+        assert_eq!(vm.used_sig_ops(), 1);
         Ok(())
     }
 

@@ -127,6 +127,56 @@ mod tests {
     };
     use std::sync::Arc;
 
+    #[allow(dead_code, clippy::arithmetic_side_effects)]
+    mod sighash_standard_fixtures {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../crypto/txscript/benches/support/sighash_standard.rs"));
+    }
+
+    #[test]
+    fn sighash_pricing_workloads_pass_standardness_and_mempool_limits() {
+        let params = kaspa_consensus_core::config::params::TESTNET14_PARAMS;
+        let config = Config::build_default(params.target_time_per_block(), false, params.block_mass_limits, params.block_lane_limits);
+        assert!(!config.accept_non_standard);
+        let mempool = Mempool::new(Arc::new(config), Arc::new(MiningCounters::default()));
+
+        for workload in sighash_standard_fixtures::workloads() {
+            for (index, transaction) in workload.txs.iter().enumerate() {
+                let transaction: MutableTransaction = MutableTransaction {
+                    tx: Arc::new(transaction.tx.clone()),
+                    entries: transaction.entries.clone(),
+                    calculated_fee: transaction.calculated_fee,
+                    calculated_non_contextual_masses: transaction.calculated_non_contextual_masses,
+                };
+                assert!(transaction.calculated_non_contextual_masses.is_some(), "{} transaction #{index}", workload.name);
+                assert!(transaction.calculated_fee.is_some(), "{} transaction #{index}", workload.name);
+                assert_eq!(
+                    mempool.check_transaction_standard_in_isolation(&transaction),
+                    Ok(()),
+                    "{} transaction #{index} standardness in isolation",
+                    workload.name
+                );
+                assert_eq!(
+                    mempool.check_transaction_standard_in_context(&transaction),
+                    Ok(()),
+                    "{} transaction #{index} standardness in context",
+                    workload.name
+                );
+                assert_eq!(
+                    mempool.validate_transaction_limits_in_isolation(&transaction),
+                    Ok(()),
+                    "{} transaction #{index} limits in isolation",
+                    workload.name
+                );
+                assert_eq!(
+                    mempool.validate_transaction_limits_in_context(&transaction),
+                    Ok(()),
+                    "{} transaction #{index} limits in context",
+                    workload.name
+                );
+            }
+        }
+    }
+
     const RELAY_FEE_TEST_MASS: u64 = 500_000;
     const fn default_minimum_relay_fee_for_mass(mass: u64) -> u64 {
         mass * DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE / 1000
