@@ -49,3 +49,6 @@ harness = false
 
 [lints]
 workspace = true
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+blake2 = { version = "=0.10.6", default-features = false }

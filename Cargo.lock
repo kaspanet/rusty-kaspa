@@ -3368,6 +3368,7 @@ dependencies = [
 name = "kaspa-hashes"
 version = "2.3.0"
 dependencies = [
+ "blake2",
  "blake2b_simd",
  "blake3",
  "borsh",

@@ -192,6 +192,10 @@ pub fn payload_hash(tx: &Transaction, reused_values: &impl SigHashReusedValues) 
     }
 
     let hash = || {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if tx.inputs.len() == 1 && tx.payload.len() >= 64 * 1024 {
+            return TransactionSigningHash::single_input_payload(&tx.payload);
+        }
         let mut hasher = TransactionSigningHash::new();
         hasher.write_var_bytes(&tx.payload);
         hasher.finalize()
@@ -819,6 +823,144 @@ mod tests {
                 "test {} failed",
                 test.name
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod v10_payload_tests {
+    #[cfg(feature = "sighash-sync")]
+    use super::SigHashReusedValuesSync;
+    use super::{SigHashReusedValues, SigHashReusedValuesUnsync, payload_hash};
+    use crate::{
+        hashing::HasherExtensions,
+        subnets::{SUBNETWORK_ID_NATIVE, SubnetworkId},
+        tx::{ScriptPublicKey, Transaction, TransactionId, TransactionInput, TransactionOutpoint, TransactionOutput},
+    };
+    use alloc::{vec, vec::Vec};
+    use kaspa_hashes::{Hash, TransactionSigningHash, ZERO_HASH};
+
+    const LANE: SubnetworkId = SubnetworkId::from_namespace(*b"test");
+    const KIB: usize = 1024;
+
+    // Use the upstream serialization path directly. No payload cache or candidate helpers.
+    fn reference(tx: &Transaction) -> Hash {
+        if tx.subnetwork_id == SUBNETWORK_ID_NATIVE && tx.payload.is_empty() {
+            return ZERO_HASH;
+        }
+        let mut hasher = TransactionSigningHash::new();
+        hasher.write_var_bytes(&tx.payload);
+        hasher.finalize()
+    }
+
+    // These test the payload API in isolation. The zero-input cases are intentionally unsigned.
+    fn fixture(version: u16, count: u32, subnet: SubnetworkId, payload: Vec<u8>) -> Transaction {
+        let inputs = (0..count)
+            .map(|i| {
+                let point = TransactionOutpoint::new(TransactionId::from_bytes([0x45; 32]), i);
+                let script = vec![1, i as u8];
+                if version == 0 {
+                    TransactionInput::new(point, script, u64::MAX, 1)
+                } else {
+                    TransactionInput::new_with_compute_budget(point, script, u64::MAX, 10)
+                }
+            })
+            .collect();
+        let output = TransactionOutput::new(314, ScriptPublicKey::from_vec(0, vec![0x51]));
+        Transaction::new_with_mass(version, inputs, vec![output], 17, subnet, 0, payload, 29)
+    }
+
+    fn pattern(len: usize, salt: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_add((i >> 8) as u8) ^ (i >> 16) as u8 ^ salt).collect()
+    }
+
+    fn verify(tx: &Transaction, expected: Hash, cache: &impl SigHashReusedValues) {
+        for _ in 0..2 {
+            assert_eq!(payload_hash(tx, cache), expected, "v{} inputs={} len={}", tx.version, tx.inputs.len(), tx.payload.len());
+        }
+    }
+
+    fn check(tx: Transaction) {
+        let original = tx.clone();
+        let expected = reference(&original);
+        verify(&tx, expected, &SigHashReusedValuesUnsync::new());
+        #[cfg(feature = "sighash-sync")]
+        verify(&tx, expected, &SigHashReusedValuesSync::new());
+        assert!(tx == original, "payload_hash modified the transaction");
+    }
+
+    #[test]
+    fn empty_payload_and_length_cutoff_for_every_input_shape() {
+        for version in [0, 1] {
+            for count in 0..=2 {
+                for subnet in [SUBNETWORK_ID_NATIVE, LANE] {
+                    for len in [0, 1, 64 * KIB - 1, 64 * KIB, 64 * KIB + 1, 240_035, 250_000] {
+                        check(fixture(version, count, subnet, pattern(len, 0x71)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn raw_and_length_prefixed_payload_boundaries() {
+        // Exercise both payload lengths and lengths including the upstream u64 prefix.
+        for boundary in [128, 256, KIB, 4 * KIB, 8 * KIB, 16 * KIB, 32 * KIB, 64 * KIB, 128 * KIB, 192 * KIB, 240_000] {
+            for center in [boundary, boundary - size_of::<u64>()] {
+                for len in [center - 1, center, center + 1] {
+                    check(fixture(1, 1, SUBNETWORK_ID_NATIVE, pattern(len, 0xb3)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn irregular_lengths_near_long_payloads() {
+        for start in [64 * KIB, 128 * KIB, 240_035] {
+            for delta in [9, 63, 131, 1023, 4099] {
+                for len in [start - delta, start + delta] {
+                    check(fixture(1, 1, SUBNETWORK_ID_NATIVE, pattern(len, delta as u8)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn independent_transactions_with_equal_lengths_and_distinct_bytes() {
+        for len in [64 * KIB, 240_035, 250_000] {
+            for byte in [0x00, 0xff] {
+                check(fixture(1, 1, SUBNETWORK_ID_NATIVE, vec![byte; len]));
+            }
+            let bytes = pattern(len, 0x31);
+            for index in [0, 127, 128, 32 * KIB - 1, 32 * KIB, len / 2, len - 1] {
+                let mut changed = bytes.clone();
+                changed[index] ^= 0x80;
+                check(fixture(1, 1, SUBNETWORK_ID_NATIVE, changed));
+            }
+            check(fixture(1, 1, SUBNETWORK_ID_NATIVE, bytes));
+        }
+    }
+
+    #[cfg(all(feature = "sighash-sync", feature = "atomic-mass", not(target_arch = "wasm32")))]
+    #[test]
+    fn concurrent_readers_match_the_same_original_bytes() {
+        use std::sync::Barrier;
+        for count in [1, 2] {
+            let tx = fixture(1, count, SUBNETWORK_ID_NATIVE, pattern(240_035, 0x57));
+            let original = tx.clone();
+            let expected = reference(&original);
+            let shared = SigHashReusedValuesSync::new();
+            let start = Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        assert_eq!(payload_hash(&tx, &shared), expected);
+                    });
+                }
+            });
+            assert_eq!(payload_hash(&tx, &shared), expected);
+            assert!(tx == original, "concurrent hashing modified the transaction");
         }
     }
 }
