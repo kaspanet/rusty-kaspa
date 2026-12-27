@@ -8,6 +8,7 @@ pub mod tests;
 use crate::zk_precompiles::risc0::R0SuccinctPrecompile;
 use crate::{
     data_stack::Stack,
+    opcodes::i32s_to_usizes,
     runtime_resource_meter::RuntimeResourceMeter,
     zk_precompiles::{error::ZkIntegrityError, groth16::Groth16Precompile, tags::ZkTag},
 };
@@ -26,6 +27,23 @@ pub(crate) fn parse_tag(dstack: &mut Stack) -> Result<ZkTag, TxScriptError> {
         [] => Err(TxScriptError::ZkIntegrity("Tag byte is missing".to_string())),
         _ => Err(TxScriptError::ZkIntegrity(format!("Tag byte length {} is invalid", tag_bytes.len()))),
     }
+}
+
+/// Consumes a deprecated precompile's arguments without validating its proof.
+#[allow(deprecated)]
+pub(crate) fn discard_zk_arguments(tag: ZkTag, dstack: &mut Stack) -> Result<(), TxScriptError> {
+    match tag {
+        ZkTag::Groth16 => {
+            // Verifying key, proof, public input count, then the public inputs.
+            dstack.drop_items::<2>()?;
+            let [n_inputs] = i32s_to_usizes(dstack.pop_items::<1, i32>()?)?;
+            for _ in 0..n_inputs {
+                dstack.drop_items::<1>()?;
+            }
+        }
+        ZkTag::R0Succinct => dstack.drop_items::<8>()?,
+    }
+    Ok(())
 }
 
 /**
