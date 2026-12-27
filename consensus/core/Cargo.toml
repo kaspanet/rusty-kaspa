@@ -47,6 +47,8 @@ workflow = ["std", "dep:workflow-serializer"]
 wasm32-sdk = [
     "std",
     "kaspa-addresses/wasm32-sdk",
+    "kaspa-hashes/wasm-bindgen",
+    "kaspa-utils/wasm-bindgen",
     "dep:getrandom",
     "dep:getrandom_03",
     "dep:wasm-bindgen",
