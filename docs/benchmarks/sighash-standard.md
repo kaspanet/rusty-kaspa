@@ -28,7 +28,7 @@ For repeated ALL calls, an initial OpTrue supplies flag 1. Pairs of OpSigHash Op
 
 ## Running the benchmark
 
-The [benchmark entry point](../../crypto/txscript/benches/sighash_standard.rs) and [shared fixtures](../../crypto/txscript/benches/support/sighash_standard.rs) reproduce these workloads. The [policy test](../../mining/src/mempool/check_transaction_standard.rs) uses the real mempool checks. See the [workload metadata](sighash-standard-workloads.txt) for mass details.
+The [benchmark entry point](../../crypto/txscript/benches/sighash_standard.rs) and [shared fixtures](../../crypto/txscript/benches/support/sighash_standard.rs) reproduce these workloads. The [policy test](../../mining/src/mempool/check_transaction_standard.rs) uses the real mempool checks. The benchmark prints mass details for each workload.
 
 ```bash
 CARGO_PROFILE_RELEASE_LTO=false taskset -c 3 cargo bench --locked -p kaspa-txscript --bench sighash_standard -- --samples 21

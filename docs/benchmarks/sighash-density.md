@@ -30,7 +30,7 @@ The budget allocation is optimal for the chosen script family and input count. T
 
 ## Running the benchmark
 
-The reproducible benchmark is [sighash_density.rs](../../crypto/txscript/benches/sighash_density.rs). The [workload details](sighash-density-workloads.txt) include per-transaction masses and budget histograms.
+The reproducible benchmark is [sighash_density.rs](../../crypto/txscript/benches/sighash_density.rs). The benchmark prints per-transaction masses and budget histograms.
 
 Run from this worktree with CPU affinity applied to the benchmark process.
 
