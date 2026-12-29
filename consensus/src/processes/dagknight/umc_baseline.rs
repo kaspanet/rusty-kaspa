@@ -1,6 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+//! The baseline UMC voter: a naive from-scratch reference the tree vote is cross-checked against.
 
-use kaspa_consensus_core::BlueWorkType;
+use std::sync::Arc;
+
 use kaspa_hashes::Hash;
 use num_traits::Zero;
 
@@ -10,165 +11,137 @@ use crate::{
         stores::{headers::HeaderStoreReader, reachability::ReachabilityStoreReader},
     },
     processes::{
-        dagknight::{
-            Bucket,
-            umc_voting::{CascadeResult, SignedWork, UmcVoter, UmcVotingContext},
-        },
+        dagknight::umc_tree_voter::umc_deficit_work,
+        dagknight::umc_voting::{ForeignRedsSubgroup, SignedWork, UmcVoter, UmcVotingContext, VoteResult, foreign_reds, merged_blues},
         difficulty::calc_work,
-        ghostdag::ordering::SortableBlock,
     },
 };
 
-/// Baseline UMC cascade voter: naive reference implementation of paper Algorithm 6
-/// (work-weighted). Each blue's vote is recomputed from scratch on every call:
+/// Baseline ordinary-UMC voter: naive reference implementation of the
+/// work-weighted UMC test. Each blue's raw score is recomputed from scratch on
+/// every call:
 ///
-///   vote(B) = sign(Σ vote(blue ∈ future(B)) - red_work(future(B)) + deficit) * work(B)
+///   raw(B) = Σ work(blue ∈ future(B)) − Σ work(red ∈ future(B))
 ///
-/// Grays (red blocks that have the subgroup's next chain ancestor as a chain ancestor)
-/// do not vote.
+/// Grays (red blocks that have the subgroup's next chain ancestor as a chain
+/// ancestor) do not vote. The zone qualifies when every blue's raw score stays
+/// within the deficit; the root minimum is the lowest raw score.
 pub struct BaselineUmcVoter<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> {
     headers_store: Arc<O>,
     reachability_service: MTReachabilityService<R>,
 }
 
 impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> BaselineUmcVoter<O, R> {
+    /// Creates a baseline voter over the given header and reachability stores.
     pub fn new(headers_store: Arc<O>, reachability_service: MTReachabilityService<R>) -> Self {
         Self { headers_store, reachability_service }
+    }
+
+    /// Every blue's raw score, one `(block, score)` entry per zone blue, the conflict genesis included.
+    pub fn raw_scores(&self, ctx: &UmcVotingContext<'_>) -> Vec<(Hash, SignedWork)> {
+        let zone = self.zone_blues_and_reds(ctx);
+        let is_ancestor = |a: Hash, b: Hash| self.reachability_service.is_dag_ancestor_of(a, b);
+        BaselineScoresHelper::new(&zone.blues, &zone.reds, &is_ancestor).compute_all_scores()
+    }
+
+    /// The zone's voting blues and reds with their works, collected through the same merged-blues and foreign-reds view the tree's states build from: the virtual mergeset (gray-filtered for the subgroup), then every chain block's own arrivals walking the selected-parent chain down to the conflict genesis, which is a blue itself.
+    fn zone_blues_and_reds(&self, ctx: &UmcVotingContext<'_>) -> ZoneVotingBlocks {
+        let conflict_genesis = ctx.conflict_genesis;
+        let virtual_cd = ctx.virtual_cd;
+        let work = |hash: Hash| SignedWork::from(calc_work(self.headers_store.get_bits(hash).unwrap()));
+
+        let mut blues: Vec<(Hash, SignedWork)> =
+            merged_blues(virtual_cd, &work).map(|arrival| (arrival.block, arrival.work)).collect();
+        let mut reds: Vec<(Hash, SignedWork)> = foreign_reds(
+            virtual_cd,
+            ForeignRedsSubgroup { subgroup_block: ctx.subgroup[0], conflict_genesis },
+            &self.reachability_service,
+            &work,
+        )
+        .into_iter()
+        .map(|arrival| (arrival.block, arrival.work))
+        .collect();
+        let mut block = virtual_cd.selected_anchor;
+        while block != conflict_genesis {
+            let cd = ctx.coloring_reader.get_coloring_data(block);
+            blues.push((block, work(block)));
+            blues.extend(merged_blues(&cd, &work).map(|arrival| (arrival.block, arrival.work)));
+            reds.extend(
+                foreign_reds(&cd, ForeignRedsSubgroup { subgroup_block: block, conflict_genesis }, &self.reachability_service, &work)
+                    .into_iter()
+                    .map(|arrival| (arrival.block, arrival.work)),
+            );
+            block = cd.selected_anchor;
+        }
+        blues.push((conflict_genesis, work(conflict_genesis)));
+        ZoneVotingBlocks { blues, reds }
     }
 }
 
 impl<O: HeaderStoreReader + 'static, R: ReachabilityStoreReader + Clone> UmcVoter for BaselineUmcVoter<O, R> {
-    fn vote(&self, ctx: &UmcVotingContext<'_>) -> CascadeResult {
-        let conflict_genesis = ctx.conflict_genesis;
-        let subgroup = ctx.subgroup;
-        let virtual_cd = ctx.virtual_cd;
-        let k = ctx.k;
-        let coloring_reader = ctx.coloring_reader;
-
-        let next_chain_ancestor_of_subgroup = self.reachability_service.get_next_chain_ancestor(subgroup[0], conflict_genesis);
-
-        let mut blues = Vec::new();
-        let mut reds = Vec::new();
-
-        let mut curr_cd = Arc::new(virtual_cd.clone());
-        while curr_cd.selected_anchor != conflict_genesis {
-            for &blue_block in curr_cd.blues.iter() {
-                let blue_work = calc_work(self.headers_store.get_bits(blue_block).unwrap());
-                let header_work = self.headers_store.get_header(blue_block).unwrap().blue_work;
-                blues.push((blue_block, blue_work, header_work));
-            }
-            for &red_block in curr_cd.reds.iter() {
-                let red_work = calc_work(self.headers_store.get_bits(red_block).unwrap());
-                let header_work = self.headers_store.get_header(red_block).unwrap().blue_work;
-                if !self.reachability_service.is_chain_ancestor_of(next_chain_ancestor_of_subgroup, red_block) {
-                    reds.push((red_block, red_work, header_work));
-                }
-            }
-            curr_cd = coloring_reader.get_coloring_data(curr_cd.selected_anchor);
-        }
-
-        let cg_block_work = calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
-        blues.push((conflict_genesis, cg_block_work, 0.into()));
-
-        // Deficit work = sqrt(k) * conflict_genesis_work
-        let deficit_work =
-            BlueWorkType::from_u64(u64::from(k.isqrt())) * calc_work(self.headers_store.get_bits(conflict_genesis).unwrap());
-
-        let voting_blocks = (blues.len() + reds.len()) as u64;
+    fn vote(&self, ctx: &UmcVotingContext<'_>) -> VoteResult {
+        let zone = self.zone_blues_and_reds(ctx);
         let is_ancestor = |a: Hash, b: Hash| self.reachability_service.is_dag_ancestor_of(a, b);
-        let helper = BaselineCascadeHelper::new(blues, reds, deficit_work, &is_ancestor, conflict_genesis);
-        let (total_vote, virtual_score, _per_blue_buckets) = helper.compute_all_votes();
+        let scores = BaselineScoresHelper::new(&zone.blues, &zone.reds, &is_ancestor).compute_all_scores();
 
-        CascadeResult {
-            virtual_score,
-            accepted: total_vote >= SignedWork::zero(),
-            flips: 0,
-            voting_blocks,
-            from_checkpoint: false,
-            estimated_effort_saved: 0,
-            estimated_effort_total: 0,
+        // The zone qualifies while the lowest raw score stays within the deficit.
+        let root_minimum = scores.iter().map(|&(_, score)| score).min().expect("the conflict genesis is always a blue");
+
+        let deficit = umc_deficit_work(ctx.k, ctx.conflict_genesis, &self.headers_store);
+        VoteResult {
+            root_minimum,
+            accepted: root_minimum >= -deficit,
+            voting_blocks: (zone.blues.len() + zone.reds.len()) as u64,
+            #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+            answered_state: None,
         }
     }
 }
 
-/// Baseline cascade: iterate blues topologically (tips→past) using a heap of SortableBlock.
-/// vote(B) = sign(Σ vote(blue ∈ future(B)) - red_work(future(B)) + deficit) * work(B)
-struct BaselineCascadeHelper<'a> {
-    blues: Vec<(Hash, BlueWorkType, BlueWorkType)>,
-    reds: Vec<(Hash, BlueWorkType, BlueWorkType)>,
-    deficit: BlueWorkType,
+/// The zone's voting blocks with their works.
+struct ZoneVotingBlocks {
+    blues: Vec<(Hash, SignedWork)>,
+    reds: Vec<(Hash, SignedWork)>,
+}
+
+/// Baseline scorer over the zone's voting blocks, each carrying its work.
+struct BaselineScoresHelper<'a> {
+    blues: &'a [(Hash, SignedWork)],
+    reds: &'a [(Hash, SignedWork)],
     is_ancestor: &'a dyn Fn(Hash, Hash) -> bool,
-    conflict_genesis: Hash,
 }
 
-impl<'a> BaselineCascadeHelper<'a> {
-    fn new(
-        blues: Vec<(Hash, BlueWorkType, BlueWorkType)>,
-        reds: Vec<(Hash, BlueWorkType, BlueWorkType)>,
-        deficit: BlueWorkType,
-        is_ancestor: &'a dyn Fn(Hash, Hash) -> bool,
-        conflict_genesis: Hash,
-    ) -> Self {
-        Self { blues, reds, deficit, is_ancestor, conflict_genesis }
+impl<'a> BaselineScoresHelper<'a> {
+    fn new(blues: &'a [(Hash, SignedWork)], reds: &'a [(Hash, SignedWork)], is_ancestor: &'a dyn Fn(Hash, Hash) -> bool) -> Self {
+        Self { blues, reds, is_ancestor }
     }
 
-    fn compute_all_votes(&self) -> (SignedWork, SignedWork, HashMap<Hash, Bucket>) {
-        use std::collections::BinaryHeap;
-
-        let mut votes: HashMap<Hash, SignedWork> = HashMap::new();
-        let mut block_work_map: HashMap<Hash, BlueWorkType> = HashMap::new();
-        let mut heap: BinaryHeap<SortableBlock> = self
-            .blues
+    /// The raw score of every blue: the blue work of its strict future minus the red work of its strict future.
+    fn compute_all_scores(&self) -> Vec<(Hash, SignedWork)> {
+        self.blues
             .iter()
-            .map(|(hash, block_work, header_work)| {
-                block_work_map.insert(*hash, *block_work);
-                SortableBlock { hash: *hash, blue_work: *header_work }
+            .map(|&(blue, _)| {
+                let is_future = |block: Hash| block != blue && (self.is_ancestor)(blue, block);
+                let future_blue_work =
+                    self.blues.iter().filter(|&&(other, _)| is_future(other)).fold(SignedWork::zero(), |acc, &(_, work)| acc + work);
+                let future_red_work =
+                    self.reds.iter().filter(|&&(red, _)| is_future(red)).fold(SignedWork::zero(), |acc, &(_, work)| acc + work);
+                (blue, future_blue_work - future_red_work)
             })
-            .collect();
-
-        while let Some(SortableBlock { hash: bh, .. }) = heap.pop() {
-            let blue_work_signed = SignedWork::from(block_work_map[&bh]);
-
-            // Only blues already processed (higher blue_work) can be in future of bh
-            let future_blue_votes: SignedWork = votes
-                .iter()
-                .filter(|(other, _)| (self.is_ancestor)(bh, **other))
-                .map(|(_, v)| *v)
-                .fold(SignedWork::zero(), |acc, v| acc + v);
-
-            let future_red_work: BlueWorkType =
-                self.reds.iter().filter(|&&(rh, _, _)| (self.is_ancestor)(bh, rh)).map(|&(_, rw, _)| rw).sum();
-
-            // score = future_blue_votes - future_red_work + deficit
-            let score: SignedWork = future_blue_votes - SignedWork::from(future_red_work) + SignedWork::from(self.deficit);
-            let v = if score >= SignedWork::zero() { blue_work_signed } else { SignedWork::zero() - blue_work_signed };
-
-            votes.insert(bh, v);
-        }
-
-        // Convert votes to buckets for each blue based on vote sign.
-        // CG's bucket is determined by its actual vote (same as all other blues).
-        let per_blue_buckets: HashMap<Hash, Bucket> = votes
-            .iter()
-            .map(|(hash, vote)| {
-                let bucket = if *vote >= SignedWork::zero() { Bucket::Positive } else { Bucket::Negative };
-                (*hash, bucket)
-            })
-            .collect();
-
-        let signed_blue_work = votes.values().copied().fold(SignedWork::zero(), |total, vote| total + vote);
-        let red_work: BlueWorkType = self.reds.iter().map(|&(_, work, _)| work).sum();
-        let virtual_score = signed_blue_work + SignedWork::from(self.deficit) - SignedWork::from(red_work);
-
-        (votes[&self.conflict_genesis], virtual_score, per_blue_buckets)
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::BaselineUmcVoter;
-    use crate::processes::dagknight::umc_voting::{UmcVoter, test_fixtures::Fixture};
+    use crate::processes::dagknight::umc_tree::{SpeculativeKey, UmcTreeStoreReader};
+    use crate::processes::dagknight::umc_tree_voter::{TreeUmcVoter, umc_deficit_work};
+    use crate::processes::dagknight::umc_voting::{SignedWork, UmcVoter, test_fixtures::Fixture};
+    use kaspa_hashes::Hash;
+    use num_traits::Zero;
 
+    /// The fixture zone qualifies, with the tip blue's empty future holding the lowest raw score.
     #[test]
     fn test_baseline_voter_vote() {
         let fixture = Fixture::new();
@@ -177,8 +150,41 @@ mod tests {
 
         let result = voter.vote(&ctx);
 
-        assert_eq!(result.virtual_score, fixture.expected_score(), "virtual score mismatch");
+        // The tip blue has an empty future, so it holds the lowest raw score: zero.
+        assert_eq!(result.root_minimum, Zero::zero(), "root minimum mismatch");
         assert!(result.accepted, "zone should be accepted");
         assert_eq!(result.voting_blocks, 16, "blues 11, 10, 9, 7, 6, 5, 4, 3, 2 + CG + reds 12..17 (gray red 8 excluded)");
+        #[cfg(any(feature = "baseline-debugging", feature = "speculative-debugging"))]
+        assert_eq!(result.answered_state, None, "the baseline computes from scratch and names no answered state");
+    }
+
+    /// The baseline and the tree voter implement the same ordinary-UMC test: over the fixture zone both must agree on the decision, the root minimum, and every leaf score, the tree from its published states and the baseline from scratch.
+    #[test]
+    fn baseline_agrees_with_the_tree_vote_on_the_fixture() {
+        let fixture = Fixture::new();
+        let rig = fixture.tree_rig();
+        let baseline = BaselineUmcVoter::new(fixture.headers.clone(), fixture.reachability.clone());
+        let tree = TreeUmcVoter::new(
+            fixture.headers.clone(),
+            fixture.reachability.clone(),
+            rig.tree_store.clone(),
+            umc_deficit_work(fixture.k, fixture.conflict_genesis, &fixture.headers),
+        );
+        let ctx = fixture.context();
+
+        let reference = baseline.vote(&ctx);
+        let vote = tree.vote(&ctx);
+
+        assert_eq!(reference.accepted, vote.accepted, "decision disagreement between baseline and tree vote");
+        assert_eq!(reference.root_minimum, vote.root_minimum, "root minimum disagreement between baseline and tree vote");
+
+        let key = SpeculativeKey::new(fixture.conflict_genesis, fixture.k, fixture.nca());
+        let entry = rig.tree_store.speculative_entry(&key).unwrap().expect("the vote published its run");
+        let mut tree_scores: Vec<(Hash, SignedWork)> =
+            rig.tree_store.scores(fixture.k, entry.id).unwrap().iter().map(|leaf| (leaf.value, leaf.score)).collect();
+        let mut reference_scores = baseline.raw_scores(&ctx);
+        tree_scores.sort_by_key(|&(hash, _)| hash);
+        reference_scores.sort_by_key(|&(hash, _)| hash);
+        assert_eq!(tree_scores, reference_scores, "leaf score disagreement between baseline and tree vote");
     }
 }
