@@ -1,19 +1,31 @@
-//! The UMC tree algorithm: one mutable working tree over any
-//! [`UmcTreeStore`].
+//! The UMC scorer: one mutable working tree over any [`UmcTreeStore`],
+//! navigated by boundary-guided descent and bounded window scans.
 //!
 //! The builder copies records on first edit (path copying), buffers them keyed
 //! by coordinate, and publishes them as one immutable version. Child references
 //! select exact records; updating one branch cannot alter another.
+//!
+//! Soundness couples to the caller's K-cluster contract: the zone coloring
+//! keeps each blue within `k` incomparable blue peers, arrivals come
+//! topologically, and each block arrives once per state it extends. Work per
+//! arrival is bounded by `k` probes plus the tree's own height; opening a
+//! builder reads metadata only.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use kaspa_consensus_core::KType;
 use kaspa_database::prelude::StoreResult;
 
-use super::api::{PublishedVersion, UmcTreeStore};
+use super::appendable_segment_tree_api::{AncestryProbe, AppendableSegmentTreeApi, Arrival, DeltaOutcome};
+use super::umc_tree::PublishedVersion;
 #[cfg(test)]
-use super::records::{LeafScore, collect_scores};
-use super::records::{NodeCoord, NodeRecord, NodeRef, Score, VersionMetadata, bounds, child_of, min_opt};
+use super::umc_tree::{LeafScore, collect_scores};
+use super::umc_tree::{NodeCoord, NodeRecord, NodeRef, Score, UmcTreeStore, VersionMetadata, bounds, child_of, min_opt};
+
+/// The builder's ancestry oracle over leaf values: whether one leaf value is a DAG ancestor of an arriving block.
+/// Reflexive answers are allowed: every strict search excludes the source explicitly.
+type AncestryOracle<'a, T> = Box<dyn for<'p> Fn(AncestryProbe<'p, T>) -> bool + 'a>;
 
 /// What a new builder extends and the id it publishes at: `extends` names the
 /// published state to continue (`None` starts from scratch) and `publishes_at`
@@ -26,14 +38,12 @@ pub struct OpenTree {
     pub publishes_at: u64,
 }
 
-/// One mutable working tree over any `UmcTreeStore`: copies records on first
-/// edit, buffers them, and publishes them as one immutable version.
+/// One mutable working tree over any `UmcTreeStore`: copies records on first edit, buffers them, and publishes them as one immutable version.
 ///
-/// Reads through published records go to the store lazily; nothing is loaded at
-/// `begin`. Publishing consumes the builder. The version id is the one passed
-/// at `begin`, so every record and reference the builder buffers already
-/// carries the real published id.
-pub struct TreeBuilder<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> {
+/// Reads through published records go to the store lazily; opening a builder reads metadata only.
+/// Publishing consumes the builder.
+/// The version id is the one passed at `begin`, so every record and reference the builder buffers already carries the real published id.
+pub struct TreeBuilder<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S> + ?Sized> {
     /// Store the builder reads published records from and publishes into.
     store: &'a St,
     /// K-partition of every store query this builder issues.
@@ -50,46 +60,16 @@ pub struct TreeBuilder<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> 
     root_height: u16,
     /// Number of leaves appended so far, inherited ones included.
     blue_count: u64,
+    /// Ancestry oracle over leaf values, held for the builder's lifetime.
+    is_ancestor: AncestryOracle<'a, T>,
 }
 
-/// One reachability probe: the leaf value `leaf` tested for ancestry of the incoming `block`.
-pub struct AncestryProbe<'a, T> {
-    /// Candidate leaf value.
-    pub leaf: &'a T,
-    /// Incoming block under test.
-    pub block: &'a T,
-}
-
-/// One supplied block arrival: the block itself, its color, and the work-weighted
-/// vote it contributes to every blue ancestor's score.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct Arrival<T, S> {
-    /// The arriving block; a blue arrival appends it as the new leaf value.
-    pub block: T,
-    /// Supplied color: blue arrivals append a leaf and vote positively, red ones only vote.
-    pub blue: bool,
-    /// Weight added to (blue) or subtracted from (red) the score of each existing ancestor leaf.
-    pub work: S,
-}
-
-/// Result of applying a run of arrivals: whether the final state passes the
-/// UMC test at the applied `deficit`, and the root minimum the test rests on.
-pub struct DeltaOutcome<S> {
-    /// Whether the state after the run passes the UMC test at `deficit`.
-    pub accepted: bool,
-    /// Root minimum of the state after the run, or `None` when it has no leaves.
-    pub minimum: Option<S>,
-}
-
-impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T, S, St> {
-    /// Open a builder over `store` in partition `k`: from scratch, or
-    /// extending the published state named by `open.extends`, publishing at
-    /// `open.publishes_at`.
+impl<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T, S, St> {
+    /// Open a builder over `store` in partition `k`: from scratch, or extending the published state named by `open.extends`, publishing at `open.publishes_at` and consulting `is_ancestor` for all ancestry navigation.
     ///
-    /// Panics when `open.extends` names no published state of partition `k`
-    /// (the builder expects anchor metadata to exist) or when the backing store
-    /// read fails.
-    pub(crate) fn begin(store: &'a St, k: KType, open: OpenTree) -> Self {
+    /// The open reads the anchor's metadata only; every other read stays lazy through the store.
+    /// Panics when `open.extends` names no published state of partition `k` (the builder expects anchor metadata to exist) or when the backing store read fails.
+    pub(crate) fn begin(store: &'a St, k: KType, open: OpenTree, is_ancestor: impl Fn(AncestryProbe<'_, T>) -> bool + 'a) -> Self {
         let metadata = open
             .extends
             .map(|version| store.metadata(k, version).expect("anchor metadata read failed").expect("unknown anchor version"));
@@ -106,6 +86,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
             root,
             root_height,
             blue_count,
+            is_ancestor: Box::new(is_ancestor),
         }
     }
 
@@ -123,11 +104,6 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         self.version
     }
 
-    /// Root minimum of the working tree; `None` when it has no leaves.
-    pub fn minimum_score(&self) -> Option<S> {
-        self.minimum_of(self.root)
-    }
-
     /// Materialize all leaf scores without editing records; costs O(n).
     /// Test scaffolding: production reads leaf scores of a published state through the store.
     #[cfg(test)]
@@ -135,103 +111,95 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         collect_scores(self.root, |r| Ok(self.load(r))).expect("loads inside one builder are infallible")
     }
 
-    /// Add `delta` to every leaf score in `[a, b)`, lazily where whole subtrees are covered.
-    pub fn range_add(&mut self, a: u64, b: u64, delta: S) {
-        self.root = self.range_add_ref(self.root, a, b, delta);
+    /// Whether `leaf` is a strict DAG ancestor of `block`; equality is
+    /// excluded, so reflexive oracles stay harmless.
+    fn is_strict_ancestor(&self, leaf: &T, block: &T) -> bool {
+        leaf != block && (self.is_ancestor)(AncestryProbe { leaf, block })
     }
 
-    /// Add `delta` at each leaf index in `holes` (sorted, duplicate-free) via one shared traversal.
-    pub fn correct_holes(&mut self, holes: &[u64], delta: S) {
-        if holes.is_empty() || delta.is_zero() {
-            return;
+    /// Adjacent bounds around the latest strict-ancestor leaf: `lo` is the
+    /// largest known strict-ancestor index, `None` until one is found; `hi` is
+    /// the smallest known non-ancestor index. Ancestry alternates across the
+    /// holes, so the bounds bracket, not locate, the answer. Read-only.
+    fn ancestor_bounds(&self, x: &T) -> (Option<u64>, u64) {
+        let n = self.blue_count;
+        let mut lo = None;
+        let mut hi = n;
+        let mut r = self.root.expect("populated tree has a root");
+        let mut h = self.root_height;
+        let mut j = 0u64;
+        // `l < hi` is a maintained invariant, so the subtraction cannot underflow.
+        while lo.map_or(hi > 0, |l| hi - l > 1) {
+            if h == 0 {
+                let value = match self.load(r) {
+                    NodeRecord::Leaf { value, .. } => value,
+                    _ => unreachable!("leaf expected"),
+                };
+                if self.is_strict_ancestor(&value, x) {
+                    lo = Some(j);
+                } else {
+                    hi = j;
+                }
+                break;
+            }
+            let split = (2 * j + 1) << (h - 1);
+            let (boundary, lv, rv) = match self.load(r) {
+                NodeRecord::Internal { boundary, left_version, right_version, .. } => (boundary, left_version, right_version),
+                _ => unreachable!("internal node expected"),
+            };
+            if split >= n {
+                // The right half holds no leaf; every leaf sits in the left half.
+                r = child_of(r, lv, 0).expect("populated left child");
+                j *= 2;
+            } else if self.is_strict_ancestor(&boundary.expect("left half is full at an inner split"), x) {
+                lo = Some(split - 1);
+                r = child_of(r, rv, 1).expect("populated right child at an inner split");
+                j = 2 * j + 1;
+            } else {
+                hi = split - 1;
+                r = child_of(r, lv, 0).expect("populated left child");
+                j *= 2;
+            }
+            h -= 1;
         }
-        let mut cursor = 0usize;
-        self.root = self.visit_holes(self.root, holes, delta, &mut cursor);
-        debug_assert_eq!(cursor, holes.len());
+        (lo, hi)
     }
 
-    /// Visit `(leaf index, value)` pairs in `[a, b)` left to right, read-only.
-    pub fn scan_leaves(&self, a: u64, b: u64, f: &mut impl FnMut(u64, &T)) {
-        self.scan_ref(self.root, a, b, f);
+    /// Latest strict-ancestor leaf in `[a, b)`, or `None` when the range holds
+    /// none. Read-only.
+    fn last_strict_ancestor_in(&self, a: u64, b: u64, x: &T) -> Option<u64> {
+        let mut latest = None;
+        self.scan_leaves(a, b, &mut |i, value| {
+            if self.is_strict_ancestor(value, x) {
+                latest = Some(i);
+            }
+        });
+        latest
     }
 
-    /// Index of the latest leaf that is a DAG ancestor of `x`, or `None` when no leaf qualifies. Read-only.
-    ///
-    /// Assumes the caller's blue set is a K-cluster: the ancestors of `x` form a prefix of the leaves with at most `k` holes, each within `2k-1` of the true answer.
-    pub fn latest_blue_ancestor(&self, x: &T, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) -> Option<u64> {
+    /// Index of the latest leaf that is a strict DAG ancestor of `x`, or
+    /// `None` when no leaf qualifies. Sound under the K-cluster contract
+    /// only. Read-only.
+    fn latest_strict_blue_ancestor(&self, x: &T) -> Option<u64> {
         if self.blue_count == 0 {
             return None;
         }
-        let (lo, hi) = self.ancestor_bounds(x, is_ancestor);
-        // The K-cluster bound puts any ancestor the descent stepped over within the next `2k` leaves past `hi`.
+        let (lo, hi) = self.ancestor_bounds(x);
         let end = hi.saturating_add(2 * u64::from(self.k)).min(self.blue_count);
-        self.last_ancestor_in(hi, end, x, is_ancestor).or(lo)
+        self.last_strict_ancestor_in(hi, end, x).or(lo)
     }
 
-    /// Append `value` as a new leaf at index `blue_count`, starting at score zero.
-    pub fn append_leaf(&mut self, value: T) {
-        let i = self.blue_count;
-        if i == 0 {
-            self.root = Some(self.create(0, 0, NodeRecord::Leaf { minimum: S::zero(), value }));
-            self.root_height = 0;
-        } else {
-            if i == 1u64 << self.root_height {
-                self.grow_root();
+    /// Strict non-ancestor leaf indices in the `2k` positions ending at `end`
+    /// (exclusive). Read-only.
+    fn holes_below(&self, end: u64, block: &T) -> Vec<u64> {
+        let start = end.saturating_sub(2 * u64::from(self.k));
+        let mut holes = Vec::new();
+        self.scan_leaves(start, end, &mut |i, leaf| {
+            if !self.is_strict_ancestor(leaf, block) {
+                holes.push(i);
             }
-            let root = self.root.expect("grown tree has a root");
-            self.root = Some(self.insert_leaf(Some(root), self.root_height, 0, i, &value));
-        }
-        self.blue_count += 1;
-    }
-
-    /// Apply one supplied arrival: a blue arrival adds its work to every existing
-    /// leaf and appends its own leaf at score zero; a red one subtracts its work
-    /// from the leaves up to its latest blue ancestor; a red with no blue
-    /// ancestor changes nothing.
-    ///
-    /// The blue set, the arrival included, must stay a K-cluster, and arrivals
-    /// must come in topological order. Probes `is_ancestor` O(k + log n) times.
-    pub fn apply(&mut self, arrival: Arrival<T, S>, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) {
-        if arrival.blue {
-            let n = self.blue_count;
-            let holes = self.holes_before(n, &arrival.block, is_ancestor);
-            self.range_add(0, n, arrival.work);
-            self.correct_holes(&holes, -arrival.work);
-            self.append_leaf(arrival.block);
-        } else if let Some(p) = self.latest_blue_ancestor(&arrival.block, is_ancestor) {
-            // A red votes against exactly its blue ancestors: subtract its
-            // work from the prefix through `p`, then re-credit the
-            // non-ancestor holes scanned strictly below it (`p` itself is
-            // an ancestor, so it stays penalized).
-            let holes = self.holes_before(p, &arrival.block, is_ancestor);
-            self.range_add(0, p + 1, -arrival.work);
-            self.correct_holes(&holes, arrival.work);
-        }
-    }
-
-    /// Apply a run of arrivals in order and return the final state's
-    /// [`DeltaOutcome`]: its qualification at `deficit` and the root minimum
-    /// the test rests on.
-    ///
-    /// The run must be topologically ordered: each block already queryable
-    /// through `is_ancestor` when it is applied.
-    pub fn apply_delta(
-        &mut self,
-        events: impl IntoIterator<Item = Arrival<T, S>>,
-        deficit: S,
-        is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool,
-    ) -> DeltaOutcome<S> {
-        for arrival in events {
-            self.apply(arrival, is_ancestor);
-        }
-        let minimum = self.minimum_score();
-        DeltaOutcome { accepted: Self::meets_deficit(minimum, deficit), minimum }
-    }
-
-    /// Whether the working state passes the UMC test at `deficit`: the root
-    /// minimum is at least `-deficit`; a tree with no leaves qualifies vacuously.
-    pub fn qualifies(&self, deficit: S) -> bool {
-        Self::meets_deficit(self.minimum_score(), deficit)
+        });
+        holes
     }
 
     /// The UMC test at `deficit` over an already-read root minimum.
@@ -268,76 +236,6 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         } else {
             self.store.get_node(self.k, r).expect("published record read failed").expect("published record")
         }
-    }
-
-    /// Adjacent bounds around the latest ancestor leaf: `lo` is the largest known ancestor index, `None` until one is found; `hi` is the smallest known non-ancestor index.
-    fn ancestor_bounds(&self, x: &T, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) -> (Option<u64>, u64) {
-        let n = self.blue_count;
-        // `lo` is the largest known ancestor index, `None` until one is found; `hi` is the smallest known non-ancestor index.
-        let mut lo = None;
-        let mut hi = n;
-        let mut r = self.root.expect("populated tree has a root");
-        let mut h = self.root_height;
-        let mut j = 0u64;
-        // `l < hi` is a maintained invariant, so the subtraction cannot underflow.
-        while lo.map_or(hi > 0, |l| hi - l > 1) {
-            if h == 0 {
-                let value = match self.load(r) {
-                    NodeRecord::Leaf { value, .. } => value,
-                    _ => unreachable!("leaf expected"),
-                };
-                if is_ancestor(AncestryProbe { leaf: &value, block: x }) {
-                    lo = Some(j);
-                } else {
-                    hi = j;
-                }
-                break;
-            }
-            let split = (2 * j + 1) << (h - 1);
-            let (boundary, lv, rv) = match self.load(r) {
-                NodeRecord::Internal { boundary, left_version, right_version, .. } => (boundary, left_version, right_version),
-                _ => unreachable!("internal node expected"),
-            };
-            if split >= n {
-                // The right half holds no leaf; every leaf sits in the left half.
-                r = child_of(r, lv, 0).expect("populated left child");
-                j *= 2;
-            } else if is_ancestor(AncestryProbe { leaf: &boundary.expect("left half is full at an inner split"), block: x }) {
-                lo = Some(split - 1);
-                r = child_of(r, rv, 1).expect("populated right child at an inner split");
-                j = 2 * j + 1;
-            } else {
-                hi = split - 1;
-                r = child_of(r, lv, 0).expect("populated left child");
-                j *= 2;
-            }
-            h -= 1;
-        }
-        (lo, hi)
-    }
-
-    /// Latest ancestor leaf in `[a, b)`, or `None` when the range holds none.
-    fn last_ancestor_in(&self, a: u64, b: u64, x: &T, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) -> Option<u64> {
-        let mut latest = None;
-        self.scan_leaves(a, b, &mut |i, value| {
-            if is_ancestor(AncestryProbe { leaf: value, block: x }) {
-                latest = Some(i);
-            }
-        });
-        latest
-    }
-
-    /// Nonancestor leaf indices inside the `2k-1` positions ending at `end`
-    /// (exclusive); at `k == 0` the window is empty and nothing is scanned.
-    fn holes_before(&self, end: u64, block: &T, is_ancestor: &impl Fn(AncestryProbe<'_, T>) -> bool) -> Vec<u64> {
-        let start = end.saturating_sub((2 * u64::from(self.k)).saturating_sub(1));
-        let mut holes = Vec::new();
-        self.scan_leaves(start, end, &mut |i, leaf| {
-            if !is_ancestor(AncestryProbe { leaf, block }) {
-                holes.push(i);
-            }
-        });
-        holes
     }
 
     /// Minimum of the subtree at `r`; `None` when it has no leaves.
@@ -454,10 +352,7 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
         Some(self.pull(r))
     }
 
-    /// Recursive hole correction: add `delta` at each leaf of `holes` (sorted,
-    /// duplicate-free) through one shared traversal. The shared `cursor`
-    /// advances as holes are consumed; a subtree starting past the current hole
-    /// is returned untouched.
+    /// Recursive hole correction: add `delta` at each leaf of `holes` (sorted, duplicate-free) through one shared traversal, skipping subtrees past the next hole.
     fn visit_holes(&mut self, r: Option<NodeRef>, holes: &[u64], delta: S, cursor: &mut usize) -> Option<NodeRef> {
         let r = r?;
         if *cursor == holes.len() {
@@ -602,6 +497,70 @@ impl<'a, T: Clone, S: Score, St: UmcTreeStore<T, S> + ?Sized> TreeBuilder<'a, T,
     }
 }
 
+impl<'a, T: Clone + Eq + Hash, S: Score, St: UmcTreeStore<T, S> + ?Sized> AppendableSegmentTreeApi<T, S>
+    for TreeBuilder<'a, T, S, St>
+{
+    fn append_leaf(&mut self, value: T) {
+        let i = self.blue_count;
+        if i == 0 {
+            self.root = Some(self.create(0, 0, NodeRecord::Leaf { minimum: S::zero(), value }));
+            self.root_height = 0;
+        } else {
+            if i == 1u64 << self.root_height {
+                self.grow_root();
+            }
+            let root = self.root.expect("grown tree has a root");
+            self.root = Some(self.insert_leaf(Some(root), self.root_height, 0, i, &value));
+        }
+        self.blue_count += 1;
+    }
+
+    fn range_add(&mut self, a: u64, b: u64, delta: S) {
+        self.root = self.range_add_ref(self.root, a, b, delta);
+    }
+
+    fn correct_holes(&mut self, holes: &[u64], delta: S) {
+        if holes.is_empty() || delta.is_zero() {
+            return;
+        }
+        let mut cursor = 0usize;
+        self.root = self.visit_holes(self.root, holes, delta, &mut cursor);
+        debug_assert_eq!(cursor, holes.len());
+    }
+
+    fn scan_leaves(&self, a: u64, b: u64, f: &mut impl FnMut(u64, &T)) {
+        self.scan_ref(self.root, a, b, f);
+    }
+
+    fn apply(&mut self, arrival: Arrival<T, S>) {
+        if let Some(p) = self.latest_strict_blue_ancestor(&arrival.block) {
+            let sign = if arrival.blue { arrival.work } else { -arrival.work };
+            let holes = self.holes_below(p + 1, &arrival.block);
+            self.range_add(0, p + 1, sign);
+            self.correct_holes(&holes, -sign);
+        }
+        if arrival.blue {
+            self.append_leaf(arrival.block);
+        }
+    }
+
+    fn apply_delta(&mut self, events: impl IntoIterator<Item = Arrival<T, S>>, deficit: S) -> DeltaOutcome<S> {
+        for arrival in events {
+            self.apply(arrival);
+        }
+        let minimum = self.minimum_score();
+        DeltaOutcome { accepted: Self::meets_deficit(minimum, deficit), minimum }
+    }
+
+    fn minimum_score(&self) -> Option<S> {
+        self.minimum_of(self.root)
+    }
+
+    fn qualifies(&self, deficit: S) -> bool {
+        Self::meets_deficit(self.minimum_score(), deficit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -616,10 +575,8 @@ mod tests {
     use rand::seq::SliceRandom;
     use rand::{Rng, SeedableRng};
 
-    use super::super::api::UmcTreeStoreReader;
-    use super::super::mem::MemoryUmcTreeStore;
-    use super::super::stores::{Capacities, UmcTreeStores};
-    use super::super::test_support::{AnchorInput, anchor_key};
+    use super::super::umc_tree::test_support::{AnchorInput, anchor_key};
+    use super::super::umc_tree::{Capacities, MemoryUmcTreeStore, UmcTreeStoreReader, UmcTreeStores};
     use crate::processes::dagknight::umc_voting::SignedWork;
     use kaspa_database::prelude::{VersionMap, VersionNamespaces};
 
@@ -629,37 +586,29 @@ mod tests {
         pairs.iter().map(|&(value, score)| LeafScore { value, score }).collect()
     }
 
-    /// Open a builder at a freshly allocated unanchored id.
-    fn begin_fresh<'a, St: UmcTreeStore<u64, i64>>(store: &'a St, k: KType, extends: Option<u64>) -> TreeBuilder<'a, u64, i64, St> {
+    /// Open a builder at a freshly allocated unanchored id, consulting
+    /// `is_ancestor` for all chain navigation.
+    fn begin_fresh<'a, St: UmcTreeStore<u64, i64>, F: Fn(AncestryProbe<'_, u64>) -> bool + 'a>(
+        store: &'a St,
+        k: KType,
+        extends: Option<u64>,
+        is_ancestor: F,
+    ) -> TreeBuilder<'a, u64, i64, St> {
         let publishes_at = store.allocate().unwrap();
-        TreeBuilder::begin(store, k, OpenTree { extends, publishes_at })
+        TreeBuilder::begin(store, k, OpenTree { extends, publishes_at }, is_ancestor)
     }
 
-    /// Query sentinel: never a leaf value, so only the closure decides ancestry.
-    const QUERY: u64 = u64::MAX;
-
-    /// Ancestry closure over leaf values: the leaf is an ancestor of the query
-    /// iff its value is `<= p` and not one of `holes`. `p = -1` makes nothing
-    /// an ancestor.
-    fn ancestry(p: i64, holes: &[u64]) -> impl Fn(AncestryProbe<'_, u64>) -> bool {
-        let holes = holes.to_vec();
-        move |AncestryProbe { leaf, .. }| (*leaf as i64) <= p && !holes.contains(leaf)
-    }
-
-    /// Builder over a working tree of `n` leaves with values `0..n`.
-    fn tree_with_leaves<'a>(store: &'a Store, k: KType, n: u64) -> TreeBuilder<'a, u64, i64, Store> {
-        let mut b = begin_fresh(store, k, None);
-        for v in 0..n {
-            b.append_leaf(v);
-        }
-        b
+    /// The empty ancestry: no leaf is an ancestor of anything. For tests that
+    /// exercise tree mechanics and storage rather than scoring.
+    fn never(_: AncestryProbe<'_, u64>) -> bool {
+        false
     }
 
     /// A root-wide lazy addition adjusts the root only; leaf records stay untouched.
     #[test]
     fn lazy_root_addition_leaves_leaf_records_untouched() {
         let store = Store::new();
-        let mut b = begin_fresh(&store, 0, None);
+        let mut b = begin_fresh(&store, 0, None, never);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -684,7 +633,7 @@ mod tests {
     #[test]
     fn grow_root_migration_applies_pendings() {
         let store = Store::new();
-        let mut b = begin_fresh(&store, 0, None);
+        let mut b = begin_fresh(&store, 0, None, never);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -707,7 +656,7 @@ mod tests {
     #[test]
     fn correct_holes_matches_spec_example() {
         let store = Store::new();
-        let mut b = begin_fresh(&store, 0, None);
+        let mut b = begin_fresh(&store, 0, None, never);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -727,7 +676,7 @@ mod tests {
     fn publish_and_anchor_inheritance() {
         let store = Store::new();
         let v0 = {
-            let mut b = begin_fresh(&store, 0, None);
+            let mut b = begin_fresh(&store, 0, None, never);
             b.append_leaf(10);
             b.append_leaf(11);
             b.range_add(0, 2, 5);
@@ -739,7 +688,7 @@ mod tests {
         assert_eq!(store.metadata(0, v0).unwrap().map(|m| m.blue_count), Some(2));
 
         let v1 = {
-            let mut b = begin_fresh(&store, 0, Some(v0));
+            let mut b = begin_fresh(&store, 0, Some(v0), never);
             b.append_leaf(12);
             assert_eq!(b.blue_count(), 3);
             b.publish().unwrap()
@@ -762,7 +711,7 @@ mod tests {
     fn registered_anchor_publishes_at_its_id() {
         let store = Store::new();
         let v0 = {
-            let mut b = begin_fresh(&store, 0, None);
+            let mut b = begin_fresh(&store, 0, None, never);
             b.append_leaf(1);
             b.publish().unwrap()
         };
@@ -774,7 +723,7 @@ mod tests {
         let first_id = store.register_version(first.clone()).unwrap();
         let v1 = {
             let publishes_at = first_id;
-            let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(v0), publishes_at });
+            let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(v0), publishes_at }, never);
             b.append_leaf(2);
             b.publish().unwrap()
         };
@@ -782,7 +731,7 @@ mod tests {
         let second_id = store.register_version(second.clone()).unwrap();
         let v2 = {
             let publishes_at = second_id;
-            let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(v1), publishes_at });
+            let mut b = TreeBuilder::begin(&store, 0, OpenTree { extends: Some(v1), publishes_at }, never);
             b.append_leaf(3);
             b.publish().unwrap()
         };
@@ -791,7 +740,7 @@ mod tests {
         assert_eq!((v1, v2), (first_id, second_id), "each state publishes at the id its registration reserved");
         assert_eq!(store.scores(0, v1).unwrap(), leaf_scores(&[(1, 0), (2, 0)]), "the first registered state is unchanged");
         let resumed = store.resolve_anchor(&first).unwrap();
-        let b = begin_fresh(&store, 0, resumed);
+        let b = begin_fresh(&store, 0, resumed, never);
         assert_eq!(b.scores(), leaf_scores(&[(1, 0), (2, 0)]));
     }
 
@@ -799,7 +748,7 @@ mod tests {
     #[test]
     fn scan_leaves_reads_without_pushing() {
         let store = Store::new();
-        let mut b = begin_fresh(&store, 0, None);
+        let mut b = begin_fresh(&store, 0, None, never);
         for v in 0..4 {
             b.append_leaf(v);
         }
@@ -820,7 +769,7 @@ mod tests {
             Capacities { nodes: 100, metadata: 100 },
         );
         let v0 = {
-            let mut b = begin_fresh(&stores, 3, None);
+            let mut b = begin_fresh(&stores, 3, None, never);
             for v in 0..4 {
                 b.append_leaf(v);
             }
@@ -833,142 +782,13 @@ mod tests {
         };
         assert_eq!(stores.scores(3, v0).unwrap(), leaf_scores(&[(0, 2), (1, 1), (2, 0), (3, 0)]));
         let v1 = {
-            let mut b = begin_fresh(&stores, 3, Some(v0));
+            let mut b = begin_fresh(&stores, 3, Some(v0), never);
             b.append_leaf(4);
             b.range_add(0, 5, 5);
             b.publish().unwrap()
         };
         assert_eq!(stores.scores(3, v1).unwrap(), leaf_scores(&[(0, 7), (1, 6), (2, 5), (3, 5), (4, 5)]));
         assert_eq!(stores.minimum_score(3, v1).unwrap(), Some(5));
-    }
-
-    /// An empty tree has no blue ancestor to find, whatever the closure says.
-    #[test]
-    fn latest_blue_ancestor_empty_tree_is_none() {
-        let store = Store::new();
-        let b = tree_with_leaves(&store, 2, 0);
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &|_: AncestryProbe<'_, u64>| true), None);
-    }
-
-    /// A single-leaf tree returns that leaf or `None` depending on ancestry;
-    /// the leaf probe at height 0 feeds both the `lo` and `hi` sentinel.
-    #[test]
-    fn latest_blue_ancestor_single_leaf() {
-        let store = Store::new();
-        let b = tree_with_leaves(&store, 2, 1);
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(0, &[])), Some(0));
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(-1, &[])), None);
-    }
-
-    /// Without holes the prefix ancestor set is answered exactly, at every tree
-    /// shape from height 2 to 4, including grown roots with an empty right half.
-    #[test]
-    fn latest_blue_ancestor_prefix_without_holes() {
-        for &n in &[3u64, 4, 5, 8, 9] {
-            for p in 0..n {
-                let store = Store::new();
-                let b = tree_with_leaves(&store, 2, n);
-                assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(p as i64, &[])), Some(p), "n={n} p={p}");
-            }
-        }
-    }
-
-    /// A non-ancestor boundary hides later ancestors from the descent; the scan
-    /// past the boundary repairs the answer.
-    ///
-    /// Leaves 0..=4 and 6 are ancestors, leaf 5 is not. By construction the
-    /// descent alone must stop at 4: leaf 5 is the boundary of the [4,8)
-    /// subtree, so the probe sets hi=5, and leaf 4 is the boundary of the [4,6)
-    /// subtree, so the probe sets lo=4 even though leaf 6 is an ancestor. Only
-    /// the correction scan reaches 6.
-    #[test]
-    fn latest_blue_ancestor_correction_scan_repairs_descent() {
-        let store = Store::new();
-        let b = tree_with_leaves(&store, 2, 8);
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(6, &[5])), Some(6));
-
-        // With the hole before a probed boundary (leaf 5 is the [4,8) boundary
-        // and an ancestor), the descent alone already lands on the answer.
-        let store = Store::new();
-        let b = tree_with_leaves(&store, 2, 8);
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(5, &[4])), Some(5));
-    }
-
-    /// K=0 empties the correction window, so the descent's answer stands even
-    /// when a later leaf is an ancestor: keeping the blue set a K-cluster is the
-    /// caller's responsibility, not the search's.
-    #[test]
-    fn latest_blue_ancestor_k0_correction_window_is_empty() {
-        let store = Store::new();
-        let b = tree_with_leaves(&store, 0, 8);
-        // Leaf 6 is an ancestor, but the hole at 5 is illegal at K=0: the
-        // descent stops at lo=4 and the scan window [5,5) is empty.
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(6, &[5])), Some(4));
-    }
-
-    /// With no ancestor at all, the -1 sentinel survives both the descent and
-    /// the scan and surfaces as `None`.
-    #[test]
-    fn latest_blue_ancestor_without_ancestors_is_none() {
-        let store = Store::new();
-        let b = tree_with_leaves(&store, 2, 8);
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(-1, &[])), None);
-    }
-
-    /// The search is read-only: a parked root-wide lazy addition stays parked,
-    /// no records join the buffer, and scores are unchanged.
-    #[test]
-    fn latest_blue_ancestor_is_read_only() {
-        let store = Store::new();
-        let mut b = begin_fresh(&store, 2, None);
-        for v in 0..4 {
-            b.append_leaf(v);
-        }
-        b.range_add(0, 1, 3);
-        // Park a root-wide lazy addition: leaf records stay at [3,0,0,0].
-        b.range_add(0, 4, 7);
-        let scores = b.scores();
-        let minimum = b.minimum_score();
-        let buffer_len = b.buffer.len();
-        let root = b.root.unwrap();
-        let NodeRecord::Internal { pending_addition: parked, .. } = b.load(root) else { panic!("internal root") };
-
-        assert_eq!(b.latest_blue_ancestor(&QUERY, &ancestry(1, &[])), Some(1));
-
-        assert_eq!(b.scores(), scores);
-        assert_eq!(b.minimum_score(), minimum);
-        assert_eq!(b.buffer.len(), buffer_len, "the search must not buffer records");
-        let NodeRecord::Internal { pending_addition, .. } = b.load(root) else { panic!("internal root") };
-        assert_eq!(pending_addition, parked, "the search must not push lazy additions");
-    }
-
-    /// Randomized oracle: hole placements drawn freely inside the legal window
-    /// (at most K holes, each within 2K-1 of the last ancestor, including the
-    /// left edge and adjacent pairs) always match a brute-force scan.
-    #[test]
-    fn latest_blue_ancestor_matches_brute_force() {
-        for k in 0u16..=4 {
-            for seed in 0u64..24 {
-                let mut rng = SmallRng::seed_from_u64(1000 * u64::from(k) + seed + 1);
-                let n = rng.gen_range(0..=40u64);
-                let p: i64 = if n == 0 || rng.gen_bool(0.2) { -1 } else { rng.gen_range(0..n) as i64 };
-                let window_lo = (p - (2 * i64::from(k) - 1)).max(0);
-                let mut holes: Vec<u64> = (window_lo..p).map(|i| i as u64).collect();
-                let hole_count = rng.gen_range(0..=k as usize).min(holes.len());
-                holes.shuffle(&mut rng);
-                holes.truncate(hole_count);
-                holes.sort_unstable();
-
-                let store = Store::new();
-                let b = tree_with_leaves(&store, k, n);
-                let expected = (0..n).filter(|&i| (i as i64) <= p && !holes.contains(&i)).max();
-                assert_eq!(
-                    b.latest_blue_ancestor(&QUERY, &ancestry(p, &holes)),
-                    expected,
-                    "k={k} seed={seed} n={n} p={p} holes={holes:?}"
-                );
-            }
-        }
     }
 
     /// Shortcut for building one recorded arrival.
@@ -979,7 +799,7 @@ mod tests {
     /// Brute-force DAG oracle: it stores each block's full strict-ancestor set
     /// and recomputes every blue score by summing the signed work of its strict
     /// descendants. It shares no logic with the tree: no segment structure, no
-    /// hole windows, no ancestor search.
+    /// boundary descent, no window scan.
     /// The oracle keeps its tables behind `RefCell` so a shared ancestry
     /// closure can stay alive across later `add` calls.
     #[derive(Default)]
@@ -1021,15 +841,6 @@ mod tests {
             move |AncestryProbe { leaf, block }| *leaf == *block || self.is_ancestor(*leaf, *block)
         }
 
-        /// Ancestry closure that records each `(leaf, block)` pair it is asked into `queries`,
-        /// then answers through the oracle.
-        fn recording_probe<'a>(&'a self, queries: &'a RefCell<Vec<(u64, u64)>>) -> impl Fn(AncestryProbe<'_, u64>) -> bool + 'a {
-            move |AncestryProbe { leaf, block }| {
-                queries.borrow_mut().push((*leaf, *block));
-                self.is_ancestor(*leaf, *block)
-            }
-        }
-
         /// Blue leaves in first-arrival order, one per distinct value, each
         /// scored by the signed work of its strict descendants: one
         /// contribution per event occurrence, none from the leaf's own value.
@@ -1052,16 +863,6 @@ mod tests {
         /// Minimum blue score, or `None` while no blue has arrived.
         fn minimum(&self, events: &[Arrival<u64, i64>]) -> Option<i64> {
             self.scores(events).iter().map(|leaf| leaf.score).min()
-        }
-
-        /// K-cluster guard: `block` may turn blue when every blue, itself
-        /// included, keeps at most `k` incomparable blues, two blocks being
-        /// incomparable when neither is a strict ancestor of the other.
-        fn may_add_blue(&self, events: &[Arrival<u64, i64>], block: u64, k: KType) -> bool {
-            let blues: Vec<u64> = events.iter().filter(|e| e.blue).map(|e| e.block).chain([block]).collect();
-            blues.iter().all(|&a| {
-                blues.iter().filter(|&&b| b != a && !self.is_ancestor(a, b) && !self.is_ancestor(b, a)).count() <= usize::from(k)
-            })
         }
     }
 
@@ -1119,10 +920,9 @@ mod tests {
         events: &mut Vec<Arrival<u64, i64>>,
         e: Arrival<u64, i64>,
         deficit: i64,
-        probe: &impl Fn(AncestryProbe<'_, u64>) -> bool,
     ) -> bool {
         events.push(e);
-        b.apply(e, probe);
+        b.apply(e);
         let result = b.qualifies(deficit);
         let minimum = oracle.minimum(events);
         assert_eq!(result, minimum.is_none_or(|m| m >= -deficit), "block {} answered {result} at minimum {minimum:?}", e.block);
@@ -1130,11 +930,28 @@ mod tests {
         result
     }
 
+    /// Whether admitting `cand` as a blue keeps `blues` with it a k-cluster:
+    /// the candidate and every existing blue stay within `k` incomparable blue
+    /// peers.
+    fn cluster_admits(oracle: &DagOracle, blues: &[u64], cand: u64, k: u16) -> bool {
+        let incomparable = |a: u64, b: u64| !oracle.is_ancestor(a, b) && !oracle.is_ancestor(b, a);
+        let k = k as usize;
+        if blues.iter().filter(|&&b| incomparable(cand, b)).count() > k {
+            return false;
+        }
+        blues.iter().all(|&b| {
+            let peers = blues.iter().filter(|&&c| c != b && incomparable(b, c)).count();
+            peers + usize::from(incomparable(b, cand)) <= k
+        })
+    }
+
     /// Randomized batches and forks across fixed seeds and k values, with every
-    /// block carrying its own nonzero work and arrivals drawn freely: blue sets
-    /// of any shape, duplicate winners and double classifications included.
-    /// Every intermediate working tree and every published history matches
-    /// direct descendant-work sums in scores, minimum, and qualification.
+    /// block carrying its own nonzero work. Streams honor the caller contract:
+    /// topological arrival, each block fired once as itself, re-fires only as
+    /// the red half of a double classification, and blue admission keeps the
+    /// blue set a k-cluster. Every intermediate working tree and every
+    /// published history matches direct descendant-work sums in scores,
+    /// minimum, and qualification.
     #[test]
     fn randomized_batches_and_forks_match_direct_scores() {
         for &k in &[0u16, 1, 3, 8] {
@@ -1150,12 +967,14 @@ mod tests {
                         anchor = keys[rng.gen_range(0..keys.len())];
                     }
                     let mut events = histories[&anchor].clone();
-                    let mut b = begin_fresh(&store, k, anchor);
+                    let mut blues: Vec<u64> = events.iter().filter(|e| e.blue).map(|e| e.block).collect();
+                    let mut b = begin_fresh(&store, k, anchor, oracle.probe());
                     check_builder(&b, &oracle, &events);
                     for _ in 0..rng.gen_range(0..=7) {
                         let visible: Vec<u64> = events.iter().map(|e| e.block).collect();
-                        // Re-firing an existing block draws a duplicate winner
-                        // or a double classification; its ancestry is fixed.
+                        // A re-fire is the red half of a double classification;
+                        // its ancestry is fixed. A blue re-fire would leaf
+                        // twice, past the caller contract.
                         let refire = !visible.is_empty() && rng.gen_bool(0.25);
                         let block = if refire { visible[rng.gen_range(0..visible.len())] } else { oracle.next_id() };
                         let parents: Vec<u64> = if refire || visible.is_empty() {
@@ -1171,9 +990,12 @@ mod tests {
                             oracle.add(&parents);
                         }
                         let work = rng.gen_range(1..=9i64);
-                        let blue = rng.gen_bool(0.7);
+                        let blue = !refire && rng.gen_bool(0.7) && cluster_admits(&oracle, &blues, block, k);
                         let deficit = rng.gen_range(0..=10i64);
-                        process_weighted(&mut b, &oracle, &mut events, event(block, blue, work), deficit, &oracle.probe());
+                        process_weighted(&mut b, &oracle, &mut events, event(block, blue, work), deficit);
+                        if blue {
+                            blues.push(block);
+                        }
                     }
                     anchor = Some(b.publish().unwrap());
                     histories.insert(anchor, events);
@@ -1197,17 +1019,17 @@ mod tests {
         let oracle = DagOracle::default();
         let store = Store::new();
         let mut events = Vec::new();
-        let mut b = begin_fresh(&store, 0, None);
+        let mut b = begin_fresh(&store, 0, None, oracle.probe());
         check_builder(&b, &oracle, &events);
-        assert!(b.apply_delta(std::iter::empty(), 0, &oracle.probe()).accepted);
+        assert!(b.apply_delta(std::iter::empty(), 0).accepted);
         let empty = b.publish().unwrap();
         check_published(&store, 0, empty, &oracle, &events);
         assert_eq!(store.metadata(0, empty).unwrap().expect("empty metadata").root_version, None);
 
-        let mut b = begin_fresh(&store, 0, Some(empty));
+        let mut b = begin_fresh(&store, 0, Some(empty), oracle.probe());
         for block in 0..6u64 {
             oracle.add(&chain_parents(block));
-            assert!(process_weighted(&mut b, &oracle, &mut events, event(block, false, 3 + block as i64), 0, &oracle.probe()));
+            assert!(process_weighted(&mut b, &oracle, &mut events, event(block, false, 3 + block as i64), 0));
         }
         let red_only = b.publish().unwrap();
         assert_eq!(store.metadata(0, red_only).unwrap().expect("red-only metadata").root_version, None);
@@ -1215,40 +1037,22 @@ mod tests {
 
         // The first blue leaf is not an ancestor of the earlier reds, so the
         // tree starts fresh at zero.
-        let mut b = begin_fresh(&store, 0, Some(red_only));
+        let mut b = begin_fresh(&store, 0, Some(red_only), oracle.probe());
         oracle.add(&[5]);
-        assert!(process_weighted(&mut b, &oracle, &mut events, event(6, true, 7), 0, &oracle.probe()));
+        assert!(process_weighted(&mut b, &oracle, &mut events, event(6, true, 7), 0));
         assert_eq!(b.scores(), leaf_scores(&[(6, 0)]));
         // A red whose only parent is an old red has no blue ancestor even over
         // a non-empty tree: nothing changes.
         oracle.add(&[5]);
-        assert!(process_weighted(&mut b, &oracle, &mut events, event(7, false, 9), 0, &oracle.probe()));
+        assert!(process_weighted(&mut b, &oracle, &mut events, event(7, false, 9), 0));
         assert_eq!(b.scores(), leaf_scores(&[(6, 0)]));
         let version = b.publish().unwrap();
         check_published(&store, 0, version, &oracle, &events);
     }
 
-    /// A duplicate blue winner keeps one leaf: its second arrival pays its
-    /// strict ancestors once more, and its own leaf gains nothing either time.
-    #[test]
-    fn duplicate_blue_winner_keeps_one_leaf() {
-        let oracle = DagOracle::default();
-        oracle.add(&[]);
-        oracle.add(&[0]);
-        let probe = oracle.reflexive_probe();
-        let store = Store::new();
-        let mut events = Vec::new();
-        let mut b = begin_fresh(&store, 0, None);
-        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0, &probe);
-        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0, &probe);
-        // Block 1 wins a second packet: its work reaches its ancestor per
-        // occurrence, while the winner never leafs twice and never pays itself.
-        process_weighted(&mut b, &oracle, &mut events, event(1, true, 7), 0, &probe);
-        assert_eq!(b.scores(), leaf_scores(&[(0, 15), (1, 0)]));
-    }
-
     /// A block blue in one coloring and red in a later one keeps its single
-    /// leaf: its own red never hits it, and its ancestors lose the work once.
+    /// leaf: its own red never hits it, and its ancestors net zero, both
+    /// classifications carrying the block's one fixed work.
     #[test]
     fn recolored_block_never_hits_its_own_leaf() {
         let oracle = DagOracle::default();
@@ -1257,11 +1061,11 @@ mod tests {
         let probe = oracle.reflexive_probe();
         let store = Store::new();
         let mut events = Vec::new();
-        let mut b = begin_fresh(&store, 0, None);
-        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0, &probe);
-        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0, &probe);
-        process_weighted(&mut b, &oracle, &mut events, event(1, false, 4), 0, &probe);
-        assert_eq!(b.scores(), leaf_scores(&[(0, 4), (1, 0)]));
+        let mut b = begin_fresh(&store, 0, None, probe);
+        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0);
+        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0);
+        process_weighted(&mut b, &oracle, &mut events, event(1, false, 3), 0);
+        assert_eq!(b.scores(), leaf_scores(&[(0, 0), (1, 0)]));
     }
 
     /// Two DAG-incomparable winners: the later winner's work never reaches the
@@ -1274,96 +1078,49 @@ mod tests {
         let probe = oracle.reflexive_probe();
         let store = Store::new();
         let mut events = Vec::new();
-        let mut b = begin_fresh(&store, 0, None);
-        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0, &probe);
-        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0, &probe);
+        let mut b = begin_fresh(&store, 0, None, probe);
+        process_weighted(&mut b, &oracle, &mut events, event(0, true, 5), 0);
+        process_weighted(&mut b, &oracle, &mut events, event(1, true, 3), 0);
         assert_eq!(b.scores(), leaf_scores(&[(0, 0), (1, 0)]));
     }
 
-    /// A blue arrival finds its nonancestor holes by scanning only the bounded
-    /// suffix window: every ancestry probe touches a leaf within `2k-1`
-    /// positions of the new leaf and the arriving block itself.
+    /// Two opens of one published state answer identically: the same arrival
+    /// applied over each lands on identical leaf scores and blue count,
+    /// whatever the branching shape the anchor holds.
     #[test]
-    fn blue_shortcut_only_queries_the_bounded_suffix() {
-        for &k in &[0u16, 1, 2, 4] {
-            for n in [0u64, 1, 3, 4, 9] {
-                let oracle = DagOracle::default();
-                let store = Store::new();
-                let mut events = Vec::new();
-                let queries = RefCell::new(Vec::new());
-                let probe = oracle.recording_probe(&queries);
-                let mut b = begin_fresh(&store, k, None);
-                for block in 0..n {
-                    oracle.add(&chain_parents(block));
-                    process_weighted(&mut b, &oracle, &mut events, event(block, true, 1), 0, &probe);
-                }
-                let anchor = b.publish().unwrap();
-                let mut b = begin_fresh(&store, k, Some(anchor));
-                oracle.add(&chain_parents(n));
-                queries.borrow_mut().clear();
-                process_weighted(&mut b, &oracle, &mut events, event(n, true, 1), 0, &probe);
-
-                let bound = n.min((2 * i64::from(k) - 1).max(0) as u64);
-                let probed = queries.borrow();
-                assert!(probed.len() <= bound as usize, "k={k} n={n} probed {probed:?}");
-                assert!(
-                    probed.iter().all(|&(leaf, block)| leaf >= n - bound && leaf < n && block == n),
-                    "k={k} n={n} probed {probed:?}"
-                );
-            }
+    fn two_opens_of_one_state_answer_identically() {
+        // A branching DAG: 0 roots two chains, 1 and 2 extend 0, 3 and 4 extend
+        // each of them, 5 merges both tips.
+        let oracle = DagOracle::default();
+        for (_, parents) in [(0u64, vec![]), (1, vec![0]), (2, vec![0]), (3, vec![1]), (4, vec![2]), (5, vec![3, 4])] {
+            oracle.add(&parents);
         }
-    }
+        let store = Store::new();
+        let anchor_events = vec![event(0, true, 2), event(1, true, 3), event(2, true, 3), event(3, true, 1), event(4, true, 1)];
+        let anchor = {
+            let mut b = begin_fresh(&store, 2, None, oracle.probe());
+            b.apply_delta(anchor_events.iter().copied(), 0);
+            b.publish().unwrap()
+        };
 
-    /// A hole exactly at the window's left edge is repaired: with two parallel
-    /// k-long blue chains over a shared prefix, the new right tip adds its work
-    /// to its ancestors only, the left chain's head sits exactly `2k-1`
-    /// positions before it and keeps its score, and the prefix leaves are never
-    /// probed.
-    #[test]
-    fn blue_hole_at_the_left_edge_of_the_shortcut_window() {
-        for &k in &[1u16, 2, 3, 5] {
-            let oracle = DagOracle::default();
-            let store = Store::new();
-            let mut events = Vec::new();
-            for i in 0..4u64 {
-                oracle.add(&chain_parents(i));
-                events.push(event(i, true, 1 + i as i64));
-            }
-            // Two parallel k-long chains over the prefix tip give every block
-            // exactly k incomparable blues.
-            for &base in &[4u64, 4 + u64::from(k)] {
-                for i in 0..u64::from(k) {
-                    let block = base + i;
-                    let parents = if i == 0 { vec![3] } else { vec![block - 1] };
-                    oracle.add(&parents);
-                    if base != 4 + u64::from(k) || i < u64::from(k) - 1 {
-                        events.push(event(block, true, 2 + i as i64));
-                    }
-                }
-            }
-            let new_blue = 4 + 2 * u64::from(k) - 1;
-            assert!(oracle.may_add_blue(&events, new_blue, k), "k={k}");
+        let first = {
+            let mut b = begin_fresh(&store, 2, Some(anchor), oracle.probe());
+            b.apply(event(5, true, 8));
+            b.publish().unwrap()
+        };
+        let second = {
+            let mut b = begin_fresh(&store, 2, Some(anchor), oracle.probe());
+            b.apply(event(5, true, 8));
+            b.publish().unwrap()
+        };
 
-            let queries = RefCell::new(Vec::new());
-            let probe = oracle.recording_probe(&queries);
-            let mut b = begin_fresh(&store, k, None);
-            b.apply_delta(events.iter().copied(), 0, &probe);
-            let anchor = b.publish().unwrap();
-            let old_events = events.clone();
-            let mut b = begin_fresh(&store, k, Some(anchor));
-            queries.borrow_mut().clear();
-            process_weighted(&mut b, &oracle, &mut events, event(new_blue, true, 6), 0, &probe);
-
-            let probed = queries.borrow();
-            assert!(probed.contains(&(4, new_blue)), "the left-edge hole must be probed: {probed:?}");
-            assert!(probed.len() < 2 * usize::from(k), "k={k} probed {probed:?}");
-            assert!(probed.iter().all(|&(leaf, _)| !(0..4).contains(&leaf)), "prefix leaves must not be probed: {probed:?}");
-            assert_eq!(b.scores().last(), Some(&LeafScore { value: new_blue, score: 0 }));
-            drop(probed);
-            let updated = b.publish().unwrap();
-            check_published(&store, k, anchor, &oracle, &old_events);
-            check_published(&store, k, updated, &oracle, &events);
-        }
+        assert_ne!(first, second, "the two publishes take different ids");
+        assert_eq!(store.scores(2, first).unwrap(), store.scores(2, second).unwrap());
+        assert_eq!(store.metadata(2, first).unwrap().map(|m| m.blue_count), store.metadata(2, second).unwrap().map(|m| m.blue_count));
+        let mut events = anchor_events.clone();
+        events.push(event(5, true, 8));
+        check_published(&store, 2, first, &oracle, &events);
+        check_published(&store, 2, second, &oracle, &events);
     }
 
     /// A blue adds its work to every existing leaf, yet the appended leaf
@@ -1375,21 +1132,21 @@ mod tests {
             let oracle = DagOracle::default();
             let store = Store::new();
             let mut events = Vec::new();
-            let mut b = begin_fresh(&store, 0, None);
+            let mut b = begin_fresh(&store, 0, None, oracle.probe());
             for block in 0..n + 6 {
                 oracle.add(&chain_parents(block));
-                process_weighted(&mut b, &oracle, &mut events, event(block, block < n, 1 + block as i64), 0, &oracle.probe());
+                process_weighted(&mut b, &oracle, &mut events, event(block, block < n, 1 + block as i64), 0);
             }
             let anchor = b.publish().unwrap();
             let old_events = events.clone();
             let old_scores = store.scores(0, anchor).unwrap();
             let old_height = store.metadata(0, anchor).unwrap().expect("anchor metadata").root_height;
 
-            let mut b = begin_fresh(&store, 0, Some(anchor));
+            let mut b = begin_fresh(&store, 0, Some(anchor), oracle.probe());
             let new_blue = n + 6;
             oracle.add(&[new_blue - 1]);
             let work = 4;
-            process_weighted(&mut b, &oracle, &mut events, event(new_blue, true, work), 0, &oracle.probe());
+            process_weighted(&mut b, &oracle, &mut events, event(new_blue, true, work), 0);
             let mut expected: Vec<_> =
                 old_scores.iter().map(|leaf| LeafScore { value: leaf.value, score: leaf.score + work }).collect();
             expected.push(LeafScore { value: new_blue, score: 0 });
@@ -1418,14 +1175,14 @@ mod tests {
         let events = vec![event(0, false, 5), event(1, true, 3)];
         let store = Store::new();
         let anchor = {
-            let mut b = begin_fresh(&store, 0, None);
-            b.apply_delta(events.iter().copied(), 0, &oracle.probe());
+            let mut b = begin_fresh(&store, 0, None, oracle.probe());
+            b.apply_delta(events.iter().copied(), 0);
             b.publish().unwrap()
         };
 
-        let mut b = begin_fresh(&store, 0, Some(anchor));
+        let mut b = begin_fresh(&store, 0, Some(anchor), oracle.probe());
         let mut events = events.clone();
-        process_weighted(&mut b, &oracle, &mut events, event(2, false, 7), 0, &oracle.probe());
+        process_weighted(&mut b, &oracle, &mut events, event(2, false, 7), 0);
         assert!(b.buffer.is_empty(), "a no-op red must not touch any record");
         let version = b.publish().unwrap();
         assert_eq!(
@@ -1449,22 +1206,22 @@ mod tests {
         let store = Store::new();
         let base = vec![event(0, true, 2), event(1, true, 3)];
         let anchor = {
-            let mut b = begin_fresh(&store, 1, None);
-            b.apply_delta(base.iter().copied(), 0, &oracle.probe());
+            let mut b = begin_fresh(&store, 1, None, oracle.probe());
+            b.apply_delta(base.iter().copied(), 0);
             b.publish().unwrap()
         };
         let mut left_events = base.clone();
         let left_version = {
-            let mut b = begin_fresh(&store, 1, Some(anchor));
-            process_weighted(&mut b, &oracle, &mut left_events, event(2, true, 5), 0, &oracle.probe());
-            process_weighted(&mut b, &oracle, &mut left_events, event(4, false, 4), 0, &oracle.probe());
+            let mut b = begin_fresh(&store, 1, Some(anchor), oracle.probe());
+            process_weighted(&mut b, &oracle, &mut left_events, event(2, true, 5), 0);
+            process_weighted(&mut b, &oracle, &mut left_events, event(4, false, 4), 0);
             b.publish().unwrap()
         };
         let mut right_events = base.clone();
         let right_version = {
-            let mut b = begin_fresh(&store, 1, Some(anchor));
-            process_weighted(&mut b, &oracle, &mut right_events, event(3, true, 6), 0, &oracle.probe());
-            process_weighted(&mut b, &oracle, &mut right_events, event(5, false, 8), 0, &oracle.probe());
+            let mut b = begin_fresh(&store, 1, Some(anchor), oracle.probe());
+            process_weighted(&mut b, &oracle, &mut right_events, event(3, true, 6), 0);
+            process_weighted(&mut b, &oracle, &mut right_events, event(5, false, 8), 0);
             b.publish().unwrap()
         };
         assert_ne!(left_version, right_version);
@@ -1484,17 +1241,17 @@ mod tests {
         let oracle = DagOracle::default();
         let store = Store::new();
         let mut events = Vec::new();
-        let mut b = begin_fresh(&store, 1, None);
+        let mut b = begin_fresh(&store, 1, None, oracle.probe());
         oracle.add(&[]);
-        assert!(process_weighted(&mut b, &oracle, &mut events, event(0, true, 1), 0, &oracle.probe()));
+        assert!(process_weighted(&mut b, &oracle, &mut events, event(0, true, 1), 0));
         assert_eq!(b.minimum_score(), Some(0));
 
         oracle.add(&[0]);
-        assert!(!process_weighted(&mut b, &oracle, &mut events, event(1, false, 3), 0, &oracle.probe()));
+        assert!(!process_weighted(&mut b, &oracle, &mut events, event(1, false, 3), 0));
         assert_eq!(b.minimum_score(), Some(-3), "the red drags the root minimum to minus its work");
 
         oracle.add(&[1]);
-        assert!(process_weighted(&mut b, &oracle, &mut events, event(2, true, 5), 0, &oracle.probe()));
+        assert!(process_weighted(&mut b, &oracle, &mut events, event(2, true, 5), 0));
         assert_eq!(b.scores(), leaf_scores(&[(0, 2), (2, 0)]));
         assert_eq!(b.minimum_score(), Some(0), "the blue descendant restores the minimum");
     }
@@ -1507,11 +1264,11 @@ mod tests {
         let oracle = DagOracle::default();
         let store = Store::new();
         let mut events = Vec::new();
-        let mut b = begin_fresh(&store, 1, None);
+        let mut b = begin_fresh(&store, 1, None, oracle.probe());
         oracle.add(&[]);
         oracle.add(&[0]);
-        process_weighted(&mut b, &oracle, &mut events, event(0, true, 2), 0, &oracle.probe());
-        process_weighted(&mut b, &oracle, &mut events, event(1, false, 5), 0, &oracle.probe());
+        process_weighted(&mut b, &oracle, &mut events, event(0, true, 2), 0);
+        process_weighted(&mut b, &oracle, &mut events, event(1, false, 5), 0);
         // The blue leaf scores -5: its own work never reaches it, the red's does.
         let scores = b.scores();
         let buffer = b.buffer.clone();
@@ -1524,7 +1281,7 @@ mod tests {
         assert_eq!(b.buffer, buffer, "qualification queries must not buffer records");
         drop(b);
 
-        let b = begin_fresh(&store, 1, None);
+        let b = begin_fresh(&store, 1, None, oracle.probe());
         for deficit in [0, 5, 1000] {
             assert!(b.qualifies(deficit), "an empty tree qualifies at deficit {deficit}");
         }
@@ -1543,11 +1300,11 @@ mod tests {
             vec![event(0, true, 1), event(1, true, 2), event(2, true, 2), event(3, true, 2), event(4, false, 9), event(5, true, 8)];
         let store = Store::new();
         let (stepwise_scores, stepwise_minimum, stepwise_version) = {
-            let mut b = begin_fresh(&store, 1, None);
+            let mut b = begin_fresh(&store, 1, None, oracle.probe());
             let mut events = Vec::new();
             let mut results = Vec::new();
             for &e in &run {
-                results.push(process_weighted(&mut b, &oracle, &mut events, e, 0, &oracle.probe()));
+                results.push(process_weighted(&mut b, &oracle, &mut events, e, 0));
             }
             assert_eq!(results, vec![true, true, true, true, false, true], "a failed qualification must not stop maintenance");
             let scores = b.scores();
@@ -1555,8 +1312,8 @@ mod tests {
             (scores, minimum, b.publish().unwrap())
         };
         let batch_version = {
-            let mut b = begin_fresh(&store, 1, None);
-            let outcome = b.apply_delta(run.iter().copied(), 0, &oracle.probe());
+            let mut b = begin_fresh(&store, 1, None, oracle.probe());
+            let outcome = b.apply_delta(run.iter().copied(), 0);
             assert!(outcome.accepted);
             assert_eq!(b.scores(), stepwise_scores);
             assert_eq!(outcome.minimum, stepwise_minimum);
@@ -1577,12 +1334,12 @@ mod tests {
         let work = |n: u64| SignedWork::from(Uint192::from_u64(n));
         let store = MemoryUmcTreeStore::<u64, SignedWork>::new();
         let publishes_at = store.allocate().unwrap();
-        let mut b = TreeBuilder::begin(&store, 1, OpenTree { extends: None, publishes_at });
-        b.apply(Arrival { block: 0, blue: true, work: work(7) }, &chain_ancestry);
-        b.apply(Arrival { block: 1, blue: true, work: work(3) }, &chain_ancestry);
+        let mut b = TreeBuilder::begin(&store, 1, OpenTree { extends: None, publishes_at }, chain_ancestry);
+        b.apply(Arrival { block: 0, blue: true, work: work(7) });
+        b.apply(Arrival { block: 1, blue: true, work: work(3) });
         assert!(b.qualifies(work(0)), "the two blues sit at zero");
         // A red over both blues subtracts its full work from each of them.
-        b.apply(Arrival { block: 2, blue: false, work: work(5) }, &chain_ancestry);
+        b.apply(Arrival { block: 2, blue: false, work: work(5) });
         assert!(!b.qualifies(work(3)), "one blue sits below the allowance");
         assert_eq!(
             b.scores(),
