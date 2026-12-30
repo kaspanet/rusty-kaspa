@@ -1553,7 +1553,7 @@ pub fn to_small_int<T: VerifiableTransaction, Reused: SigHashReusedValues>(opcod
         return 0;
     }
 
-    assert!((codes::OpTrue..codes::Op16).contains(&value), "expected op codes between from the list of Op0 to Op16");
+    assert!((codes::OpTrue..=codes::Op16).contains(&value), "expected op codes between from the list of Op0 to Op16");
     value - (codes::OpTrue - 1)
 }
 
