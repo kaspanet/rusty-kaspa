@@ -1134,7 +1134,7 @@ impl VirtualStateProcessor {
                 //    sub_tips = {candidate} + parents
                 // else:
                 //    break inner loop with (candidate, parents)
-                let DagknightData { selected_parent: inner_candidate, conflict_ordered_parents } =
+                let DagknightData { selected_parent: inner_candidate, conflict_ordered_parents, .. } =
                     self.dagknight_executor.dagknight(&sub_tips.iter().copied().collect_vec());
 
                 debug!("Dagknight selected candidate: {}", inner_candidate);

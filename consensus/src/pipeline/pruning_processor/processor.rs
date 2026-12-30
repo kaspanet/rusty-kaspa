@@ -521,6 +521,11 @@ impl PruningProcessor {
                 if umc_deleted > 0 {
                     trace!("[PRUNE::UMC] Root: {} | Count: {}", current, umc_deleted);
                 }
+                // Prune persisted DAGKnight ranks of zones whose conflict genesis is this block
+                let ranks_deleted = self.dagknight_rank_store.prune_by_conflict_genesis(&mut batch, current).unwrap();
+                if ranks_deleted > 0 {
+                    trace!("[PRUNE::DK_RANKS] Root: {} | Count: {}", current, ranks_deleted);
+                }
 
                 if let Some(&affiliated_proof_level) = keep_relations.get(&current) {
                     if statuses_write.get(current).optional().unwrap().is_some_and(|s| s.is_valid()) {
