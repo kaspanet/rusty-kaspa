@@ -48,6 +48,11 @@ impl MemoryRankStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    #[cfg(test)]
+    pub fn insert_rank(&self, block: Hash, conflict_genesis: Hash, rank: KType) {
+        self.ranks.lock().insert(RankKey::new(conflict_genesis, block), rank);
+    }
 }
 
 impl RankStoreReader for MemoryRankStore {

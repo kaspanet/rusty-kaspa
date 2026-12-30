@@ -2293,6 +2293,95 @@ mod anchor_search_probes {
         (got, best)
     }
 
+    fn reroute_dag() -> (Built, u64) {
+        // Block 7 commits to 2, but the opposite chain is too long to fit in
+        // either packet, so free coloring prefers its tip 6 at both widths.
+        let spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![1], 1, HIGH),
+            (4, vec![3], 3, LOW),
+            (5, vec![4], 4, LOW),
+            (6, vec![5], 5, LOW),
+            (7, vec![2, 6], 2, LOW),
+            (8, vec![6], 6, LOW),
+            (9, vec![7], 7, LOW),
+            (10, vec![9], 9, LOW),
+        ];
+        build(&spec, None, &TKey::new()).unwrap()
+    }
+
+    #[test]
+    fn test_reroute_only_above_rank() {
+        let (dag, root) = reroute_dag();
+        let rank = 1;
+        let mut mgr = manager(&dag, rank, root);
+        mgr.rank_store.insert_rank(h(7), h(root), rank);
+        let tips = [h(7), h(8)];
+
+        mgr.fill_zone_data(&tips);
+        let committed = mgr.get_data(h(7), ColoringKind::Committed).unwrap();
+        assert_eq!(committed.anchor_kind, ColoringKind::Committed);
+        // The genesis agrees with both sides and its two-block packet beats 2 alone.
+        assert_eq!(committed.selected_anchor, h(root));
+        assert_eq!(mgr.get_selected_anchor(h(7), ColoringKind::Free).unwrap(), h(6));
+
+        mgr.k = rank + 1;
+        mgr.fill_zone_data(&tips);
+        let rerouted = mgr.get_data(h(7), ColoringKind::Committed).unwrap();
+        let free = mgr.get_data(h(7), ColoringKind::Free).unwrap();
+        assert_eq!(rerouted.anchor_kind, ColoringKind::Free);
+        assert_eq!(rerouted.selected_anchor, free.selected_anchor);
+        assert_eq!(free.selected_anchor, h(6));
+    }
+
+    #[test]
+    fn test_reroute_switches_chain_iterator_to_free_ancestry() {
+        use crate::processes::dagknight::chain_coloring_iterator::ChainColoringIterator;
+
+        let (dag, root) = reroute_dag();
+        let mgr = manager(&dag, 2, root);
+        // Start committed at 10. Rerouting at 9 must make the iterator read
+        // the free record of 7, where the two anchor paths diverge.
+        for (block, rank) in [(10, 2), (9, 1), (7, 2)] {
+            mgr.rank_store.insert_rank(h(block), h(root), rank);
+        }
+        mgr.fill_zone_data(&[h(10), h(8)]);
+        let start = mgr.get_data(h(10), ColoringKind::Committed).unwrap();
+        assert_eq!(start.anchor_kind, ColoringKind::Committed);
+        assert_ne!(mgr.get_selected_anchor(h(7), ColoringKind::Committed).unwrap(), h(6));
+
+        let blues = ChainColoringIterator::new(&start, h(root), &mgr, &*dag.headers);
+        assert_eq!(ids(blues), [9, 7, 6, 5, 4, 3, 1]);
+    }
+
+    #[test]
+    fn test_reroute_rank_is_scoped_to_conflict_genesis() {
+        // Block 6 merges both sides of the conflict at 2 and the other side of 1.
+        let spec = vec![
+            (1, vec![], 0, LOW),
+            (2, vec![1], 1, LOW),
+            (3, vec![1], 1, LOW),
+            (4, vec![2], 2, LOW),
+            (5, vec![2], 2, LOW),
+            (6, vec![4, 5, 3], 4, LOW),
+            (7, vec![3], 3, LOW),
+            (8, vec![5], 5, LOW),
+        ];
+        let (dag, _) = build(&spec, None, &TKey::new()).unwrap();
+        let outer = manager(&dag, 2, 1);
+        let mut inner = manager(&dag, 2, 2);
+        inner.rank_store = outer.rank_store.clone();
+        inner.coloring_store = outer.coloring_store.clone();
+        outer.rank_store.insert_rank(h(6), h(1), 1);
+        outer.rank_store.insert_rank(h(6), h(2), 2);
+
+        outer.fill_zone_data(&[h(6), h(7)]);
+        inner.fill_zone_data(&[h(6), h(8)]);
+        assert_eq!(outer.get_data(h(6), ColoringKind::Committed).unwrap().anchor_kind, ColoringKind::Free);
+        assert_eq!(inner.get_data(h(6), ColoringKind::Committed).unwrap().anchor_kind, ColoringKind::Committed);
+    }
+
     // A single agreeing parent among the zone parents is enough for the search to run, and it
     // matches the full scan at every width.
     //
