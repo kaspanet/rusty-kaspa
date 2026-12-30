@@ -1735,6 +1735,12 @@ mod tests {
 
         let tests = [
             TestVector {
+                name: "OP_16 as the multisig key count",
+                signature_script: &[],
+                expected_sig_ops: 16,
+                prev_script_public_key: ScriptPublicKey::new(0, SmallVec::from_slice(&[crate::opcodes::codes::Op16, crate::opcodes::codes::OpCheckMultiSig])),
+            },
+            TestVector {
                 name: "scriptSig doesn't parse",
                 signature_script: &[OpPushData1, 0x02],
                 expected_sig_ops: 0,
