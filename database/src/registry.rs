@@ -91,6 +91,12 @@ pub enum DatabaseStorePrefixes {
     DagKnightUMC = 81,
     DagKnightRanks = 82,
 
+    // `prefix(1) | ConflictZoneColoringKey` (root_hash | k | pov_hash | free_search),
+    // value `u64` BE version
+    DagKnightConflictZoneVersions = 85,
+    // Conflict-zone version-id markers: `prefix(1) | id (u64 BE)`, one empty-valued key per id whose batch committed
+    DagKnightConflictZoneCounter = 86,
+
     // ---- Separator ----
     /// Reserved as a separator
     Separator = SEPARATOR,
