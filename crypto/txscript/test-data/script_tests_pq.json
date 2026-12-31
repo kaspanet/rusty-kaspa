@@ -1305,7 +1305,7 @@
     "MERKLE_FOLD 0x20 0xa2747d040f38393a41f0c38821341861416f2810dedd5b1507887a8f6d0ec2fc EQUAL",
     "",
     "OK",
-    "OpMerkleFold without prefix or siblings hashes x repeatedly"
+    "OpMerkleFold without a domain key or siblings hashes x repeatedly"
   ],
   [
     "0 0x20 0x1111111111111111111111111111111111111111111111111111111111111111 0x40 0x22222222222222222222222222222222222222222222222222222222222222223333333333333333333333333333333333333333333333333333333333333333 2 2 1",
@@ -1336,18 +1336,32 @@
     "OpMerkleFold tag 3 is SHA-256, cut to the width of x"
   ],
   [
-    "0x4c 0x56 0x0101010101010101010101010101010100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002020202020202020202020202020202020200000000 0x10 0x07070707070707070707070707070707 0 3 2 3",
-    "MERKLE_FOLD 0x10 0x14dd7413ddac04848fe9857da374d0cc EQUAL",
+    "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' '0123456789abcdef' 0 4294967296 2 0",
+    "MERKLE_FOLD 0x10 0xe5919f43352497d765dd2ac204700850 EQUAL",
     "",
     "OK",
-    "OpMerkleFold chain mode writes index + j into the last 4 prefix bytes, as SLH-DSA sets the hash address"
+    "OpMerkleFold reuses a 64-byte BLAKE2b-256 key and ignores the chain index"
   ],
   [
-    "0x4c 0x56 0x0101010101010101010101010101010100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002020202020202020202020202020000000000000000 0x10 0x07070707070707070707070707070707 0x20 0x0808080808080808080808080808080809090909090909090909090909090909 5 2 3",
-    "MERKLE_FOLD 0x10 0x7e65bd645d922499cb7923f54365637c EQUAL",
+    "'key' '0123456789abcdef' 'ABCDEFGHIJKLMNOPabcdefghijklmnop' 4294967297 2 1",
+    "MERKLE_FOLD 0x10 0x65058100e49271eb9c172cab3c44308f EQUAL",
     "",
     "OK",
-    "OpMerkleFold tree mode writes height k+1 and index >> (k+1) into the last 8 prefix bytes, as SLH-DSA sets tree height and index"
+    "OpMerkleFold uses a short BLAKE2s-256 key and the low bits of a 64-bit branch index"
+  ],
+  [
+    "'0123456789abcdef0123456789abcdef' '0123456789abcdef' 0 0 2 2",
+    "MERKLE_FOLD 0x10 0x1670a7d928b61055d60d237b9185477a EQUAL",
+    "",
+    "OK",
+    "OpMerkleFold uses keyed BLAKE3 for each chain step"
+  ],
+  [
+    "'MerkleBranch' '0123456789abcdef' 'ABCDEFGHIJKLMNOPabcdefghijklmnop' 2 2 3",
+    "MERKLE_FOLD 0x10 0x38e61e88b1e56b328aade91959489b38 EQUAL",
+    "",
+    "OK",
+    "OpMerkleFold prepends SHA256(domain_key) once at each SHA-256 branch level"
   ],
   [
     "0 'abc' 0 0 0 1",
@@ -1385,25 +1399,32 @@
     "OpMerkleFold siblings must be steps times the width of x"
   ],
   [
-    "'abc' 'abc' 0 0 1 1",
+    "'0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefX' 'abc' 0 0 1 0",
     "MERKLE_FOLD",
     "",
     "UNKNOWN_ERROR",
-    "OpMerkleFold chain mode needs a prefix of at least 4 bytes"
+    "OpMerkleFold rejects a BLAKE2b key longer than 64 bytes"
   ],
   [
-    "'abcdefg' 'abc' 'xyz' 0 1 1",
+    "'0123456789abcdef0123456789abcdefX' 'abc' 0 0 1 1",
     "MERKLE_FOLD",
     "",
     "UNKNOWN_ERROR",
-    "OpMerkleFold tree mode needs a prefix of at least 8 bytes"
+    "OpMerkleFold rejects a BLAKE2s key longer than 32 bytes"
   ],
   [
-    "'abcd' 'abc' 0 0x05 0x0000000001 1 1",
+    "'0123456789abcdef0123456789abcde' 'abc' 0 0 1 2",
     "MERKLE_FOLD",
     "",
     "UNKNOWN_ERROR",
-    "OpMerkleFold addresses must fit in 32 bits"
+    "OpMerkleFold rejects a BLAKE3 key shorter than 32 bytes"
+  ],
+  [
+    "'0123456789abcdef0123456789abcdefX' 'abc' 0 0 1 2",
+    "MERKLE_FOLD",
+    "",
+    "UNKNOWN_ERROR",
+    "OpMerkleFold rejects a BLAKE3 key longer than 32 bytes"
   ],
   [
     "0 'abc' 0 -1 1 1",

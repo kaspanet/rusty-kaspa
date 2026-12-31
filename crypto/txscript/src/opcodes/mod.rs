@@ -82,41 +82,6 @@ impl HashAlgorithm {
     fn script_units_for_data(self, data_len: usize) -> ScriptUnits {
         ScriptUnits((data_len as u64).saturating_mul(self.units_per_byte()))
     }
-
-    fn chain_step_units(self, input_len: usize) -> u64 {
-        let (block, padding, units_per_block) = match self {
-            Self::Blake2b => (128, 0, 1200),
-            Self::Blake2s => (64, 0, 900),
-            Self::Blake3 => (64, 0, 800),
-            Self::Sha256 => (64, 9, 1100),
-        };
-        ((input_len + padding).div_ceil(block).max(1) as u64).saturating_mul(units_per_block)
-    }
-
-    fn hash(self, parts: [&[u8]; 3]) -> [u8; 32] {
-        match self {
-            Self::Blake2b => {
-                let mut state = Params::new().hash_length(32).to_state();
-                parts.iter().for_each(|p| _ = state.update(p));
-                state.finalize().as_bytes().try_into().expect("BLAKE2b configured for a 32-byte digest")
-            }
-            Self::Blake2s => {
-                let mut state = blake2::Blake2s256::new();
-                parts.iter().for_each(|p| state.update(p));
-                state.finalize().into()
-            }
-            Self::Blake3 => {
-                let mut state = blake3::Hasher::new();
-                parts.iter().for_each(|p| _ = state.update(p));
-                *state.finalize().as_bytes()
-            }
-            Self::Sha256 => {
-                let mut state = Sha256::new();
-                parts.iter().for_each(|p| state.update(p));
-                state.finalize().into()
-            }
-        }
-    }
 }
 
 fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
