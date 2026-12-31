@@ -325,7 +325,7 @@ kaspa-r0-recursion-legacy = { package = "kaspa-r0-recursion-legacy", version = "
 risc0-core = "=3.0.2"
 risc0-zkp = "=3.0.6"
 risc0-zkvm-platform = "=2.2.3"
-ruint = { version = "1.20.0", default-features = false, features = ["alloc"] }
+ruint = { version = "=1.20.0", default-features = false, features = ["alloc"] }
 # workflow dependencies that are not a part of core libraries
 
 # workflow-perf-monitor = { path = "../../../workflow-perf-monitor-rs" }
