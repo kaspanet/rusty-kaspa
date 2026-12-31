@@ -7,7 +7,7 @@ pub use sphincs_plus::SphincsPlusParameterSet;
 
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
 use crate::field::{Field, FieldOp};
-use crate::zk_precompiles::{parse_tag, verify_zk};
+use crate::zk_precompiles::{discard_zk_arguments, parse_tag, verify_zk};
 use crate::{
     LOCK_TIME_THRESHOLD, MAX_TX_IN_SEQUENCE_NUM, NO_COST_OPCODE, SEQUENCE_LOCK_TIME_DISABLED, SEQUENCE_LOCK_TIME_MASK, ScriptSource,
     SpkEncoding, TxScriptEngine, TxScriptError,
@@ -848,14 +848,17 @@ opcode_list! {
     /// the native R0 STARK verifier remains unsound.
     #[deprecated(note = "Avoid using this opcode in new scripts due to BN254 security concerns and the RISC Zero STARK advisory (GHSA-g6qg-9j8p-7j87)")]
     opcode OpZkPrecompile<0xa6, 1>(self, vm) {
-        // Parse the ZK Precompile tag
         let tag = parse_tag(&mut vm.dstack)?;
+        if vm.pq_opcodes_enabled {
+            // Post the PQ fork, consume the tag's arguments without verifying the proof.
+            discard_zk_arguments(tag, &mut vm.dstack)?;
+        } else {
+            // Consume the tag cost
+            vm.consume_script_units(tag.cost())?;
 
-        // Consume the tag cost
-        vm.consume_script_units(tag.cost())?;
-
-        // Verify the ZK proof
-        verify_zk(tag, &mut vm.dstack, &mut vm.runtime_resource_meter)?;
+            // Verify the ZK proof
+            verify_zk(tag, &mut vm.dstack, &mut vm.runtime_resource_meter)?;
+        }
 
         // If no errors, push true to the stack
         vm.dstack.push_item(true)?;
@@ -3518,6 +3521,145 @@ mod test {
             init: vec![],
             error: TxScriptError::InvalidStackOperation(1, 0),
         }]);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_opzkprecompile_post_pq_consumes_arguments_for_each_tag() {
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let ctx = EngineContext::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
+        let opcode = opcodes::OpZkPrecompile::empty().expect("Should accept empty");
+        let groth16_arguments = |count: i64| {
+            let mut args = vec![vec![0xff]; count as usize];
+            args.push(crate::data_stack::serialize_i64(count, None).unwrap().as_slice().to_vec());
+            args.extend([b"invalid proof".to_vec(), b"invalid key".to_vec()]);
+            args
+        };
+        let cases = [
+            (0x20, groth16_arguments(0)),
+            (0x20, groth16_arguments(1)),
+            (0x20, groth16_arguments(5)),
+            (0x20, groth16_arguments(128)),
+            (0x21, vec![vec![]; 8]),
+        ];
+        for (tag, args) in cases {
+            for remaining in [vec![], vec![b"preserved".to_vec(), vec![]]] {
+                let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::new(ctx, Default::default());
+                let mut expected = remaining.clone();
+                let mut stack = remaining;
+                stack.extend(args.clone());
+                stack.push(vec![tag]);
+                vm.dstack = stack.into();
+
+                assert_eq!(opcode.execute(&mut vm), Ok(()), "tag {tag:#x}, {} arguments", args.len());
+                expected.push(vec![1]);
+                assert_eq!(vm.dstack, expected.into(), "must consume exactly the arguments for tag {tag:#x}");
+            }
+
+            let mut builder = crate::script_builder::ScriptBuilder::new();
+            for arg in &args {
+                builder.add_data(arg).unwrap();
+            }
+            let script = builder.add_data(&[tag]).unwrap().add_op(opcodes::codes::OpZkPrecompile).unwrap().drain();
+            let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::from_script(
+                &script,
+                &reused_values,
+                &cache,
+                Default::default(),
+            )
+            .with_pq_opcodes(true);
+            assert_eq!(vm.execute(), Ok(()), "tag {tag:#x} must leave a clean, true stack");
+        }
+    }
+
+    #[test]
+    fn test_opzkprecompile_post_pq_rejects_invalid_tag_encodings() {
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let ctx = EngineContext::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
+        let opcode = opcodes::OpZkPrecompile::empty().expect("Should accept empty");
+        let tags =
+            (0..=u8::MAX).filter(|tag| !matches!(tag, 0x20 | 0x21)).map(|tag| (vec![tag], format!("Unknown tag: {tag}"))).chain([
+                (vec![], "Tag byte is missing".to_string()),
+                (vec![0x20, 0], "Tag byte length 2 is invalid".to_string()),
+                (vec![0x21, 0], "Tag byte length 2 is invalid".to_string()),
+                (vec![0xff; 32], "Tag byte length 32 is invalid".to_string()),
+            ]);
+        for (tag, error) in tags {
+            let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::new(ctx, Default::default());
+            let remaining = vec![b"preserved".to_vec()];
+            let mut stack = remaining.clone();
+            stack.push(tag.clone());
+            vm.dstack = stack.into();
+
+            assert_eq!(opcode.execute(&mut vm), Err(TxScriptError::ZkIntegrity(error)), "tag {tag:?}");
+            assert_eq!(vm.dstack, remaining.into(), "an invalid tag must not consume other arguments or push true");
+        }
+    }
+
+    #[test]
+    fn test_opzkprecompile_post_pq_rejects_missing_arguments_and_invalid_counts() {
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let ctx = EngineContext::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
+        let opcode = opcodes::OpZkPrecompile::empty().expect("Should accept empty");
+        let cases = [
+            (0x20, vec![], TxScriptError::InvalidStackOperation(2, 0)),
+            (0x20, vec![vec![]; 2], TxScriptError::InvalidStackOperation(1, 0)),
+            (0x20, vec![vec![0xff], vec![2], vec![], vec![]], TxScriptError::InvalidStackOperation(1, 0)),
+            (0x20, vec![vec![0x81], vec![], vec![]], TxScriptError::InvalidIndex(-1)),
+            (0x20, vec![vec![0xff, 0xff, 0xff, 0x7f], vec![], vec![]], TxScriptError::InvalidStackOperation(1, 0)),
+            (0x21, vec![vec![]; 7], TxScriptError::InvalidStackOperation(8, 7)),
+        ];
+        for (tag, mut args, error) in cases {
+            let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::new(ctx, Default::default());
+            args.push(vec![tag]);
+            vm.dstack = args.into();
+
+            assert_eq!(opcode.execute(&mut vm), Err(error), "tag {tag:#x}");
+        }
+        for count in [vec![0; 9], vec![0, 0, 0, 0x80, 0]] {
+            let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::new(ctx, Default::default());
+            vm.dstack = vec![count, vec![], vec![], vec![0x20]].into();
+            assert!(matches!(opcode.execute(&mut vm), Err(TxScriptError::NumberTooBig(_))));
+        }
+    }
+
+    #[test]
+    fn test_opzkprecompile_post_pq_requires_a_tag_element() {
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        let ctx = EngineContext::new(&cache).with_reused(&reused_values).with_pq_opcodes(true);
+        let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::new(ctx, Default::default());
+        let opcode = opcodes::OpZkPrecompile::empty().expect("Should accept empty");
+
+        assert_eq!(opcode.execute(&mut vm), Err(TxScriptError::EmptyStack));
+        assert!(vm.dstack.is_empty());
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn test_opzkprecompile_post_pq_invalid_tag_stops_script() {
+        let cache = Cache::new(0);
+        let reused_values = SigHashReusedValuesUnsync::new();
+        for tag in [vec![0xff], vec![], vec![0x20, 0]] {
+            let script = crate::script_builder::ScriptBuilder::new()
+                .add_data(&tag)
+                .unwrap()
+                .add_ops(&[opcodes::codes::OpZkPrecompile, opcodes::codes::OpDrop, opcodes::codes::OpTrue])
+                .unwrap()
+                .drain();
+            let mut vm = TxScriptEngine::<PopulatedTransaction, SigHashReusedValuesUnsync>::from_script(
+                &script,
+                &reused_values,
+                &cache,
+                Default::default(),
+            )
+            .with_pq_opcodes(true);
+
+            assert!(matches!(vm.execute(), Err(TxScriptError::ZkIntegrity(_))), "invalid tag {tag:?} must stop execution");
+        }
     }
 
     #[test]
