@@ -72,6 +72,7 @@ impl Factory {
                 Unban,
                 EstimateNetworkHashesPerSecond,
                 GetMempoolEntriesByAddresses,
+                GetMempoolEntriesByOutpoints,
                 GetCoinSupply,
                 Ping,
                 GetMetrics,

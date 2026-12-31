@@ -1162,6 +1162,50 @@ try_from! ( args: GetMempoolEntriesByAddressesResponse, IGetMempoolEntriesByAddr
 // ---
 
 declare! {
+    IGetMempoolEntriesByOutpointsRequest,
+    r#"
+    /**
+     * At most 5000 outpoints are accepted per request.
+     *
+     * @category Node RPC
+     */
+    export interface IGetMempoolEntriesByOutpointsRequest {
+        outpoints : ITransactionOutpoint[];
+        /** Whether or not to include the orphan pool (transactions which inputs are not known at this time) */
+        includeOrphanPool: boolean;
+        /** Whether or not to filter out the transaction pool */
+        filterTransactionPool: boolean;
+    }
+    "#,
+}
+
+try_from! ( args: IGetMempoolEntriesByOutpointsRequest, GetMempoolEntriesByOutpointsRequest, {
+    Ok(from_value(args.into())?)
+});
+
+declare! {
+    IGetMempoolEntriesByOutpointsResponse,
+    r#"
+    /**
+     * Entries follow the request order. Outpoints with no spender are omitted and a repeated
+     * outpoint is reported once. When both pools are queried, an outpoint's transaction pool
+     * spender comes before its orphan pool spender.
+     *
+     * @category Node RPC
+     */
+    export interface IGetMempoolEntriesByOutpointsResponse {
+        entries : IMempoolEntryByOutpoint[];
+    }
+    "#,
+}
+
+try_from! ( args: GetMempoolEntriesByOutpointsResponse, IGetMempoolEntriesByOutpointsResponse, {
+    Ok(to_value(&args)?.into())
+});
+
+// ---
+
+declare! {
     IGetMempoolEntryRequest,
     r#"
     /**

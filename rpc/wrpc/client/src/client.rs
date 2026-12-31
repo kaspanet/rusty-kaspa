@@ -646,6 +646,7 @@ impl RpcApi for KaspaRpcClient {
             GetInfo,
             GetMempoolEntries,
             GetMempoolEntriesByAddresses,
+            GetMempoolEntriesByOutpoints,
             GetMempoolEntry,
             GetMetrics,
             GetPeerAddresses,

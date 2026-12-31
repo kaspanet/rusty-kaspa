@@ -1,5 +1,6 @@
 use super::RpcAddress;
 use super::RpcTransaction;
+use super::RpcTransactionOutpoint;
 use serde::{Deserialize, Serialize};
 use workflow_serializer::prelude::*;
 
@@ -63,6 +64,37 @@ impl Deserializer for RpcMempoolEntryByAddress {
     }
 }
 
+/// A mempool transaction spending `outpoint`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcMempoolEntryByOutpoint {
+    pub outpoint: RpcTransactionOutpoint,
+    pub spender: RpcMempoolEntry,
+}
+
+impl RpcMempoolEntryByOutpoint {
+    pub fn new(outpoint: RpcTransactionOutpoint, spender: RpcMempoolEntry) -> Self {
+        Self { outpoint, spender }
+    }
+}
+
+impl Serializer for RpcMempoolEntryByOutpoint {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u8, &1, writer)?;
+        serialize!(RpcTransactionOutpoint, &self.outpoint, writer)?;
+        serialize!(RpcMempoolEntry, &self.spender, writer)
+    }
+}
+
+impl Deserializer for RpcMempoolEntryByOutpoint {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u8, reader)?;
+        let outpoint = deserialize!(RpcTransactionOutpoint, reader)?;
+        let spender = deserialize!(RpcMempoolEntry, reader)?;
+        Ok(Self { outpoint, spender })
+    }
+}
+
 cfg_if::cfg_if! {
     if #[cfg(feature = "wasm32-sdk")] {
         use wasm_bindgen::prelude::*;
@@ -78,6 +110,16 @@ cfg_if::cfg_if! {
                 fee : bigint;
                 transaction : ITransaction;
                 isOrphan : boolean;
+            }
+
+            /**
+             * Mempool entry spending an outpoint.
+             *
+             * @category Node RPC
+             */
+            export interface IMempoolEntryByOutpoint {
+                outpoint : ITransactionOutpoint;
+                spender : IMempoolEntry;
             }
         "#;
     }

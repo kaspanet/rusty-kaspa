@@ -20,7 +20,11 @@ use kaspa_notify::{
         SinkBlueScoreChangedScope, UtxosChangedScope, VirtualChainChangedScope, VirtualDaaScoreChangedScope,
     },
 };
-use kaspa_rpc_core::{Notification, api::rpc::RpcApi, model::*};
+use kaspa_rpc_core::{
+    Notification,
+    api::rpc::{MAX_GET_MEMPOOL_ENTRIES_BY_OUTPOINTS, RpcApi},
+    model::*,
+};
 use kaspa_utils::{fd_budget, networking::ContextualNetAddress};
 use kaspad_lib::args::Args;
 use tokio::task::JoinHandle;
@@ -544,6 +548,29 @@ async fn sanity_test() {
                     assert_eq!(response.entries[0].address, addresses[0]);
                     assert!(response.entries[0].receiving.is_empty());
                     assert!(response.entries[0].sending.is_empty());
+                })
+            }
+
+            KaspadPayloadOps::GetMempoolEntriesByOutpoints => {
+                let rpc_client = client.clone();
+                tst!(op, {
+                    let outpoint = RpcTransactionOutpoint { transaction_id: Hash::from_bytes([0; 32]), index: 0 };
+                    let response = rpc_client
+                        .get_mempool_entries_by_outpoints_call(
+                            None,
+                            GetMempoolEntriesByOutpointsRequest::new(vec![outpoint], true, false),
+                        )
+                        .await
+                        .unwrap();
+                    // No mempool transaction spends this outpoint
+                    assert!(response.entries.is_empty());
+
+                    // Requests above the outpoint limit are rejected
+                    let outpoints = vec![outpoint; MAX_GET_MEMPOOL_ENTRIES_BY_OUTPOINTS + 1];
+                    let response_result = rpc_client
+                        .get_mempool_entries_by_outpoints_call(None, GetMempoolEntriesByOutpointsRequest::new(outpoints, true, false))
+                        .await;
+                    assert!(response_result.is_err());
                 })
             }
 

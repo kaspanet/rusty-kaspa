@@ -76,6 +76,7 @@ pub enum KaspadPayloadOps {
     Unban,
     EstimateNetworkHashesPerSecond,
     GetMempoolEntriesByAddresses,
+    GetMempoolEntriesByOutpoints,
     GetCoinSupply,
     Ping,
     GetMetrics,

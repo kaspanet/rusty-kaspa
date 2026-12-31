@@ -424,6 +424,19 @@ from!(
     { Self { entries: item.entries.iter().map(|x| x.into()).collect(), error: None } }
 );
 
+from!(item: &kaspa_rpc_core::GetMempoolEntriesByOutpointsRequest, protowire::GetMempoolEntriesByOutpointsRequestMessage, {
+    Self {
+        outpoints: item.outpoints.iter().map(|x| x.into()).collect(),
+        include_orphan_pool: item.include_orphan_pool,
+        filter_transaction_pool: item.filter_transaction_pool,
+    }
+});
+from!(
+    item: RpcResult<&kaspa_rpc_core::GetMempoolEntriesByOutpointsResponse>,
+    protowire::GetMempoolEntriesByOutpointsResponseMessage,
+    { Self { entries: item.entries.iter().map(|x| x.into()).collect(), error: None } }
+);
+
 from!(&kaspa_rpc_core::GetCoinSupplyRequest, protowire::GetCoinSupplyRequestMessage);
 from!(item: RpcResult<&kaspa_rpc_core::GetCoinSupplyResponse>, protowire::GetCoinSupplyResponseMessage, {
     Self { max_sompi: item.max_sompi, circulating_sompi: item.circulating_sompi, error: None }
@@ -1042,6 +1055,19 @@ try_from!(item: &protowire::GetMempoolEntriesByAddressesRequestMessage, kaspa_rp
 try_from!(
     item: &protowire::GetMempoolEntriesByAddressesResponseMessage,
     RpcResult<kaspa_rpc_core::GetMempoolEntriesByAddressesResponse>,
+    { Self { entries: item.entries.iter().map(|x| x.try_into()).collect::<Result<Vec<_>, _>>()? } }
+);
+
+try_from!(item: &protowire::GetMempoolEntriesByOutpointsRequestMessage, kaspa_rpc_core::GetMempoolEntriesByOutpointsRequest, {
+    Self {
+        outpoints: item.outpoints.iter().map(|x| x.try_into()).collect::<Result<Vec<_>, _>>()?,
+        include_orphan_pool: item.include_orphan_pool,
+        filter_transaction_pool: item.filter_transaction_pool,
+    }
+});
+try_from!(
+    item: &protowire::GetMempoolEntriesByOutpointsResponseMessage,
+    RpcResult<kaspa_rpc_core::GetMempoolEntriesByOutpointsResponse>,
     { Self { entries: item.entries.iter().map(|x| x.try_into()).collect::<Result<Vec<_>, _>>()? } }
 );
 

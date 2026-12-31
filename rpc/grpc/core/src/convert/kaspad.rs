@@ -52,6 +52,7 @@ pub mod kaspad_request_convert {
     impl_into_kaspad_request!(Unban);
     impl_into_kaspad_request!(EstimateNetworkHashesPerSecond);
     impl_into_kaspad_request!(GetMempoolEntriesByAddresses);
+    impl_into_kaspad_request!(GetMempoolEntriesByOutpoints);
     impl_into_kaspad_request!(GetCoinSupply);
     impl_into_kaspad_request!(Ping);
     impl_into_kaspad_request!(GetMetrics);
@@ -196,6 +197,7 @@ pub mod kaspad_response_convert {
     impl_into_kaspad_response!(Unban);
     impl_into_kaspad_response!(EstimateNetworkHashesPerSecond);
     impl_into_kaspad_response!(GetMempoolEntriesByAddresses);
+    impl_into_kaspad_response!(GetMempoolEntriesByOutpoints);
     impl_into_kaspad_response!(GetCoinSupply);
     impl_into_kaspad_response!(Ping);
     impl_into_kaspad_response!(GetMetrics);

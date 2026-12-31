@@ -18,6 +18,10 @@ from!(item: &kaspa_rpc_core::RpcMempoolEntryByAddress, protowire::RpcMempoolEntr
     }
 });
 
+from!(item: &kaspa_rpc_core::RpcMempoolEntryByOutpoint, protowire::RpcMempoolEntryByOutpoint, {
+    Self { outpoint: Some((&item.outpoint).into()), spender: Some((&item.spender).into()) }
+});
+
 // ----------------------------------------------------------------------------
 // protowire to rpc_core
 // ----------------------------------------------------------------------------
@@ -38,5 +42,18 @@ try_from!(item: &protowire::RpcMempoolEntryByAddress, kaspa_rpc_core::RpcMempool
         item.address.as_str().try_into()?,
         item.sending.iter().map(|x| x.try_into()).collect::<Result<Vec<_>, _>>()?,
         item.receiving.iter().map(|x| x.try_into()).collect::<Result<Vec<_>, _>>()?,
+    )
+});
+
+try_from!(item: &protowire::RpcMempoolEntryByOutpoint, kaspa_rpc_core::RpcMempoolEntryByOutpoint, {
+    Self::new(
+        item.outpoint
+            .as_ref()
+            .ok_or_else(|| RpcError::MissingRpcFieldError("RpcMempoolEntryByOutpoint".to_string(), "outpoint".to_string()))?
+            .try_into()?,
+        item.spender
+            .as_ref()
+            .ok_or_else(|| RpcError::MissingRpcFieldError("RpcMempoolEntryByOutpoint".to_string(), "spender".to_string()))?
+            .try_into()?,
     )
 });

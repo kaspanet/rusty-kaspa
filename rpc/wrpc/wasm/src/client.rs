@@ -1030,6 +1030,9 @@ build_wrpc_wasm_bindgen_interface!(
         /// Retrieves mempool entries associated with specific addresses.
         /// Returned information: List of mempool entries.
         GetMempoolEntriesByAddresses,
+        /// Retrieves the mempool transactions spending specific outpoints.
+        /// Returned information: List of mempool entries, each paired with the outpoint it spends.
+        GetMempoolEntriesByOutpoints,
         /// Retrieves a specific mempool entry by transaction ID.
         /// Returned information: Mempool entry information.
         GetMempoolEntry,
