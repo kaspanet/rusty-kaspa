@@ -11,30 +11,40 @@ use kaspa_field_tower::{BACKEND_BYTE_WIDTHS, DefineError, MAX_DEGREE, ResidueTow
 // This crate sets the prices. The unit is the script unit. One signature check costs 100,000 script units.
 // The base prices were calibrated on the former Montgomery implementation using twice the measured operation time
 // at the rate established by one signature check.
-// L is the number of 64-bit limbs in the selected backend. A price with [a, b, c] is a + b * L + c * L^2.
 
-// The price to prepare the modulus is this number times L^2.
-const DEFINE_UNITS_PER_SQUARE_LIMB: u64 = 6_000;
-// The price for each coefficient in the description of a tower.
-const COEFFICIENT_UNITS: [u64; 3] = [500, 0, 25];
-// An addition or a subtraction: the price for the call, and the price for each base number in the element.
+/// Script units for a backend with L 64-bit limbs, computed as
+/// `constant + linear * L + quadratic * L²`.
+struct Price {
+    constant: u64,
+    linear: u64,
+    quadratic: u64,
+}
+
+impl Price {
+    fn for_limbs(self, limbs: u64) -> u128 {
+        let l = u128::from(limbs);
+        u128::from(self.constant)
+            .saturating_add(u128::from(self.linear).saturating_mul(l))
+            .saturating_add(u128::from(self.quadratic).saturating_mul(l).saturating_mul(l))
+    }
+}
+
+// Field definition charges for preparing the modulus and for each tower coefficient.
+const MODULUS_UNITS: Price = Price { constant: 0, linear: 0, quadratic: 6_000 };
+const COEFFICIENT_UNITS: Price = Price { constant: 500, linear: 0, quadratic: 25 };
+
+// Addition and subtraction charge per call and per base number in the element.
 const ADD_CALL_UNITS: u64 = 1_060;
-const ADD_NUMBER_UNITS: [u64; 3] = [435, 58, 59];
-// A multiplication: the price for the call, for each base number in the element, and for each base multiplication.
+const ADD_NUMBER_UNITS: Price = Price { constant: 435, linear: 58, quadratic: 59 };
+
+// Multiplication also charges for each base multiplication.
 const MUL_CALL_UNITS: u64 = 1_020;
-const MUL_NUMBER_UNITS: [u64; 3] = [540, 92, 55];
-const MUL_PRODUCT_UNITS: [u64; 3] = [72, 23, 25];
+const MUL_NUMBER_UNITS: Price = Price { constant: 540, linear: 92, quadratic: 55 };
+const MUL_PRODUCT_UNITS: Price = Price { constant: 72, linear: 23, quadratic: 25 };
 
 pub struct Field {
     math: ResidueTower,
     limbs: u64,
-}
-
-/// Evaluates the inherited pricing polynomial at the backend's fixed limb count.
-fn price(numbers: [u64; 3], limbs: u64) -> u128 {
-    let [constant, linear, quadratic] = numbers.map(u128::from);
-    let l = u128::from(limbs);
-    constant.saturating_add(linear.saturating_mul(l)).saturating_add(quadratic.saturating_mul(l).saturating_mul(l))
 }
 
 fn pricing_limbs(width: usize) -> u64 {
@@ -72,8 +82,7 @@ impl Field {
     pub fn define_units(p: &[u8], levels_len: usize) -> u64 {
         let limbs = pricing_limbs(p.len());
         let coefficients = levels_len.div_ceil(p.len().max(1)) as u128;
-        let units = price([0, 0, DEFINE_UNITS_PER_SQUARE_LIMB], limbs)
-            .saturating_add(coefficients.saturating_mul(price(COEFFICIENT_UNITS, limbs)));
+        let units = MODULUS_UNITS.for_limbs(limbs).saturating_add(coefficients.saturating_mul(COEFFICIENT_UNITS.for_limbs(limbs)));
         u64::try_from(units).unwrap_or(u64::MAX)
     }
 }
@@ -81,9 +90,9 @@ impl Field {
 fn operation_units(op: FieldOp, limbs: u64, d: usize, count: u128) -> u64 {
     let d = d as u128;
     let units = match op {
-        FieldOp::Add | FieldOp::Sub => (ADD_CALL_UNITS as u128).saturating_add(d.saturating_mul(price(ADD_NUMBER_UNITS, limbs))),
+        FieldOp::Add | FieldOp::Sub => (ADD_CALL_UNITS as u128).saturating_add(d.saturating_mul(ADD_NUMBER_UNITS.for_limbs(limbs))),
         FieldOp::Mul => {
-            let base_product_units = price(MUL_PRODUCT_UNITS, limbs);
+            let base_product_units = MUL_PRODUCT_UNITS.for_limbs(limbs);
             let product_units = if matches!(limbs, 2 | 4) {
                 // Dense towers repeat this charge many times. Before the TN14 adjustment, 18 of 168 in-budget
                 // VM cases fell below the 2x Schnorr target, all on these backends. The lowest margin
@@ -96,7 +105,7 @@ fn operation_units(op: FieldOp, limbs: u64, d: usize, count: u128) -> u64 {
                 base_product_units
             };
             (MUL_CALL_UNITS as u128)
-                .saturating_add(d.saturating_mul(price(MUL_NUMBER_UNITS, limbs)))
+                .saturating_add(d.saturating_mul(MUL_NUMBER_UNITS.for_limbs(limbs)))
                 .saturating_add(count.saturating_mul(product_units))
         }
     };
@@ -401,7 +410,7 @@ mod tests {
             let bytes = p.to_bytes_le();
             let (mut field, mut big) = (Field::define(&bytes, &levels).unwrap(), Tower::new(BigBase(p.clone()), &levels).unwrap());
             let limbs = p.bits().div_ceil(64).next_power_of_two();
-            assert_eq!(Field::define_units(&bytes, 0), DEFINE_UNITS_PER_SQUARE_LIMB * limbs * limbs, "p {p}");
+            assert_eq!(Field::define_units(&bytes, 0), MODULUS_UNITS.quadratic * limbs * limbs, "p {p}");
             let edges = [BigUint::ZERO, one.clone(), p - 1u8];
             let pairs: &[(usize, usize)] = if small { &[(1, 1), (2, 2), (6, 6), (1, 6), (6, 2)] } else { &[(1, 1), (2, 2), (1, 2)] };
             for i in 0..if small { 60 } else { 12 } {
