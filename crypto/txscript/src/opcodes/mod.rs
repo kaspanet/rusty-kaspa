@@ -1,8 +1,10 @@
 #[macro_use]
 mod macros;
+mod merkle_fold;
 mod sphincs_plus;
 mod wots_c;
 
+use merkle_fold::MerkleFold;
 pub use sphincs_plus::SphincsPlusParameterSet;
 
 use crate::MAX_SCRIPT_ELEMENT_SIZE;
@@ -60,14 +62,14 @@ impl OpCond {
 type OpCodeResult = Result<(), TxScriptError>;
 
 #[derive(Copy, Clone)]
-enum HashOpcodePricing {
+enum HashAlgorithm {
     Blake2b,
     Blake2s,
     Blake3,
     Sha256,
 }
 
-impl HashOpcodePricing {
+impl HashAlgorithm {
     const fn units_per_byte(self) -> u64 {
         match self {
             Self::Blake2b => 2,
@@ -80,44 +82,7 @@ impl HashOpcodePricing {
     fn script_units_for_data(self, data_len: usize) -> ScriptUnits {
         ScriptUnits((data_len as u64).saturating_mul(self.units_per_byte()))
     }
-
-    fn chain_step_units(self, input_len: usize) -> u64 {
-        let (block, padding, units_per_block) = match self {
-            Self::Blake2b => (128, 0, CHAIN_UNITS_PER_BLOCK[0]),
-            Self::Blake2s => (64, 0, CHAIN_UNITS_PER_BLOCK[1]),
-            Self::Blake3 => (64, 0, CHAIN_UNITS_PER_BLOCK[2]),
-            Self::Sha256 => (64, 9, CHAIN_UNITS_PER_BLOCK[3]),
-        };
-        ((input_len + padding).div_ceil(block).max(1) as u64).saturating_mul(units_per_block)
-    }
-
-    fn hash(self, parts: [&[u8]; 3]) -> Vec<u8> {
-        match self {
-            Self::Blake2b => {
-                let mut state = Params::new().hash_length(32).to_state();
-                parts.iter().for_each(|p| _ = state.update(p));
-                state.finalize().as_bytes().to_vec()
-            }
-            Self::Blake2s => {
-                let mut state = blake2::Blake2s256::new();
-                parts.iter().for_each(|p| state.update(p));
-                state.finalize().to_vec()
-            }
-            Self::Blake3 => {
-                let mut state = blake3::Hasher::new();
-                parts.iter().for_each(|p| _ = state.update(p));
-                state.finalize().as_bytes().to_vec()
-            }
-            Self::Sha256 => {
-                let mut state = Sha256::new();
-                parts.iter().for_each(|p| state.update(p));
-                state.finalize().to_vec()
-            }
-        }
-    }
 }
-
-const CHAIN_UNITS_PER_BLOCK: [u64; 4] = [1200, 900, 800, 1100];
 
 fn field_op<T: VerifiableTransaction, Reused: SigHashReusedValues>(vm: &mut TxScriptEngine<T, Reused>, op: FieldOp) -> OpCodeResult {
     let [a, b] = vm.dstack.pop_raw()?;
@@ -871,14 +836,14 @@ opcode_list! {
         if key.len() > blake2b_simd::KEYBYTES {
             return Err(TxScriptError::ElementTooBig(key.len(), blake2b_simd::KEYBYTES))
         }
-        vm.consume_script_units(HashOpcodePricing::Blake2b.script_units_for_data(data.len()))?;
+        vm.consume_script_units(HashAlgorithm::Blake2b.script_units_for_data(data.len()))?;
         let hash = Params::new().hash_length(32).key(&key).to_state().update(&data).finalize();
         vm.dstack.push(hash.as_bytes().into())
     }
 
     opcode OpSHA256<0xa8, 1>(self, vm) {
         let [last] = vm.dstack.pop_raw()?;
-        vm.consume_script_units(HashOpcodePricing::Sha256.script_units_for_data(last.len()))?;
+        vm.consume_script_units(HashAlgorithm::Sha256.script_units_for_data(last.len()))?;
         let mut hasher = Sha256::new();
         hasher.update(last);
         vm.dstack.push(hasher.finalize().as_slice().into())
@@ -890,7 +855,7 @@ opcode_list! {
 
     opcode OpBlake2b<0xaa, 1>(self, vm) {
         let [last] = vm.dstack.pop_raw()?;
-        vm.consume_script_units(HashOpcodePricing::Blake2b.script_units_for_data(last.len()))?;
+        vm.consume_script_units(HashAlgorithm::Blake2b.script_units_for_data(last.len()))?;
         let hash = Params::new().hash_length(32).to_state().update(&last).finalize();
         vm.dstack.push(hash.as_bytes().into())
     }
@@ -1545,7 +1510,7 @@ opcode_list! {
 
     opcode OpBlake3<0xd9, 1>(self, vm) {
         let [data] = vm.dstack.pop_raw()?;
-        vm.consume_script_units(HashOpcodePricing::Blake3.script_units_for_data(data.len()))?;
+        vm.consume_script_units(HashAlgorithm::Blake3.script_units_for_data(data.len()))?;
         let hash = blake3::hash(&data);
         vm.dstack.push(hash.as_slice().into())
 
@@ -1557,7 +1522,7 @@ opcode_list! {
         let key: &[u8; blake3::KEY_LEN] = key.as_slice().try_into().map_err(|_| {
             TxScriptError::MalformedPush(blake3::KEY_LEN, key.len())
         })?;
-        vm.consume_script_units(HashOpcodePricing::Blake3.script_units_for_data(data.len()))?;
+        vm.consume_script_units(HashAlgorithm::Blake3.script_units_for_data(data.len()))?;
         let hash = blake3::keyed_hash(key, &data);
         vm.dstack.push(hash.as_slice().into())
 
@@ -1626,7 +1591,7 @@ opcode_list! {
             return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
         }
         let [data] = vm.dstack.pop_raw()?;
-        vm.consume_script_units(HashOpcodePricing::Blake2s.script_units_for_data(data.len()))?;
+        vm.consume_script_units(HashAlgorithm::Blake2s.script_units_for_data(data.len()))?;
         vm.dstack.push(<blake2::Blake2s256 as blake2::Digest>::digest(&data).as_slice().into())
     }
 
@@ -1655,64 +1620,11 @@ opcode_list! {
         if !vm.pq_opcodes_enabled {
             return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));
         }
-        let [index, steps, tag]: [i64; 3] = vm.dstack.pop_items()?;
-        let [prefix, x, data] = vm.dstack.pop_raw()?;
-        let fail = |reason: String| Err(TxScriptError::InvalidState(reason));
-        let hash = match tag {
-            0 => HashOpcodePricing::Blake2b,
-            1 => HashOpcodePricing::Blake2s,
-            2 => HashOpcodePricing::Blake3,
-            3 => HashOpcodePricing::Sha256,
-            _ => return fail(format!("unknown hash chain tag {tag}")),
-        };
-        let n = x.len();
-        if !(1..=32).contains(&n) {
-            return fail(format!("hash chain value of {n} bytes, expected 1 to 32"));
-        }
-        let (Ok(index), Ok(steps)) = (u64::try_from(index), usize::try_from(steps)) else {
-            return fail(format!("negative hash chain index {index} or length {steps}"));
-        };
-        let tree = !data.is_empty();
-        if tree && data.len() != steps.saturating_mul(n) {
-            return fail(format!("{} bytes of siblings for {steps} steps of {n} bytes", data.len()));
-        }
-        if !prefix.is_empty() {
-            let (need, fits) = if tree {
-                (8, index <= u32::MAX as u64 && steps <= u32::MAX as usize)
-            } else {
-                (4, index.saturating_add(steps as u64) <= 1 << 32)
-            };
-            if prefix.len() < need || !fits {
-                return fail(format!("hash chain prefix of {} bytes cannot hold addresses from {index} over {steps} steps", prefix.len()));
-            }
-        }
-        let input_len = prefix.len() + if tree { 2 * n } else { n };
-        vm.consume_script_units(ScriptUnits(hash.chain_step_units(input_len).saturating_mul(steps as u64)))?;
-        let mut prefix = prefix.to_vec();
-        let mut x = x.to_vec();
-        let p = prefix.len();
-        for k in 0..steps {
-            let digest = if tree {
-                if p > 0 {
-                    prefix[p - 8..p - 4].copy_from_slice(&(k as u32 + 1).to_be_bytes());
-                    prefix[p - 4..].copy_from_slice(&(index.checked_shr(k as u32 + 1).unwrap_or(0) as u32).to_be_bytes());
-                }
-                let sibling = &data[k * n..(k + 1) * n];
-                if k < 64 && (index >> k) & 1 == 1 {
-                    hash.hash([&prefix, sibling, &x])
-                } else {
-                    hash.hash([&prefix, &x, sibling])
-                }
-            } else {
-                if p > 0 {
-                    prefix[p - 4..].copy_from_slice(&((index + k as u64) as u32).to_be_bytes());
-                }
-                hash.hash([&prefix, &x, &[]])
-            };
-            x = digest[..n].to_vec();
-        }
-        vm.dstack.push(x.into())
+        let fold = MerkleFold::from_stack(&mut vm.dstack)?;
+        vm.consume_script_units(fold.script_units())?;
+        vm.dstack.push(fold.execute())
     }
+
     opcode OpFieldDefine<0xe5, 1>(self, vm) {
         if !vm.pq_opcodes_enabled {
             return Err(TxScriptError::InvalidOpcode(format!("{self:?}")));

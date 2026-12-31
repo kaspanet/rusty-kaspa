@@ -1,3 +1,6 @@
+//! VM-only Groth16 fixture. This transaction exceeds both mainnet block mass limits
+//! (compute and transient), so it cannot be included in a block.
+
 #![allow(clippy::arithmetic_side_effects)]
 
 use ark_bn254::{Bn254, Config as BnParams, Fq, Fq2, Fq6, Fq12, Fr, G1Affine, G2Affine};
@@ -703,10 +706,12 @@ fn payload(proof: &Proof<Bn254>, inputs: &[Vec<u8>]) -> Vec<u8> {
     [fq(&proof.a.x), fq(&proof.a.y), fq2(&proof.b.x), fq2(&proof.b.y), fq(&proof.c.x), fq(&proof.c.y), inputs.concat()].concat()
 }
 
-fn build(vk: &VerifyingKey<Bn254>, proof: &Proof<Bn254>, inputs: &[Vec<u8>]) -> Prog {
+fn build(vk: &VerifyingKey<Bn254>, proof: &Proof<Bn254>, inputs: &[Vec<u8>], expect_valid: bool) -> Prog {
     let mut p = Prog { ins: vec![], val: vec![], payload: payload(proof, inputs) };
     let (result, target) = verifier(&mut p, vk, &proof.b);
-    p.check(result, target, "pairing equation");
+    // The VM must always check equality, even when the native pairing is expected to fail.
+    assert_eq!(p.val[result] == p.val[target], expect_valid, "unexpected native pairing result");
+    p.emit(Ins::Check(result, target, "pairing equation".into()), vec![]);
     p
 }
 
@@ -753,7 +758,7 @@ fn risc0_groth16_vector_verifies_with_field_opcodes() {
     let frs: Vec<Fr> = inputs.iter().map(|b| Fr::from_le_bytes_mod_order(b)).collect();
     assert!(Groth16::<Bn254>::verify_proof(&prepare_verifying_key(&vk), &proof, &frs).unwrap(), "arkworks rejects the vector");
 
-    let p = build(&vk, &proof, &inputs);
+    let p = build(&vk, &proof, &inputs, true);
     let pvk = prepare_verifying_key(&vk);
     let ic = Groth16::<Bn254>::prepare_inputs(&pvk, &frs).unwrap().into_affine();
     let miller =
@@ -782,25 +787,27 @@ fn risc0_groth16_vector_verifies_with_field_opcodes() {
     let elapsed = started.elapsed();
     assert_eq!(r, Ok(()), "verifier rejected a valid proof");
 
+    let field_ops = p.ins.iter().filter(|i| matches!(i, Ins::Op(..))).count();
     let mut moved = proof.clone();
     moved.a = (proof.a + G1Affine::generator()).into_affine();
     let mut wrong_input = inputs.clone();
     wrong_input[4][0] ^= 1;
-    let mut off_curve = p.payload.clone();
-    off_curve[128] ^= 1;
-    let hints = &p.payload[super_payload(&proof, &inputs).len()..];
-    for (what, payload) in [
-        ("a different valid A", [super_payload(&moved, &inputs), hints.to_vec()].concat()),
-        ("a changed public input", [super_payload(&proof, &wrong_input), hints.to_vec()].concat()),
-        ("B off the twist", off_curve),
+    let mut off_curve = p;
+    off_curve.payload[128] ^= 1;
+
+    // Changing A or the public inputs changes both the inverse hints and the debug checkpoints.
+    for (what, case, expected) in [
+        ("a different valid A", build(&vk, &moved, &inputs, false), "pairing equation"),
+        ("a changed public input", build(&vk, &proof, &wrong_input, false), "pairing equation"),
+        ("B off the twist", off_curve, "B is on the twist"),
     ] {
-        let (r, _, _) = run(&script, &payload);
-        assert!(r.is_err(), "{what} must be rejected");
-        let (r, _, _) = run(&debug_script, &payload);
-        println!("{what}: rejected at {}", explain(&labels, &r));
+        let (r, _, _) = run(&script, &case.payload);
+        assert_eq!(r, Err(TxScriptError::VerifyError), "{what}");
+        let (debug_script, labels, _) = compile(&case, true);
+        let (r, _, _) = run(&debug_script, &case.payload);
+        assert_eq!(explain(&labels, &r), expected, "{what}");
     }
 
-    let field_ops = p.ins.iter().filter(|i| matches!(i, Ins::Op(..))).count();
     println!("verifier script: {} bytes, {} field operations, peak stack {peak}", script.len(), field_ops);
     let masses = MassCalculator::new_with_consensus_params(&MAINNET_PARAMS).calc_non_contextual_masses(&tx);
     let budget = units.saturating_sub(9_999).div_ceil(10_000);
@@ -813,10 +820,6 @@ fn risc0_groth16_vector_verifies_with_field_opcodes() {
         masses.transient_mass,
         100.0 * masses.transient_mass as f64 / limits.transient as f64
     );
-    println!("block space: at least {} blocks by compute mass", compute.div_ceil(limits.compute));
+    println!("mainnet block limits: compute mass {}, transient mass {}", limits.compute, limits.transient);
     println!("verification time: {elapsed:?}");
-}
-
-fn super_payload(proof: &Proof<Bn254>, inputs: &[Vec<u8>]) -> Vec<u8> {
-    payload(proof, inputs)
 }

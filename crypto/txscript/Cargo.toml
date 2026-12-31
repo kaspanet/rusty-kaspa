@@ -5,7 +5,17 @@ rust-version.workspace = true
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-include.workspace = true
+include = [
+    "src/**/*.rs",
+    "src/**/*.hex",
+    "benches/**/*.rs",
+    "test-data/LICENSE",
+    "test-data/script_tests*.json",
+    "test-data/stwo/qm31_vectors.json",
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+]
 license.workspace = true
 repository.workspace = true
 

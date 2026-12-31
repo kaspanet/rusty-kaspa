@@ -104,17 +104,22 @@ fn structured_script(rng: &mut StdRng) -> Vec<u8> {
             let n = rng.gen_range(1..=32);
             let steps = rng.gen_range(0..30usize);
             let tree = rng.gen_bool(0.5);
-            let prefix_len = [0, 8, 22, 86][rng.gen_range(0..4)];
-            let prefix = bytes(rng, prefix_len);
+            let (tag, key_len) = match rng.gen_range(0..4) {
+                0 => (OpFalse, rng.gen_range(1..=64)),
+                1 => (Op1, rng.gen_range(1..=32)),
+                2 => (Op2, 32),
+                _ => (Op3, rng.gen_range(1..=128)),
+            };
+            let domain_key = if rng.gen_bool(0.5) { bytes(rng, key_len) } else { vec![] };
             let x = bytes(rng, n);
             let data = if tree { bytes(rng, steps * n) } else { vec![] };
-            push(&mut s, &prefix);
+            push(&mut s, &domain_key);
             push(&mut s, &x);
             push(&mut s, &data);
             let index: u16 = rng.r#gen();
             push(&mut s, &index.to_le_bytes());
             push(&mut s, &(steps as u16).to_le_bytes());
-            s.push([OpFalse, Op1, Op2, Op3][rng.gen_range(0..4)]);
+            s.push(tag);
             s.extend([OpMerkleFold, OpDrop]);
             continue;
         }
@@ -161,8 +166,8 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
             6..=8 => s.push([OpFieldAdd, OpFieldSub, OpFieldMul][rng.gen_range(0..3)]),
             9 => {
                 let n = rng.gen_range(0..36);
-                let prefix_len = [0, 3, 4, 7, 8, 22, 86, 200][rng.gen_range(0..8)];
-                let prefix = bytes(rng, prefix_len);
+                let key_len = [0, 1, 31, 32, 33, 55, 56, 64, 65, 200][rng.gen_range(0..10)];
+                let domain_key = bytes(rng, key_len);
                 let x = bytes(rng, n);
                 let steps = rng.gen_range(0..40usize);
                 let data = match rng.gen_range(0..3) {
@@ -173,7 +178,7 @@ fn random_script(rng: &mut StdRng) -> Vec<u8> {
                         bytes(rng, n)
                     }
                 };
-                push(&mut s, &prefix);
+                push(&mut s, &domain_key);
                 push(&mut s, &x);
                 push(&mut s, &data);
                 let index: u32 = rng.r#gen();
@@ -208,6 +213,51 @@ fn run(script: &[u8], limit: u64) -> (Result<(), TxScriptError>, u64) {
     .with_pq_opcodes(true);
     let result = vm.execute();
     (result, vm.used_script_units().0)
+}
+
+#[test]
+fn merkle_fold_charges_domain_separation_before_hashing() {
+    for (tag, key_len, width, branch, units) in [
+        (OpFalse, 0, 32, false, 2 * 1200),
+        (OpFalse, 64, 32, true, 2 * 2400),
+        (Op1, 0, 32, true, 2 * 900),
+        (Op1, 32, 32, false, 2 * 1800),
+        (Op2, 0, 32, false, 2 * 800),
+        (Op2, 32, 32, true, 2 * 800),
+        (Op3, 0, 32, true, 2 * 2200),
+        // The 32-byte domain digest leaves room for 23 message bytes plus SHA-256 padding.
+        (Op3, 55, 23, false, 1100 + 2 * 1100),
+        (Op3, 55, 24, false, 1100 + 2 * 2200),
+        // A 56-byte domain key needs a second block during setup.
+        (Op3, 56, 32, true, 2200 + 2 * 2200),
+    ] {
+        let mut script = vec![];
+        push(&mut script, &vec![7; key_len]);
+        push(&mut script, &[8; 32][..width]);
+        push(&mut script, if branch { &[9; 64][..2 * width] } else { &[] });
+        script.extend([Op1, Op2, tag, OpMerkleFold]);
+
+        let expected = units + width as u64; // The VM also charges for pushing the result.
+        assert_eq!(run(&script, expected), (Ok(()), expected), "tag {tag}, key length {key_len}");
+        assert_eq!(
+            run(&script, units - 1).0,
+            Err(TxScriptError::ExceededCommittedScriptUnits { used: units, limit: units - 1 }),
+            "tag {tag}, key length {key_len}"
+        );
+    }
+}
+
+#[test]
+fn merkle_fold_zero_steps_validates_key_without_hashing() {
+    let mut script = vec![];
+    push(&mut script, &[7; 65]);
+    push(&mut script, &[8; 16]);
+    script.extend([OpFalse, OpFalse, OpFalse, Op3, OpMerkleFold]);
+    assert_eq!(run(&script, 16), (Ok(()), 16));
+
+    let tag = script.len() - 2;
+    script[tag] = OpFalse;
+    assert!(matches!(run(&script, 16).0, Err(TxScriptError::InvalidState(_))));
 }
 
 #[test]
