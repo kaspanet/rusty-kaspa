@@ -858,6 +858,28 @@ message GetMempoolEntriesByAddressesResponseMessage {
   RPCError error = 1000;
 }
 
+message RpcMempoolEntryByOutpoint {
+  RpcOutpoint outpoint = 1;
+  RpcMempoolEntry spender = 2;
+}
+
+// GetMempoolEntriesByOutpointsRequestMessage requests the mempool transactions spending the given outpoints.
+// At most 5000 outpoints are accepted per request.
+message GetMempoolEntriesByOutpointsRequestMessage {
+  repeated RpcOutpoint outpoints = 1;
+  bool includeOrphanPool = 2;
+  bool filterTransactionPool = 3;
+}
+
+// Entries follow the request order. Outpoints with no spender are omitted and a repeated outpoint is
+// reported once. An outpoint can have one spender in the transaction pool and one in the orphan pool;
+// when both are queried, the transaction pool spender comes first.
+message GetMempoolEntriesByOutpointsResponseMessage {
+  repeated RpcMempoolEntryByOutpoint entries = 1;
+
+  RPCError error = 1000;
+}
+
 message GetCoinSupplyRequestMessage {}
 
 message GetCoinSupplyResponseMessage {

@@ -1935,6 +1935,77 @@ impl Deserializer for GetMempoolEntriesByAddressesResponse {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GetMempoolEntriesByOutpointsRequest {
+    pub outpoints: Vec<RpcTransactionOutpoint>,
+    pub include_orphan_pool: bool,
+    // TODO: replace with `include_transaction_pool`
+    pub filter_transaction_pool: bool,
+}
+
+impl GetMempoolEntriesByOutpointsRequest {
+    pub fn new(outpoints: Vec<RpcTransactionOutpoint>, include_orphan_pool: bool, filter_transaction_pool: bool) -> Self {
+        Self { outpoints, include_orphan_pool, filter_transaction_pool }
+    }
+}
+
+impl Serializer for GetMempoolEntriesByOutpointsRequest {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        serialize!(Vec<RpcTransactionOutpoint>, &self.outpoints, writer)?;
+        store!(bool, &self.include_orphan_pool, writer)?;
+        store!(bool, &self.filter_transaction_pool, writer)?;
+
+        Ok(())
+    }
+}
+
+impl Deserializer for GetMempoolEntriesByOutpointsRequest {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let outpoints = deserialize!(Vec<RpcTransactionOutpoint>, reader)?;
+        let include_orphan_pool = load!(bool, reader)?;
+        let filter_transaction_pool = load!(bool, reader)?;
+
+        Ok(Self { outpoints, include_orphan_pool, filter_transaction_pool })
+    }
+}
+
+/// Mempool transactions spending the requested outpoints, in request order.
+///
+/// An outpoint can have one spender in the transaction pool and one in the orphan pool;
+/// when both pools are queried, the transaction pool spender comes first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GetMempoolEntriesByOutpointsResponse {
+    pub entries: Vec<RpcMempoolEntryByOutpoint>,
+}
+
+impl GetMempoolEntriesByOutpointsResponse {
+    pub fn new(entries: Vec<RpcMempoolEntryByOutpoint>) -> Self {
+        Self { entries }
+    }
+}
+
+impl Serializer for GetMempoolEntriesByOutpointsResponse {
+    fn serialize<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        store!(u16, &1, writer)?;
+        serialize!(Vec<RpcMempoolEntryByOutpoint>, &self.entries, writer)?;
+
+        Ok(())
+    }
+}
+
+impl Deserializer for GetMempoolEntriesByOutpointsResponse {
+    fn deserialize<R: std::io::Read>(reader: &mut R) -> std::io::Result<Self> {
+        let _version = load!(u16, reader)?;
+        let entries = deserialize!(Vec<RpcMempoolEntryByOutpoint>, reader)?;
+
+        Ok(Self { entries })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GetCoinSupplyRequest {}
 
 impl Serializer for GetCoinSupplyRequest {

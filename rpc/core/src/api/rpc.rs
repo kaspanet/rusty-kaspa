@@ -19,6 +19,10 @@ pub const MAX_SAFE_WINDOW_SIZE: u32 = 10_000;
 /// Typical mergesets contain far fewer transactions; larger batches can be split across calls.
 pub const MAX_GET_TRANSACTIONS_BY_ACCEPTING_BLOCK_TX_IDS: usize = 8_192;
 
+/// Maximum outpoints per get_mempool_entries_by_outpoints request.
+/// Larger sets can be split across calls.
+pub const MAX_GET_MEMPOOL_ENTRIES_BY_OUTPOINTS: usize = 5_000;
+
 // constants pertaining to the get_utxos_by_addresses_v2 RPC method
 pub const MAX_SAFE_GET_UTXOS_BY_ADDRESSES_V2_PAGE_SIZE: usize = 5_000;
 // same as [`MAX_SAFE_GET_UTXOS_BY_ADDRESSES_V2_PAGE_SIZE`], setting this higher has little practical effect,
@@ -498,6 +502,30 @@ pub trait RpcApi: Sync + Send + AnySync {
         connection: Option<&DynRpcConnection>,
         request: GetMempoolEntriesByAddressesRequest,
     ) -> RpcResult<GetMempoolEntriesByAddressesResponse>;
+
+    /// Returns the mempool transactions spending the given outpoints, in request order.
+    /// Outpoints spent by no mempool transaction are omitted and a repeated outpoint is reported once.
+    /// See [`GetMempoolEntriesByOutpointsResponse`] for the ordering of the spenders.
+    /// The request may hold up to [`MAX_GET_MEMPOOL_ENTRIES_BY_OUTPOINTS`] outpoints.
+    async fn get_mempool_entries_by_outpoints(
+        &self,
+        outpoints: Vec<RpcTransactionOutpoint>,
+        include_orphan_pool: bool,
+        filter_transaction_pool: bool,
+    ) -> RpcResult<Vec<RpcMempoolEntryByOutpoint>> {
+        Ok(self
+            .get_mempool_entries_by_outpoints_call(
+                None,
+                GetMempoolEntriesByOutpointsRequest::new(outpoints, include_orphan_pool, filter_transaction_pool),
+            )
+            .await?
+            .entries)
+    }
+    async fn get_mempool_entries_by_outpoints_call(
+        &self,
+        connection: Option<&DynRpcConnection>,
+        request: GetMempoolEntriesByOutpointsRequest,
+    ) -> RpcResult<GetMempoolEntriesByOutpointsResponse>;
 
     ///
     async fn get_coin_supply(&self) -> RpcResult<GetCoinSupplyResponse> {

@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use kaspa_consensus_core::api::counters::ProcessingCounters;
 use kaspa_consensus_core::daa_score_timestamp::DaaScoreTimestamp;
 use kaspa_consensus_core::errors::block::RuleError;
-use kaspa_consensus_core::tx::{TransactionQueryResult, TransactionType};
+use kaspa_consensus_core::tx::{TransactionOutpoint, TransactionQueryResult, TransactionType};
 use kaspa_consensus_core::utxo::utxo_inquirer::UtxoInquirerError;
 use kaspa_consensus_core::{
     block::Block,
@@ -57,9 +57,10 @@ use kaspa_p2p_lib::common::ProtocolError;
 use kaspa_p2p_mining::rule_engine::MiningRuleEngine;
 use kaspa_perf_monitor::{Monitor as PerfMonitor, counters::CountersSnapshot};
 use kaspa_rpc_core::api::rpc::{
-    DEFAULT_GET_UTXOS_BY_ADDRESSES_V2_LIMIT, DEFAULT_GET_UTXOS_BY_COVENANT_IDS_DB_OPS, MAX_GET_TRANSACTIONS_BY_ACCEPTING_BLOCK_TX_IDS,
-    MAX_SAFE_GET_UTXOS_BY_ADDRESSES_V2_ADDRESS_COUNT, MAX_SAFE_GET_UTXOS_BY_ADDRESSES_V2_PAGE_SIZE,
-    MAX_SAFE_GET_UTXOS_BY_COVENANT_IDS_DB_OPS, MAX_SAFE_GET_UTXOS_BY_COVENANT_IDS_FILTER_COUNT,
+    DEFAULT_GET_UTXOS_BY_ADDRESSES_V2_LIMIT, DEFAULT_GET_UTXOS_BY_COVENANT_IDS_DB_OPS, MAX_GET_MEMPOOL_ENTRIES_BY_OUTPOINTS,
+    MAX_GET_TRANSACTIONS_BY_ACCEPTING_BLOCK_TX_IDS, MAX_SAFE_GET_UTXOS_BY_ADDRESSES_V2_ADDRESS_COUNT,
+    MAX_SAFE_GET_UTXOS_BY_ADDRESSES_V2_PAGE_SIZE, MAX_SAFE_GET_UTXOS_BY_COVENANT_IDS_DB_OPS,
+    MAX_SAFE_GET_UTXOS_BY_COVENANT_IDS_FILTER_COUNT,
 };
 use kaspa_rpc_core::{
     Notification, RpcError, RpcResult,
@@ -82,7 +83,7 @@ use kaspa_utxoindex::model::{OrderedUtxoEntriesPage, UtxoPageCursor};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     iter::once,
     sync::{Arc, atomic::Ordering},
     vec,
@@ -678,6 +679,38 @@ NOTE: This error usually indicates an RPC conversion error between the node and 
             })
             .collect();
         Ok(GetMempoolEntriesByAddressesResponse::new(mempool_entries))
+    }
+
+    async fn get_mempool_entries_by_outpoints_call(
+        &self,
+        _connection: Option<&DynRpcConnection>,
+        request: GetMempoolEntriesByOutpointsRequest,
+    ) -> RpcResult<GetMempoolEntriesByOutpointsResponse> {
+        if request.outpoints.len() > MAX_GET_MEMPOOL_ENTRIES_BY_OUTPOINTS {
+            return Err(RpcError::General(format!(
+                "GetMempoolEntriesByOutpoints accepts at most {} outpoints (got {})",
+                MAX_GET_MEMPOOL_ENTRIES_BY_OUTPOINTS,
+                request.outpoints.len(),
+            )));
+        }
+        let query = self.extract_tx_query(request.filter_transaction_pool, request.include_orphan_pool)?;
+        let session = self.consensus_manager.consensus().unguarded_session();
+        // Keep the first occurrence of each outpoint so that a repeated outpoint does not repeat its spenders
+        let mut unique_outpoints = HashSet::with_capacity(request.outpoints.len());
+        let outpoints = request
+            .outpoints
+            .into_iter()
+            .map(TransactionOutpoint::from)
+            .filter(|outpoint| unique_outpoints.insert(*outpoint))
+            .collect();
+        let spenders = self.mining_manager.clone().get_transactions_by_outpoints(outpoints, query).await;
+        let mempool_entries = spenders
+            .iter()
+            .map(|(outpoint, transaction)| {
+                RpcMempoolEntryByOutpoint::new((*outpoint).into(), self.consensus_converter.get_mempool_entry(&session, transaction))
+            })
+            .collect();
+        Ok(GetMempoolEntriesByOutpointsResponse::new(mempool_entries))
     }
 
     async fn submit_transaction_call(

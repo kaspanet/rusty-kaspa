@@ -31,7 +31,7 @@ use kaspa_consensus_core::{
     coinbase::MinerData,
     errors::{block::RuleError as BlockRuleError, tx::TxRuleError},
     mass::{BlockLaneLimits, BlockMassLimits},
-    tx::{MutableTransaction, Transaction, TransactionId},
+    tx::{MutableTransaction, Transaction, TransactionId, TransactionOutpoint},
 };
 use kaspa_consensusmanager::{ConsensusProxy, spawn_blocking};
 use kaspa_core::{debug, error, info, time::Stopwatch, warn};
@@ -597,6 +597,21 @@ impl MiningManager {
         self.mempool.read().get_transactions_by_addresses(script_public_keys, query)
     }
 
+    /// get_transactions_by_outpoints returns the mempool transactions spending a set of outpoints,
+    /// each paired with the outpoint it spends.
+    ///
+    /// Each outpoint is resolved through the mempool outpoint indexes, so the time the mempool
+    /// lock is held grows with the number of outpoints and not with the size of the mempool.
+    ///
+    /// Note: a transaction is an orphan if tx.is_fully_populated() returns false.
+    pub fn get_transactions_by_outpoints(
+        &self,
+        outpoints: &[TransactionOutpoint],
+        query: TransactionQuery,
+    ) -> Vec<(TransactionOutpoint, MutableTransaction)> {
+        self.mempool.read().get_transactions_by_outpoints(outpoints, query)
+    }
+
     pub fn transaction_count(&self, query: TransactionQuery) -> usize {
         self.mempool.read().transaction_count(query)
     }
@@ -1009,6 +1024,18 @@ impl MiningManagerProxy {
         query: TransactionQuery,
     ) -> GroupedOwnerTransactions {
         spawn_blocking(move || self.inner.get_transactions_by_addresses(&script_public_keys, query)).await.unwrap()
+    }
+
+    /// get_transactions_by_outpoints returns the mempool transactions spending a set of outpoints,
+    /// each paired with the outpoint it spends.
+    ///
+    /// Note: a transaction is an orphan if tx.is_fully_populated() returns false.
+    pub async fn get_transactions_by_outpoints(
+        self,
+        outpoints: Vec<TransactionOutpoint>,
+        query: TransactionQuery,
+    ) -> Vec<(TransactionOutpoint, MutableTransaction)> {
+        spawn_blocking(move || self.inner.get_transactions_by_outpoints(&outpoints, query)).await.unwrap()
     }
 
     /// Returns whether a transaction id was registered as accepted in the mempool, meaning

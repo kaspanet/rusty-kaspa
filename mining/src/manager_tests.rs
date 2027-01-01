@@ -893,6 +893,96 @@ mod tests {
         assert_eq!(0, orphans.len(), "the orphan pool is expected to be empty: {}, got: {}", 0, orphans.len());
     }
 
+    /// test_get_transactions_by_outpoints verifies that the mempool returns the transactions spending a set of outpoints,
+    /// in request order, from the pools selected by the query.
+    #[test]
+    fn test_get_transactions_by_outpoints() {
+        let consensus = Arc::new(ConsensusMock::new());
+        let mining_manager = default_mining_manager();
+        let spent_by = |outpoints: &[TransactionOutpoint], query: TransactionQuery| {
+            mining_manager
+                .get_transactions_by_outpoints(outpoints, query)
+                .into_iter()
+                .map(|(outpoint, transaction)| (outpoint, transaction.id()))
+                .collect_vec()
+        };
+
+        // A transaction pool transaction spending an output known to the consensus
+        let parent = create_transaction_without_input(vec![500 * SOMPI_PER_KASPA]);
+        consensus.add_transaction(parent.clone(), 1);
+        let transaction = create_transaction(&parent, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let transaction_outpoint = TransactionOutpoint::new(parent.id(), 0);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            transaction.clone(),
+            Priority::Low,
+            Orphan::Forbidden,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "the mempool should accept a valid transaction");
+
+        // An orphan transaction spending an output unknown to the consensus
+        let missing_parent = create_transaction_without_input(vec![600 * SOMPI_PER_KASPA]);
+        let orphan = create_transaction(&missing_parent, DEFAULT_MINIMUM_RELAY_TRANSACTION_FEE);
+        let orphan_outpoint = TransactionOutpoint::new(missing_parent.id(), 0);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            orphan.clone(),
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Forbidden,
+        );
+        assert!(result.is_ok(), "the mempool should accept a valid orphan transaction");
+
+        let unspent_outpoint = TransactionOutpoint::new(Hash::from_u64_word(1), 0);
+        let outpoints = [orphan_outpoint, unspent_outpoint, transaction_outpoint];
+
+        assert_eq!(
+            vec![(orphan_outpoint, orphan.id()), (transaction_outpoint, transaction.id())],
+            spent_by(&outpoints, TransactionQuery::All),
+            "the spenders should follow the request order and an unspent outpoint should be omitted"
+        );
+        assert_eq!(
+            vec![(transaction_outpoint, transaction.id())],
+            spent_by(&outpoints, TransactionQuery::TransactionsOnly),
+            "only the transaction pool spender should be returned"
+        );
+        assert_eq!(
+            vec![(orphan_outpoint, orphan.id())],
+            spent_by(&outpoints, TransactionQuery::OrphansOnly),
+            "only the orphan pool spender should be returned"
+        );
+        assert!(spent_by(&[unspent_outpoint], TransactionQuery::All).is_empty(), "an unspent outpoint should have no spender");
+        assert!(spent_by(&[], TransactionQuery::All).is_empty(), "an empty request should have no spender");
+
+        // An orphan double spending the transaction pool transaction, accepted through RBF, gives the outpoint a spender in each pool
+        let second_missing_parent = create_transaction_without_input(vec![700 * SOMPI_PER_KASPA]);
+        let double_spending_orphan =
+            create_transaction_with_change([&parent, &second_missing_parent].into_iter(), vec![0], None, 10 * SOMPI_PER_KASPA);
+        let result = mining_manager.validate_and_insert_transaction(
+            consensus.as_ref(),
+            double_spending_orphan.clone(),
+            Priority::Low,
+            Orphan::Allowed,
+            RbfPolicy::Allowed,
+        );
+        assert!(result.is_ok(), "the mempool should accept a double spending orphan paying a higher feerate under RBF: {result:?}");
+        assert_eq!(
+            vec![(transaction_outpoint, transaction.id()), (transaction_outpoint, double_spending_orphan.id())],
+            spent_by(&[transaction_outpoint], TransactionQuery::All),
+            "the transaction pool spender should come before the orphan pool spender"
+        );
+
+        // Once a block accepts the transaction pool transaction, the outpoint loses its transaction pool spender
+        let result =
+            mining_manager.handle_new_block_transactions(consensus.as_ref(), 2, &build_block_transactions(once(&transaction)));
+        assert!(result.is_ok(), "the mempool should handle the transactions of a block: {result:?}");
+        assert!(
+            spent_by(&[transaction_outpoint], TransactionQuery::TransactionsOnly).is_empty(),
+            "a transaction accepted by a block should no longer be returned"
+        );
+    }
+
     /// test_high_priority_transactions verifies that inserting a high priority orphan transaction when the orphan pool is full
     /// evicts a low-priority transaction, if available, or fails if the pool is already filled with high priority transactions.
     #[test]

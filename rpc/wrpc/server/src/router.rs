@@ -58,6 +58,7 @@ impl Router {
                 GetInfo,
                 GetMempoolEntries,
                 GetMempoolEntriesByAddresses,
+                GetMempoolEntriesByOutpoints,
                 GetMempoolEntry,
                 GetMetrics,
                 GetConnections,

@@ -14,7 +14,7 @@ use self::{
 };
 use kaspa_consensus_core::{
     block::TemplateTransactionSelector,
-    tx::{MutableTransaction, TransactionId},
+    tx::{MutableTransaction, TransactionId, TransactionOutpoint},
 };
 use kaspa_core::time::Stopwatch;
 use std::sync::Arc;
@@ -103,6 +103,33 @@ impl Mempool {
             self.orphan_pool.fill_owner_set_transactions(script_public_keys, &mut owner_set);
         }
         owner_set
+    }
+
+    /// Returns the mempool transactions spending `outpoints`, each paired with the outpoint it spends,
+    /// following the order of `outpoints`.
+    ///
+    /// The transaction pool and the orphan pool keep separate outpoint indexes, so an outpoint can have
+    /// one spender in each. When both are queried, the transaction pool spender comes first.
+    pub(crate) fn get_transactions_by_outpoints(
+        &self,
+        outpoints: &[TransactionOutpoint],
+        query: TransactionQuery,
+    ) -> Vec<(TransactionOutpoint, MutableTransaction)> {
+        let mut spenders = Vec::new();
+        for outpoint in outpoints {
+            if query.include_transaction_pool()
+                && let Some(transaction) =
+                    self.transaction_pool.get_outpoint_owner_id(outpoint).and_then(|id| self.transaction_pool.get(id))
+            {
+                spenders.push((*outpoint, transaction.mtx.clone()));
+            }
+            if query.include_orphan_pool()
+                && let Some(orphan) = self.orphan_pool.outpoint_orphan(outpoint)
+            {
+                spenders.push((*outpoint, orphan.mtx.clone()));
+            }
+        }
+        spenders
     }
 
     pub(crate) fn transaction_count(&self, query: TransactionQuery) -> usize {

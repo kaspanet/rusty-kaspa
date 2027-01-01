@@ -526,6 +526,12 @@ mod mockery {
         }
     }
 
+    impl Mock for RpcMempoolEntryByOutpoint {
+        fn mock() -> Self {
+            RpcMempoolEntryByOutpoint { outpoint: mock(), spender: mock() }
+        }
+    }
+
     impl Mock for ScriptPublicKey {
         fn mock() -> Self {
             let mut bytes: [u8; 35] = [0; 35];
@@ -1191,6 +1197,22 @@ mod mockery {
     }
 
     test!(GetMempoolEntriesByAddressesResponse);
+
+    impl Mock for GetMempoolEntriesByOutpointsRequest {
+        fn mock() -> Self {
+            GetMempoolEntriesByOutpointsRequest { outpoints: mock(), include_orphan_pool: true, filter_transaction_pool: false }
+        }
+    }
+
+    test!(GetMempoolEntriesByOutpointsRequest);
+
+    impl Mock for GetMempoolEntriesByOutpointsResponse {
+        fn mock() -> Self {
+            GetMempoolEntriesByOutpointsResponse { entries: mock() }
+        }
+    }
+
+    test!(GetMempoolEntriesByOutpointsResponse);
 
     impl Mock for GetCoinSupplyRequest {
         fn mock() -> Self {
